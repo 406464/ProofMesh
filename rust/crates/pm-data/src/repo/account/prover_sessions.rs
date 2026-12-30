@@ -101,7 +101,7 @@ pub(super) async fn release_leased_nodes(
 }
 
 /// Release nodes (node_id ASC) before sessions (session_id ASC).
-pub(super) async fn release_agents_nodes_then_sessions(
+pub(in crate::repo) async fn release_agents_nodes_then_sessions(
     tx: &mut PgConnection,
     agent_ids: &[String],
     caller_now: Option<f64>,

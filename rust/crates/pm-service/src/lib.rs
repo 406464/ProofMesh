@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod olean;
 pub mod planner;
+pub mod planner_flow;
 pub mod planning;
 pub mod points;
 pub mod presence;

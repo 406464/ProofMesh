@@ -24,7 +24,7 @@ pub(in crate::repo::nodes) async fn get_task_overview_bundle(
 
     let node_rows = sqlx::query(
         "SELECT node_id, parent_node_id,
-                CASE WHEN status = 'LEASED' AND lease_expires_at <= $1 THEN 'OPEN' ELSE status END AS status,
+                CASE WHEN status = 'LEASED' AND lease_expires_at <= $1 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id) THEN 'OPEN' ELSE status END AS status,
                 statement, imports, depends_on, version, replan_count, dispatch_paused,
                 pause_reason, pause_category, (glue_proof IS NOT NULL) AS has_glue,
                 CASE status

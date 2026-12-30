@@ -46,7 +46,14 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
 
         match method {
             "initialize" => {
-                initialize::reply(session, rpc_id, &params, session.reward_mode().await)
+                initialize::reply(
+                    session,
+                    rpc_id,
+                    &params,
+                    session.reward_mode().await,
+                    self.config.planner_tools.as_deref(),
+                )
+                .await
             }
             "ping" => rpc_ok(rpc_id, json!({})),
             "tools/list" => {
@@ -239,6 +246,34 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         kind = ?projection.kind,
                         error = %pm_domain::redact_checkpoint_text(&err.to_string()),
                         "sanitized MCP tool error"
+                    );
+                }
+                if let DomainError::PlannerTaskRateLimited(quota) = &err {
+                    let payload = quota.rate_limit_error();
+                    return rpc_ok(
+                        rpc_id,
+                        json!({
+                            "content": [{"type":"text", "text":payload.to_string()}],
+                            "isError": true,
+                            "structuredContent": payload,
+                        }),
+                    );
+                }
+                if let Some((code, _)) =
+                    projection
+                        .client_message
+                        .split_once(':')
+                        .filter(|(code, _)| {
+                            !projection.redacted_for_client
+                                && code.starts_with("REFLECTOR_")
+                                && code.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')
+                        })
+                {
+                    return tool_ok(
+                        rpc_id,
+                        &json!({
+                            "ok":false, "code":code, "error":projection.client_message
+                        }),
                     );
                 }
                 if let DomainError::Conflict(message) = &err {

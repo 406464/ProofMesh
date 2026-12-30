@@ -12,6 +12,7 @@ pub struct AppState {
     pub(super) metrics: Option<Arc<dyn MetricsService>>,
     pub(super) mcp: Option<Arc<dyn McpControlService>>,
     pub(super) planner: Option<Arc<dyn PlannerControlService>>,
+    pub(super) planner_flow: Option<Arc<pm_service::planner_flow::PlannerFlow>>,
     pub(super) points: Option<Arc<pm_service::points::PointsRuntime>>,
     pub(super) settings: Option<Arc<dyn SettingsControlService>>,
     pub(super) traffic: Arc<traffic::Traffic>,
@@ -74,6 +75,7 @@ impl AppState {
             metrics: None,
             mcp: None,
             planner: None,
+            planner_flow: None,
             settings: None,
             points: None,
             traffic: Arc::new(traffic::Traffic::new(TrafficConfig::default())),
@@ -147,6 +149,15 @@ impl AppState {
     /// Wires the Phase 4 Planner write control-plane service.
     pub fn with_planner_service(mut self, planner: Option<Arc<dyn PlannerControlService>>) -> Self {
         self.planner = planner;
+        self
+    }
+
+    /// Enables Planner self-service and feedback for the selected route groups.
+    pub fn with_planner_flow(
+        mut self,
+        planner_flow: Option<Arc<pm_service::planner_flow::PlannerFlow>>,
+    ) -> Self {
+        self.planner_flow = planner_flow;
         self
     }
 

@@ -23,7 +23,7 @@ pub(super) const SUMMARIES: &str = concat!("
 WITH expired_leases AS MATERIALIZED (
     SELECT node_id
     FROM nodes
-    WHERE status = 'LEASED' AND lease_expires_at <= $3
+    WHERE status = 'LEASED' AND lease_expires_at <= $3 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id)
 ), matched_tasks AS MATERIALIZED (
     SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
         t.priority, t.tags, t.dispatch_enabled, t.pause_reason
@@ -108,7 +108,7 @@ pub(super) const SUMMARIES_LIVE: &str = "
 WITH expired_leases AS MATERIALIZED (
     SELECT node_id
     FROM nodes
-    WHERE status = 'LEASED' AND lease_expires_at <= $1
+    WHERE status = 'LEASED' AND lease_expires_at <= $1 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id)
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
         CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status

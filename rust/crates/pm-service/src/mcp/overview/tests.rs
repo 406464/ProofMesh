@@ -57,6 +57,26 @@ fn overview(bundle: &TaskOverviewBundle) -> Value {
 }
 
 #[test]
+fn staged_sibling_is_visible_in_the_tree_but_not_ready() {
+    let mut bundle = sample_bundle("lean");
+    bundle.nodes = vec![
+        node("root", None, "DECOMPOSED", 0),
+        node("kept", Some("root"), "LEASED", 0),
+        node("other", Some("root"), "STAGED", 0),
+    ];
+    let view = overview(&bundle);
+    let staged = &view["nodes"][2];
+    assert_eq!(staged["status"], "STAGED");
+    assert_eq!(staged["leaf_check"], "STAGED");
+    assert_eq!(staged["solvability"]["ready"], false);
+    assert!(staged["solvability"]["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b.as_str().is_some_and(|s| s.contains("first proof"))));
+}
+
+#[test]
 fn merge_capacity_warns_without_changing_dispatch_or_readiness() {
     let mut bundle = sample_bundle("lean");
     bundle.nodes = vec![

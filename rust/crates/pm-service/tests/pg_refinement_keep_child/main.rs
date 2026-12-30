@@ -72,8 +72,8 @@ async fn fixture() -> Option<(PgPoolHandle, Cleanup)> {
 
 async fn insert_task(pool: &PgPoolHandle, task_id: &str) {
     sqlx::query(
-        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) \
-         VALUES ($1,'Demo','True','[]','lean')",
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner) \
+         VALUES ($1,'Demo','True','[]','lean','Ada')",
     )
     .bind(task_id)
     .execute(pool.pool())

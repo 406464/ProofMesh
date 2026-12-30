@@ -26,10 +26,22 @@ use crate::extract::{
 use crate::routes::{conditional_response, endpoint_directory, json_response};
 use crate::{AppState, RouteGroup, RuntimeFlags};
 
-fn enabled_capabilities(routes: &BTreeSet<RouteGroup>, flags: &RuntimeFlags) -> Vec<&'static str> {
+fn enabled_capabilities(
+    routes: &BTreeSet<RouteGroup>,
+    flags: &RuntimeFlags,
+    planner_flow_wired: bool,
+) -> Vec<&'static str> {
     let mut capabilities: Vec<&'static str> = routes.iter().map(|group| group.as_str()).collect();
     if flags.verifier_pool_enabled && !capabilities.contains(&"verifiers") {
         capabilities.push("verifiers");
+    }
+    if planner_flow_wired {
+        if routes.contains(&RouteGroup::ProverAgents) {
+            capabilities.push("planner_flow");
+        }
+        if routes.contains(&RouteGroup::AdminControl) {
+            capabilities.push("planner_flow_admin");
+        }
     }
     capabilities.sort_unstable();
     capabilities
@@ -48,6 +60,7 @@ pub fn runtime_payload(
     runtime: RuntimeInfo,
     flags: &RuntimeFlags,
     routes: &BTreeSet<RouteGroup>,
+    planner_flow_wired: bool,
 ) -> Value {
     let commit = flags
         .build_commit
@@ -60,7 +73,7 @@ pub fn runtime_payload(
         "recommended_client_version": pm_domain::RECOMMENDED_CLIENT_VERSION,
         "commit": commit,
         "deployed_at": deployed_at,
-        "capabilities": enabled_capabilities(routes, flags),
+        "capabilities": enabled_capabilities(routes, flags, planner_flow_wired),
         "api_mode": runtime.api_mode,
         "database_backend": runtime.database_backend,
         "backend": runtime.backend,
@@ -84,7 +97,9 @@ pub fn bootstrap_payload(
     routes: &BTreeSet<RouteGroup>,
     github_username: Option<&str>,
     github_bound: bool,
+    planner_flow_wired: bool,
 ) -> Value {
+    let capabilities = enabled_capabilities(routes, flags, planner_flow_wired);
     let commit = flags
         .build_commit
         .as_deref()
@@ -117,7 +132,8 @@ pub fn bootstrap_payload(
         "live_task_status_counts": routes.contains(&RouteGroup::ClusterLive),
         "public_dashboard": runtime.public_dashboard,
         "open_registration": flags.open_registration.unwrap_or(false),
-        "capabilities": enabled_capabilities(routes, flags),
+        "planner_flow": capabilities.contains(&"planner_flow"),
+        "capabilities": capabilities,
     })
 }
 
@@ -164,7 +180,12 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
             return ApiError::from(error).into_response();
         }
     }
-    let mut payload = runtime_payload(runtime, state.runtime_flags(), state.routes());
+    let mut payload = runtime_payload(
+        runtime,
+        state.runtime_flags(),
+        state.routes(),
+        state.planner_flow.is_some(),
+    );
     attach_points(&state, &mut payload).await;
     let body = match serde_json::to_vec(&payload) {
         Ok(body) => body,
@@ -201,6 +222,7 @@ pub async fn web_bootstrap(State(state): State<AppState>, request: Request) -> R
         state.routes(),
         github_username.as_deref(),
         github_bound,
+        state.planner_flow.is_some(),
     );
     attach_points(&state, &mut payload).await;
     let mut response = json_response(&payload);
@@ -209,4 +231,32 @@ pub async fn web_bootstrap(State(state): State<AppState>, request: Request) -> R
         HeaderValue::from_static("Authorization, Cookie"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planner_discovery_requires_both_wiring_and_each_route_group() {
+        for (wired, members, admin) in [
+            (false, true, true),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let mut routes = BTreeSet::from([RouteGroup::Runtime]);
+            if members {
+                routes.insert(RouteGroup::ProverAgents);
+            }
+            if admin {
+                routes.insert(RouteGroup::AdminControl);
+            }
+            let caps = enabled_capabilities(&routes, &RuntimeFlags::default(), wired);
+            assert_eq!(caps.contains(&"planner_flow"), wired && members);
+            assert_eq!(caps.contains(&"planner_flow_admin"), wired && admin);
+            assert!(caps.is_sorted());
+        }
+    }
 }

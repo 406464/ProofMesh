@@ -120,22 +120,32 @@ impl AccountAdminRepository for PgRepositories {
         reserved: &[String],
         open_registration: bool,
         now: f64,
-    ) -> Result<Option<(String, Vec<String>)>, DataError> {
+    ) -> Result<Option<DeviceMemberGrants>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
         auth::provision_github_member(&mut tx, github_id, login, reserved, open_registration, now)
             .await?;
-        let Some((member, raw)): Option<(String, String)> =
-            sqlx::query_as("SELECT member_id, roles FROM github_members WHERE github_id=$1")
-                .bind(github_id)
-                .fetch_optional(&mut *tx)
-                .await?
+        let Some((member_id, raw, planner_cooldown_until)): Option<(String, String, Option<f64>)> =
+            sqlx::query_as(
+                "SELECT m.member_id, m.roles, p.cooldown_until
+                 FROM github_members m
+                 LEFT JOIN member_planner_profiles p
+                   ON p.member_id = m.member_id AND p.audit_status = 'revoked'
+                 WHERE m.github_id = $1",
+            )
+            .bind(github_id)
+            .fetch_optional(&mut *tx)
+            .await?
         else {
             tx.commit().await?;
             return Ok(None);
         };
-        let grants = serde_json::from_str(&raw).map_err(|e| DataError::Decode(e.to_string()))?;
+        let roles = serde_json::from_str(&raw).map_err(|e| DataError::Decode(e.to_string()))?;
         tx.commit().await?;
-        Ok(Some((member, grants)))
+        Ok(Some(DeviceMemberGrants {
+            member_id,
+            roles,
+            planner_cooldown_until,
+        }))
     }
     async fn create_device_tokens(
         &self,
@@ -255,7 +265,16 @@ impl AccountAdminRepository for PgRepositories {
         action: GitHubManagement,
         now: f64,
     ) -> Result<serde_json::Value, DataError> {
-        auth::manage_github(self, action, now).await
+        self.manage_github_as("host", action, now).await
+    }
+
+    async fn manage_github_as(
+        &self,
+        actor: &str,
+        action: GitHubManagement,
+        now: f64,
+    ) -> Result<serde_json::Value, DataError> {
+        auth::manage_github(self, actor, action, now).await
     }
 
     async fn create_github_flow(

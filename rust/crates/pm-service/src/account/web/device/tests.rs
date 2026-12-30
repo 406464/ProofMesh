@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 struct MemDeviceRepo {
     flows: Arc<Mutex<HashMap<String, PendingDeviceFlowRecord>>>,
     issued_batches: Arc<Mutex<Vec<Vec<InsertPatParams>>>>,
+    planner_cooldown_until: Option<f64>,
 }
 
 #[async_trait]
@@ -79,11 +80,12 @@ impl AccountAdminRepository for MemDeviceRepo {
         _: &[String],
         _: bool,
         _: f64,
-    ) -> Result<Option<(String, Vec<String>)>, DataError> {
-        Ok(Some((
-            login.to_string(),
-            vec!["prover".into(), "draft_verifier".into()],
-        )))
+    ) -> Result<Option<DeviceMemberGrants>, DataError> {
+        Ok(Some(DeviceMemberGrants {
+            member_id: login.to_string(),
+            roles: vec!["prover".into(), "draft_verifier".into()],
+            planner_cooldown_until: self.planner_cooldown_until,
+        }))
     }
     async fn create_device_tokens(
         &self,
@@ -260,6 +262,65 @@ fn make_service(
         "https://proofmesh.goldbach.tech",
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn planner_cooldown_only_explains_denied_planner_requests() {
+    let repo = MemDeviceRepo {
+        planner_cooldown_until: Some(1200.5),
+        ..Default::default()
+    };
+    let api = Arc::new(ScriptedDeviceApi {
+        exchanges: Mutex::new(
+            (0..4)
+                .map(|_| {
+                    Ok(Exchange::Approved(GitHubProfile {
+                        id: 42,
+                        login: "octo".into(),
+                    }))
+                })
+                .collect(),
+        ),
+    });
+    let service = make_service(repo.clone(), api);
+    let authorize = |roles: Vec<String>, now: f64| {
+        let service = &service;
+        async move {
+            let started = service.begin_device(roles, now - 10.0).await.unwrap();
+            let code = started["device_code"].as_str().unwrap().to_string();
+            service.poll_device(code, now).await
+        }
+    };
+
+    assert_eq!(
+        authorize(vec!["planner".into()], 1000.0).await,
+        Err(DomainError::PlannerCooldown(1201))
+    );
+    assert!(repo.issued_batches.lock().unwrap().is_empty());
+    let partial = authorize(vec!["planner".into(), "prover".into()], 1050.0)
+        .await
+        .unwrap();
+    assert_eq!(partial["status"], "approved");
+    assert_eq!(
+        partial["planner_apply_error"]["error"],
+        "PLANNER_APPLY_COOLDOWN"
+    );
+    assert_eq!(partial["planner_apply_error"]["cooldown_until"], 1201);
+    assert!(partial["issued"]["prover"].is_object());
+    assert!(partial["issued"].get("planner").is_none());
+    let unrelated = authorize(vec!["prover".into()], 1100.0).await.unwrap();
+    assert!(unrelated.get("planner_apply_error").is_none());
+
+    // Expiration permits a new application, not automatic role assignment.
+    assert_eq!(
+        authorize(vec!["planner".into()], 1200.5).await,
+        Err(DomainError::Forbidden("no requested role granted".into()))
+    );
+    let batches = repo.issued_batches.lock().unwrap();
+    assert_eq!(batches.len(), 2);
+    assert!(batches
+        .iter()
+        .all(|batch| batch.len() == 1 && batch[0].role == "prover"));
 }
 
 #[tokio::test]

@@ -113,6 +113,8 @@ pub struct SessionRollup {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContributionNode {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_id: String,
     pub node_id: String,
     pub parent_node_id: Option<String>,
     pub version: i32,
@@ -126,6 +128,13 @@ pub struct ContributionNode {
     pub verified_helpers: String,
     pub glue_proof: Option<String>,
     pub glue_helpers: String,
+    /// Read from the same snapshot as the tree, independent of source caches.
+    #[serde(skip)]
+    pub root_merge_verified: bool,
+    #[serde(skip)]
+    pub split_invalidated: bool,
+    #[serde(skip)]
+    pub low_quality_split_penalty: u64,
     /// Present when a read projection has replaced both source strings by their count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proof_lines: Option<usize>,

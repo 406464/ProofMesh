@@ -34,8 +34,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let submission_id = submission_id.unwrap();
         let helpers = optional_str(args, "helpers").unwrap_or("");
         check_scoped_fragment(helpers, "helpers", true)?;
-        let default_difficulty = optional_str(args, "default_difficulty").unwrap_or("chore");
-        let keep_fallback = optional_str(args, "keep_fallback").unwrap_or("rollback");
+        let default_difficulty =
+            optional_nonempty_str(args, "default_difficulty")?.unwrap_or("chore");
+        let keep_fallback = optional_nonempty_str(args, "keep_fallback")?.unwrap_or("rollback");
         if !matches!(keep_fallback, "rollback" | "open") {
             return Err(
                 DomainError::BadRequest("keep_fallback must be rollback or open".into()).into(),
@@ -47,7 +48,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             )
             .into());
         }
-        let keep_hole = optional_str(args, "keep_hole");
+        let keep_hole = optional_nonempty_str(args, "keep_hole")?;
         if keep_hole.is_none() && keep_fallback != "rollback" {
             return Err(
                 DomainError::BadRequest("kept lease options require keep_hole".into()).into(),
@@ -97,7 +98,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         if let Some(target_hole) = keep_hole {
             let Some(child) = expanded
                 .children
-                .iter_mut()
+                .iter()
                 .find(|c| c.hole_name.as_deref() == Some(target_hole))
             else {
                 return Err(DomainError::BadRequest(
@@ -105,7 +106,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 )
                 .into());
             };
-            child.difficulty = "hard".into();
+            // The first-proof gate must see the original difficulty. Resolve
+            // legacy kept-hole routing only after checking the task policy.
             keep_child_id = Some(child.node_id.clone());
         }
 
@@ -124,6 +126,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             parent_node_id: node_id.to_string(),
             agent_id,
             member_key,
+            authenticated_member: session.auth.member_id.clone(),
+            authenticated_admin: !session.is_instance() && session.auth.is_host_admin(),
             lease_epoch: Some(lease_epoch),
             expected_version: optional_i32(args, "version")?,
             glue_proof: expanded.glue,
@@ -196,9 +200,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
         let keep_child_id = parse_refinement_keep_child_id(args, &children, &shared_child_ids)?;
         let total = children.len() + shared_child_ids.len();
-        if !(2..=4).contains(&total) {
+        // Enforce transport bounds here and site policy after receipt replay.
+        if !(1..=8).contains(&total) {
             return Err(DomainError::BadRequest(
-                "a refinement requires 2 to 4 total child hypotheses".into(),
+                "REFLECTOR_FANOUT: supply up to 8 children, normally at least 2".into(),
             )
             .into());
         }
@@ -234,6 +239,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             parent_node_id: node_id.to_string(),
             agent_id,
             member_key,
+            authenticated_member: session.auth.member_id.clone(),
+            authenticated_admin: !session.is_instance() && session.auth.is_host_admin(),
             lease_epoch,
             expected_version: optional_i32(args, "version")?,
             glue_proof: glue_proof.to_string(),

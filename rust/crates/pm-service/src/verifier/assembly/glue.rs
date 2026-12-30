@@ -124,5 +124,82 @@ pub fn assemble_glue_obligation(
 
     let mut glue_ctx = ctx.leaf.clone();
     glue_ctx.deps = glue_deps;
-    assemble_leaf_obligation(&glue_ctx, glue_proof, glue_helpers, Some(&effective_list))
+    let mut assembled =
+        assemble_leaf_obligation(&glue_ctx, glue_proof, glue_helpers, Some(&effective_list))?;
+    if ctx.leaf.backend == "lean" && !children.is_empty() && semantic_probe_enabled() {
+        require_semantic_probe(&mut assembled, seen_existing.len(), children.len())?;
+    }
+    Ok(assembled)
+}
+
+/// Deployment gate for paired executor rollouts. Never controlled by the
+/// submitter. Drain pending inline plans before switching either direction.
+pub(in crate::verifier) fn semantic_probe_enabled() -> bool {
+    std::env::var_os("PROOFMESH_GLUE_REFLECTOR_V1").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn require_semantic_probe(
+    assembled: &mut AssembledLeanLeaf,
+    existing: usize,
+    children: usize,
+) -> Result<(), DomainError> {
+    // Do not add Lean or Mathlib to a statement's trusted imports just to
+    // run a diagnostic. Unsupported baselines require operator attention.
+    if !assembled.effective_imports.contains("Lean")
+        && !assembled.effective_imports.contains("Mathlib")
+    {
+        return Err(DomainError::ServiceUnavailable(
+            "REFLECTOR_PROBE_UNAVAILABLE: glue requires a supported Lean or Mathlib baseline"
+                .into(),
+        ));
+    }
+    // Never embed executable meta code from a submitter. This intentionally
+    // non-Lean footer fails closed on executors predating the protocol.
+    let total = existing + children;
+    assembled
+        .source
+        .push_str(&format!("pmReflectorV1 {total} {existing}\n"));
+    if assembled.source.len() > MAX_MERGED_SOURCE_BYTES {
+        return Err(DomainError::BadRequest(
+            "assembled glue with semantic probe exceeds the Lean merge limit".into(),
+        ));
+    }
+    assembled.content_sha256 = hex::encode(Sha256::digest(assembled.source.as_bytes()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflector_binds_only_counts_and_preserves_frozen_signature_and_imports() {
+        let mut glued = AssembledLeanLeaf {
+            source: "import Mathlib\nsection\nend\n".into(),
+            signature: "theorem goal (a b c : Prop) : True".into(),
+            effective_imports: BTreeSet::from(["Mathlib".into()]),
+            allowed_imports: BTreeSet::from(["Mathlib".into()]),
+            content_sha256: String::new(),
+        };
+        let original = glued.clone();
+        require_semantic_probe(&mut glued, 1, 2).unwrap();
+        assert_eq!(
+            glued.source,
+            format!("{}pmReflectorV1 3 1\n", original.source)
+        );
+        assert_eq!(
+            glued.content_sha256,
+            hex::encode(Sha256::digest(glued.source.as_bytes()))
+        );
+        assert_eq!(glued.signature, original.signature);
+        assert_eq!(glued.effective_imports, original.effective_imports);
+        assert_eq!(glued.allowed_imports, original.allowed_imports);
+        let mut unsupported = original.clone();
+        unsupported.effective_imports = BTreeSet::from(["Init".into()]);
+        assert!(require_semantic_probe(&mut unsupported, 0, 1).is_err());
+        assert_eq!(unsupported.source, original.source);
+        let mut oversize = original;
+        oversize.source = " ".repeat(MAX_MERGED_SOURCE_BYTES);
+        assert!(require_semantic_probe(&mut oversize, 0, 1).is_err());
+    }
 }

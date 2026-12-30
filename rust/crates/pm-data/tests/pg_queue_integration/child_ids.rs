@@ -8,6 +8,12 @@ async fn refinement(
     ids: [&str; 2],
 ) -> CommitDecompositionRequest {
     f.insert_task(task).await;
+    // These tests exercise locking and savepoints on a planner's unrestricted split.
+    sqlx::query("UPDATE tasks SET owner_planner='Ada' WHERE task_id=$1")
+        .bind(task)
+        .execute(f.pool.pool())
+        .await
+        .unwrap();
     f.insert_open_node(task, parent).await;
     let lease = f.claim(parent, "Ada:1", "Ada", 100.).await;
     CommitDecompositionRequest {
@@ -15,6 +21,7 @@ async fn refinement(
         parent_node_id: parent.into(),
         agent_id: "Ada:1".into(),
         member_key: "Ada".into(),
+        authenticated_member: Some("Ada".into()),
         lease_epoch: Some(lease.lease_epoch),
         expected_version: Some(lease.version),
         glue_proof: "by trivial".into(),

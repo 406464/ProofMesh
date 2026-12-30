@@ -82,6 +82,12 @@ fn decompose_schema_advertises_refinement_keep_child_id() {
     let definition = tool_schema::definition("decompose_node", &session);
     let properties = &definition["inputSchema"]["properties"];
     assert_eq!(properties["keep_child_id"]["type"], "string");
+    for key in ["keep_hole", "keep_child_id"] {
+        assert!(properties[key]["description"]
+            .as_str()
+            .unwrap()
+            .contains("First proof"));
+    }
     assert!(definition["description"]
         .as_str()
         .unwrap()

@@ -78,6 +78,20 @@ pub(crate) async fn validate_replan_graph(
     unique_shared: &[String],
     children: &[ChildNodeSpec],
 ) -> Result<(), DomainError> {
+    // Cover bare resets, proposals, approval and direct replans. Do not create
+    // edges into a batch that may still be rolled back. Unchanged subtrees
+    // outside the prune set may continue working on their own first proof.
+    let touched: Vec<&str> = std::iter::once(target_node_id)
+        .chain(prune_ids.iter().chain(unique_shared).map(String::as_str))
+        .chain(
+            children
+                .iter()
+                .flat_map(|c| c.depends_on.iter().map(String::as_str)),
+        )
+        .collect();
+    super::validation::reject_first_proof_conflict(db, &touched)
+        .await
+        .map_err(DataError::into_domain)?;
     let prune_set: BTreeSet<&str> = prune_ids.iter().map(String::as_str).collect();
     let rows = sqlx::query(
         "SELECT n.node_id, n.parent_node_id, n.status, n.depends_on,
@@ -141,7 +155,20 @@ pub(crate) async fn validate_replan_graph(
             has_assembly_body: false,
         });
     }
-    validate_assembly_graph(&graph).map_err(DomainError::Conflict)
+    validate_assembly_graph(&graph).map_err(DomainError::Conflict)?;
+    if !unique_shared.is_empty() || !children.is_empty() {
+        let ids: Vec<_> = unique_shared
+            .iter()
+            .map(String::as_str)
+            .chain(children.iter().map(|c| c.node_id.as_str()))
+            .collect();
+        crate::repo::nodes::split_policy(db, task_id)
+            .await
+            .map_err(DataError::into_domain)?
+            .check_depth(&graph, target_node_id, &ids)
+            .map_err(DomainError::Conflict)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn domain_to_data(err: DomainError) -> DataError {

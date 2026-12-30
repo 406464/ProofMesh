@@ -1,4 +1,26 @@
 #[tokio::test]
+async fn report_split_requires_a_named_member_even_with_agent_id() {
+    let ctx = Ctx::new();
+    let args = json!({
+        "node_id":"child", "failure_class":"TAUTOLOGICAL_SPLIT", "agent_id":"Ada:slot1"
+    });
+    let mut anonymous = Ctx::session("Ada", "prover");
+    anonymous.auth.member_id = None;
+    let rejected = ctx
+        .tool(&anonymous, "report_failure", args.clone(), 100.)
+        .await;
+    assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    assert!(ctx.repo.reported_failures.lock().unwrap().is_empty());
+
+    let named = Ctx::session("Ada", "prover");
+    let accepted = ctx.tool(&named, "report_failure", args, 110.).await;
+    assert_eq!(accepted["result"]["isError"], false, "{accepted}");
+    let reports = ctx.repo.reported_failures.lock().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].member_key, "Ada");
+}
+
+#[tokio::test]
 async fn report_failure_validates_count_evidence_before_writing() {
     let ctx = Ctx::new();
     let actor = Ctx::session("Ada", "prover");

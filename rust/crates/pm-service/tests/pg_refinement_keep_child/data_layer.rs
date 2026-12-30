@@ -22,6 +22,8 @@ fn data_request(
         parent_node_id: task_root.into(),
         agent_id: "Ada:1".into(),
         member_key: "Ada".into(),
+        authenticated_member: Some("Ada".into()),
+        authenticated_admin: false,
         lease_epoch: Some(2),
         expected_version: Some(1),
         glue_proof: "True".into(),

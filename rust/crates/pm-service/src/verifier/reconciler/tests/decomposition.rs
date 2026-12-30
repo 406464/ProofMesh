@@ -1,6 +1,91 @@
 use super::*;
 
 #[tokio::test]
+async fn reflector_exact_signed_codes_replay_but_compiler_diagnostics_are_not_codes() {
+    for detail in [
+        "REFLECTOR_EQUIVALENT_TO_PARENT",
+        "REFLECTOR_DUPLICATE_CHILD",
+        "REFLECTOR_TRIVIAL_CHILD",
+        "REFLECTOR_UNUSED_CHILD",
+        "REFLECTOR_PROBE_INCONCLUSIVE",
+        "Target.lean:5:2: error: REFLECTOR_UNUSED_CHILD",
+        "REFLECTOR_UNUSED_CHILD\n",
+        "REFLECTOR_UNKNOWN",
+    ] {
+        let repo = MemRepo::default();
+        repo.0.lock().unwrap().leaf = Some(sample_leaf());
+        let api = FakeApi::new(
+            true,
+            Ok(TrustedJobStatus::Completed {
+                outcome: "failed".into(),
+                trusted: true,
+                verified: false,
+                failure_class: Some("proof_rejected".into()),
+                receipt_json: json!({
+                    "outcome":"failed", "trusted":true, "failure_class":"proof_rejected",
+                    "capability":"lean4:l1", "detail":detail
+                }),
+            }),
+        );
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+            .with_glue_inline_wait(Duration::ZERO);
+        let input = sample_decomp_input("submit_refinement", Some("probe"), &"c".repeat(64));
+        let expected = match detail {
+            "REFLECTOR_EQUIVALENT_TO_PARENT"
+            | "REFLECTOR_DUPLICATE_CHILD"
+            | "REFLECTOR_TRIVIAL_CHILD"
+            | "REFLECTOR_UNUSED_CHILD" => detail,
+            _ => "COMPILE_ERROR",
+        };
+        for _ in 0..2 {
+            let outcome = bridge
+                .dispatch_mcp_decomposition(input.clone())
+                .await
+                .unwrap();
+            let McpDecompositionOutcome::Rejected(result) = outcome else {
+                panic!("unexpected outcome {outcome:?}");
+            };
+            assert_eq!(result["error_code"], expected);
+        }
+        assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+        assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn reflector_inconclusive_is_an_infrastructure_fault_not_a_split_rejection() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = FakeApi::new(
+        true,
+        Ok(TrustedJobStatus::Completed {
+            outcome: "infra_fault".into(),
+            trusted: true,
+            verified: false,
+            failure_class: Some("environment".into()),
+            receipt_json: json!({
+                "outcome":"infra_fault","trusted":true,"failure_class":"environment",
+                "capability":"lean4:l1","detail":"REFLECTOR_PROBE_INCONCLUSIVE"
+            }),
+        }),
+    );
+    let bridge =
+        ExternalVerifierBridge::new(repo.clone(), api).with_glue_inline_wait(Duration::ZERO);
+    let input = sample_decomp_input("submit_skeleton", Some("probe-budget"), &"f".repeat(64));
+    assert!(matches!(
+        bridge.dispatch_mcp_decomposition(input).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    let state = repo.0.lock().unwrap();
+    assert!(state.committed_decomps.is_empty());
+    let stored = state.jobs.values().next().unwrap();
+    let result: Value = serde_json::from_str(stored.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(result["execution_class"], "ENV_FAULT");
+    assert_eq!(result["retryable"], true);
+    assert!(result.get("error_code").is_none());
+}
+
+#[tokio::test]
 async fn decomposition_commits_on_trusted_pass_and_replays_after_decomposed() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());
@@ -336,6 +421,8 @@ fn commit_decomposition_request_deserializes_with_defaulted_optional_fields() {
     let parsed: CommitDecompositionRequest = serde_json::from_str(&minimal_legacy_json).unwrap();
     assert_eq!(parsed.operation, "submit_skeleton");
     assert_eq!(parsed.parent_node_id, "n-1");
+    assert!(parsed.authenticated_member.is_none());
+    assert!(!parsed.authenticated_admin);
     assert!(parsed.lease_epoch.is_none());
     assert!(parsed.expected_version.is_none());
     assert!(parsed.glue_helpers.is_empty());

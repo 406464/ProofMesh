@@ -450,7 +450,11 @@ impl SettingsControlService for HostSettingsService {
             .map(|_| ())
     }
 
-    async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError> {
+    async fn planner_permission(&self) -> Result<AdminSetting, DomainError> {
+        self.settings.planner_permission().await
+    }
+
+    async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting<Value>>, DomainError> {
         self.settings.list_settings().await
     }
 
@@ -459,7 +463,7 @@ impl SettingsControlService for HostSettingsService {
         name: &str,
         expected: i64,
         value: &Value,
-    ) -> Result<AdminSetting, DomainError> {
+    ) -> Result<AdminSetting<Value>, DomainError> {
         self.settings.set(name, expected, value).await
     }
 }

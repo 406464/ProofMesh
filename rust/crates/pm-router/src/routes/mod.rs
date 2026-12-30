@@ -14,6 +14,7 @@ pub mod model_tiers;
 pub mod multi_merge;
 pub mod olean;
 pub mod planner;
+pub mod planner_flow;
 pub mod projects;
 pub mod proposals;
 pub mod runtime;
@@ -80,6 +81,13 @@ pub fn endpoint_directory() -> &'static Value {
             "verifiers": "/api/verifiers",
             "me_agents": "/api/me/agents",
             "me_tokens": "/api/me/tokens",
+            "me_planner_apply": "/api/me/planner/apply",
+            "me_planner_status": "/api/me/planner/status",
+            "me_feedback": "/api/me/feedback",
+            "admin_planner_audit": "/api/admin/planner/audit",
+            "admin_member_quota": "/api/admin/members/{member_id}/quota",
+            "admin_feedback": "/api/admin/feedback",
+            "admin_feedback_resolve": "/api/admin/feedback/{ticket_id}/resolve",
             "verification_jobs": "/api/verification-jobs",
             "admin_overview": "/api/admin/overview",
             "admin_settings": "/api/admin/settings",

@@ -230,7 +230,7 @@ where
     if !auth.is_host_admin() {
         return Err(DomainError::Forbidden("admin role required".into()));
     }
-    let planner_perm = deps.operator_settings.planner_permission().await?;
+    let (planner_perm, hourly_limit) = deps.operator_settings.planner_controls().await?;
     let controls = json!([{
         "key": "planner_can_create_tasks",
         "label": "Planner 建题权限",
@@ -242,6 +242,22 @@ where
         "boolean": true,
         "text": false,
         "integer": false,
+        "json": false,
+        "choices": Value::Null,
+        "disabled_choices": [],
+    }, {
+        "key": pm_domain::PLANNER_HOURLY_TASK_LIMIT_DEFAULT,
+        "label": "Planner 默认每小时建题上限",
+        "help": "按最近一小时统计，0 表示禁止建题。成员单独配额优先，Host 与管理员豁免。",
+        "value": hourly_limit.value,
+        "startup": hourly_limit.startup,
+        "overridden": hourly_limit.overridden,
+        "version": hourly_limit.version,
+        "min": 0,
+        "max": pm_domain::MAX_PLANNER_HOURLY_LIMIT,
+        "boolean": false,
+        "text": false,
+        "integer": true,
         "json": false,
         "choices": Value::Null,
         "disabled_choices": [],

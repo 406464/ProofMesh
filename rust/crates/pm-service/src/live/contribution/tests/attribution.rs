@@ -49,13 +49,102 @@ fn ancestor_shares_ignore_repeated_templates_and_pruned_branches() {
         .clone();
     assert_eq!(members.len(), 2);
     assert_eq!(members[0]["member"], "A");
-    assert_eq!(members[0]["impact_score"], 14.);
+    assert_eq!(members[0]["impact_score"], 5.6);
     assert_eq!(members[0]["online"], true);
-    assert_eq!(members[1]["impact_score"], 1.4);
+    assert_eq!(members[1]["impact_score"], 0.);
+    // A stale merge flag cannot pay an open tree.
+    raw.nodes[0].root_merge_verified = true;
+    assert_eq!(report(&raw).leaderboards["members"], json!(members));
+    raw.nodes[3].status = "VERIFIED".into();
+    raw.nodes[3].contributor = Some("A".into());
+    assert_eq!(
+        settlement_weights(&raw.nodes).unwrap(),
+        BTreeMap::from([("A", 11_200_000)])
+    );
     raw.nodes[3].statement = "q 2".into();
+    // The one-child root is a continuation and the split was self-solved.
     assert_eq!(
         report(&raw).leaderboards["members"][0]["impact_score"],
-        14.7
+        11.9
+    );
+}
+
+#[test]
+fn subtree_budgets_conserve_points_before_and_after_merge() {
+    for width in [2, 3, 10, 17] {
+        let mut root = node("root", None, "Plan", "DECOMPOSED", "P");
+        root.difficulty = "normal".into();
+        let mut nodes = vec![root];
+        for i in 0..width {
+            let name = format!("solver_{i}");
+            nodes.push(node(&name, Some("root"), &name, "VERIFIED", &name));
+        }
+        let unmerged = nodes.clone();
+        let partial = settlement_weights(&unmerged).unwrap();
+        assert!(!partial.contains_key("Plan"));
+        let projection = report(&ContributionInputs {
+            nodes: unmerged.clone(),
+            ..Default::default()
+        });
+        let plan = projection.leaderboards["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["member"] == "Plan")
+            .unwrap();
+        assert_eq!(plan["estimated_split_score"], 1.2);
+        assert_eq!(plan["total_score"], 0.);
+        assert!(partial.values().sum::<u64>() <= 4_800_000);
+        nodes[0].root_merge_verified = true;
+        let settled = settlement_weights(&nodes).unwrap();
+        assert_eq!(settled["Plan"], 1_200_000);
+        assert!(settled.values().sum::<u64>() <= 6_000_000);
+        assert_eq!(settlement_weights(&nodes).unwrap(), settled);
+        nodes[0].low_quality_split_penalty = 2;
+        assert_eq!(settlement_weights(&nodes).unwrap()["Plan"], 400_000);
+        nodes[0].split_invalidated = true;
+        assert_eq!(settlement_weights(&nodes).unwrap(), partial);
+    }
+}
+
+#[test]
+fn branch_cap_does_not_steal_from_a_sibling_or_restart_on_a_cycle() {
+    let mut nodes = vec![
+        node("r", None, "R", "DECOMPOSED", "P"),
+        node("a", Some("r"), "A", "DECOMPOSED", "A"),
+        node("b", Some("r"), "B", "VERIFIED", "B"),
+        node("c", Some("a"), "C", "VERIFIED", "C"),
+        node("d", Some("a"), "D", "VERIFIED", "D"),
+        node("x", Some("x"), "X", "VERIFIED", "X"),
+        node("y", Some("missing"), "Y", "VERIFIED", "Y"),
+    ];
+    nodes[0].root_merge_verified = true;
+    nodes[1].difficulty = "chore".into();
+    let expected = BTreeMap::from([
+        ("R", 2_800_000),
+        ("A", 400_000),
+        ("B", 5_600_000),
+        ("C", 800_000),
+        ("D", 800_000),
+    ]);
+    assert_eq!(settlement_weights(&nodes).unwrap(), expected);
+    nodes.reverse();
+    assert_eq!(settlement_weights(&nodes).unwrap(), expected);
+}
+
+#[test]
+fn corrupt_multi_root_task_cannot_mint_another_budget() {
+    let mut nodes = vec![
+        node("a", None, "A", "VERIFIED", "A"),
+        node("b", None, "B", "VERIFIED", "B"),
+        node("c", None, "C", "VERIFIED", "C"),
+    ];
+    nodes[0].task_id = "bad".into();
+    nodes[1].task_id = "bad".into();
+    nodes[2].task_id = "good".into();
+    assert_eq!(
+        settlement_weights(&nodes).unwrap(),
+        BTreeMap::from([("C", 14_000_000)])
     );
 }
 #[test]

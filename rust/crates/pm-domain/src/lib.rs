@@ -39,6 +39,12 @@ pub const SERVICE_NAME: &str = "ProofMesh";
 /// Domain-level error taxonomy shared across data, service, and router layers.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DomainError {
+    #[error("PLANNER_TASK_RATE_LIMITED")]
+    PlannerTaskRateLimited(PlannerQuota),
+    #[error("PLANNER_APPLY_COOLDOWN")]
+    PlannerCooldown(i64),
+    #[error("FEEDBACK_RATE_LIMITED")]
+    FeedbackLimit,
     #[error("{0}")]
     BadRequest(String),
     #[error("{0}")]
@@ -153,6 +159,7 @@ mod metrics;
 pub mod multi_merge;
 pub mod olean;
 mod planner;
+pub mod planner_flow;
 pub mod projects;
 mod proof;
 mod queue;

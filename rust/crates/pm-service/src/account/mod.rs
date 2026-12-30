@@ -814,6 +814,15 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
     }
 
     pub async fn manage_github(&self, body: Value, now: f64) -> Result<Value, DomainError> {
+        self.manage_github_as("host", body, now).await
+    }
+
+    pub async fn manage_github_as(
+        &self,
+        actor: &str,
+        body: Value,
+        now: f64,
+    ) -> Result<Value, DomainError> {
         let data = body
             .as_object()
             .ok_or_else(|| DomainError::BadRequest("expected JSON object".into()))?;
@@ -891,7 +900,7 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             }
         };
         self.repo
-            .manage_github(action, now)
+            .manage_github_as(actor, action, now)
             .await
             .map_err(DataError::into_domain)
     }

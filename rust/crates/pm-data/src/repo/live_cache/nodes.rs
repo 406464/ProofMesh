@@ -9,7 +9,7 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(600);
 // Only the two source fields selected by the contribution scorer can affect the
 // count. An in-place correction may have the same byte length and node version.
 const METADATA: &str = "
-SELECT node_id, parent_node_id, version, status, difficulty, contributor,
+SELECT task_id, node_id, parent_node_id, version, status, difficulty, contributor,
        model_id, harness, statement, xmin::text::bigint AS source_writer,
        CASE WHEN contributor IS NOT NULL AND status IN ('VERIFIED','DECOMPOSED')
             THEN concat_ws('/', tableoid, ctid, xmin, version, status)

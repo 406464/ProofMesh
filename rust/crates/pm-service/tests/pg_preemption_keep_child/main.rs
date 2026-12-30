@@ -56,8 +56,8 @@ impl Fixture {
             .await
             .unwrap();
         sqlx::raw_sql(
-            r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
-               VALUES ('t','Demo','2 + 2 = 4','["Init"]','lean');
+            r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
+               VALUES ('t','Demo','2 + 2 = 4','["Init"]','lean','Ada');
                INSERT INTO nodes(task_id,node_id,status,statement,imports)
                VALUES ('t','root','OPEN','2 + 2 = 4','[]'),
                       ('t','shared','VERIFIED','2 < 3','[]')"#,
@@ -152,6 +152,8 @@ fn refinement(now: f64) -> CommitDecompositionRequest {
         operation: "submit_refinement".into(),
         parent_node_id: "root".into(),
         member_key: "Ada".into(),
+        authenticated_member: Some("Ada".into()),
+        authenticated_admin: false,
         agent_id: "Ada:1".into(),
         lease_epoch: Some(1),
         expected_version: Some(1),

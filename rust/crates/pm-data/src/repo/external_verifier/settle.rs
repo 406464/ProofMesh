@@ -42,13 +42,23 @@ async fn lock_job_node(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     job_id: &str,
 ) -> Result<(), DataError> {
-    sqlx::query(
-        "SELECT 1 FROM nodes n JOIN external_verification_jobs j USING (node_id)
-         WHERE j.job_id = $1 AND j.pending FOR UPDATE OF n",
+    // Only a formal proof can publish (or discard) a first-proof family.
+    // Discover the ID via MVCC; never take the job lock ahead of graph locks.
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT node_id,operation FROM external_verification_jobs WHERE job_id=$1 AND pending",
     )
     .bind(job_id)
     .fetch_optional(&mut **tx)
     .await?;
+    if let Some((id, operation)) = row {
+        if operation == "submit_proof" {
+            crate::repo::first_proof_settle::lock_family(tx, &id, false).await?;
+        }
+        sqlx::query("SELECT 1 FROM nodes WHERE node_id=$1 FOR UPDATE")
+            .bind(&id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    }
     Ok(())
 }
 
@@ -93,5 +103,6 @@ async fn end_failed_proof(
     .bind(&job.member_id)
     .execute(&mut **tx)
     .await?;
+    crate::repo::first_proof_settle::rollback(tx, &job.node_id, now).await?;
     Ok(())
 }

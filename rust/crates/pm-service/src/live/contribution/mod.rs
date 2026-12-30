@@ -17,13 +17,16 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const SCORING_FORMULA: &str = concat!(
-    "[VERIFIED] impact_score = difficulty-weighted leaves (2/6/14) + productive ancestor shares ",
-    "(20% of leaf points, halved per extra level, quartered for same member, zero for same-template splits); ",
-    "total_score = impact_score; time and self-reported tokens are statistics only; ",
+    "[VERIFIED] subtree_cap = min(inherited budget, difficulty points 2/6/14); ",
+    "single child inherits budget, otherwise 80% shared equally among active branches and ",
+    "up to 20% for a productive split after full merge verification ",
+    "(quarter for self-only work, zero for repeats or invalidations, divided by 1 + penalty); ",
+    "total_score = impact_score; estimated_split_score is a pending upper bound only; ",
+    "time and self-reported tokens are statistics only; ",
     "share_pct = round(total_score / sum_all_total_scores * 100, 1) (0 if no points)"
 );
 
-/// Same unrounded contribution weights for gateway snapshots and the live board.
+/// Same cent-denominated contributions for gateway snapshots and the live board.
 pub fn settlement_weights(
     nodes: &[pm_domain::ContributionNode],
 ) -> Result<BTreeMap<&str, u64>, DomainError> {
@@ -32,9 +35,10 @@ pub fn settlement_weights(
         .map(|node| (node.node_id.as_str(), node))
         .collect();
     Ok(proof_impact(nodes, &by_id)?
+        .earned
         .into_iter()
-        .filter(|(_, score)| *score > 0.)
-        .map(|(member, score)| (member, ((score * 1_000_000.).round() as u64).max(1)))
+        .filter(|(_, cents)| *cents > 0)
+        .map(|(member, cents)| (member, cents * 10_000))
         .collect())
 }
 
@@ -156,7 +160,7 @@ pub(super) fn aggregate(
     let impact = if boards == Boards::Full {
         proof_impact(&input.nodes, &nodes)?
     } else {
-        BTreeMap::new()
+        Default::default()
     };
     for n in &input.nodes {
         let Some(author) = n.contributor.as_deref() else {
@@ -306,10 +310,12 @@ pub(super) fn aggregate(
         }
         let seconds = round(counts.active_seconds, 1);
         let minutes = round(seconds / 60., 2);
-        let impact = round(impact.get(name).copied().unwrap_or_default(), 2);
+        let pending = impact.pending.get(name).copied().unwrap_or_default() as f64 / 100.;
+        let impact = impact.earned.get(name).copied().unwrap_or_default() as f64 / 100.;
         let score = impact;
         total += score;
         let mut row = counts.breakdown();
+        row["estimated_split_score"] = json!(pending);
         let metrics = json!({"member":name,"models":known_names(person.models),"harnesses":known_names(person.harnesses),
             "verified_lines":person.lines,"assisted_handoffs":person.handoffs.len(),"useful_replan_triggers":person.triggers.len(),
             "active_seconds":seconds,"active_minutes":minutes,"verify_calls":person.verify_calls,"compile_seconds":round(person.compile_ms as f64 / 1000.,2),

@@ -115,6 +115,14 @@ pub(super) async fn read_json_body<T: for<'de> Deserialize<'de>>(
     request: Request,
     limit: usize,
 ) -> Result<T, ApiError> {
+    let bytes = read_json_bytes(request, limit).await?;
+    serde_json::from_slice(&bytes).map_err(|_| ApiError::bad_request("invalid_json"))
+}
+
+pub(super) async fn read_json_bytes(
+    request: Request,
+    limit: usize,
+) -> Result<axum::body::Bytes, ApiError> {
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -126,13 +134,12 @@ pub(super) async fn read_json_body<T: for<'de> Deserialize<'de>>(
             "expected application/json",
         ));
     }
-    let bytes = to_bytes(request.into_body(), limit)
+    to_bytes(request.into_body(), limit)
         .await
-        .map_err(|_| ApiError::payload_too_large("payload_too_large"))?;
-    serde_json::from_slice(&bytes).map_err(|_| ApiError::bad_request("invalid_json"))
+        .map_err(|_| ApiError::payload_too_large("payload_too_large"))
 }
 
-async fn authorize_member(
+pub(super) async fn authorize_member(
     state: &AppState,
     headers: &HeaderMap,
     now: f64,

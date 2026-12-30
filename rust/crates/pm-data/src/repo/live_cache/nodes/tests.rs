@@ -72,7 +72,7 @@ async fn pg_idle_hits_rotate_bounded_checks_without_reloading_unchanged_bodies()
     // Isolated to this connection, with the same source types as nodes.
     sqlx::query(
         "CREATE TEMP TABLE nodes AS
-         SELECT i AS seq, 'n'||i AS node_id, NULL::text AS parent_node_id, 1 AS version,
+         SELECT i AS seq, 't'||i AS task_id, 'n'||i AS node_id, NULL::text AS parent_node_id, 1 AS version,
                 CASE WHEN i%2=0 THEN 'VERIFIED' ELSE 'DECOMPOSED' END AS status,
                 'normal'::text AS difficulty, 'demo'::text AS contributor, 'm'::text AS model_id,
                 NULL::text AS harness, 'True'::text AS statement, $1::text AS verified_body,

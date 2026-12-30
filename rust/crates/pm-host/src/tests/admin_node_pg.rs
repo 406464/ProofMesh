@@ -78,14 +78,14 @@ async fn run(dsn: String, schema: String) {
     .unwrap();
     sqlx::raw_sql(
         "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
-         VALUES ('demo', 'Demo', 'P', '[]', 'lean');
+         VALUES ('demo', 'Demo', 'P', '[]', 'lean'),('other-states','Other','Q','[]','lean');
          INSERT INTO nodes(node_id, task_id, statement, imports, status)
          VALUES ('parent','demo','P','[]','DECOMPOSED');
          INSERT INTO nodes(node_id, task_id, statement, imports, status, parent_node_id,
                            contributor, claimed_by, harness, verified_body)
          VALUES ('leaf','demo','Q','[]','VERIFIED','parent','Proxy:cli','Proxy:cli','cli','proof');
          INSERT INTO nodes(node_id, task_id, statement, imports, status)
-         SELECT s, 'demo','X','[]',s FROM unnest(ARRAY['OPEN','LEASED','NEEDS_REPLAN','PRUNED']) AS s;"
+         SELECT s, 'other-states','X','[]',s FROM unnest(ARRAY['OPEN','LEASED','NEEDS_REPLAN','PRUNED']) AS s;"
     ).execute(pool.pool()).await.unwrap();
     let tokens = format!("Ops:{ADMIN}:admin;Proxy:{MEMBER}:prover");
     let config = HostConfig::from_lookup(lookup(&[
@@ -215,6 +215,7 @@ async fn run(dsn: String, schema: String) {
     assert_eq!(board["members"][0]["member"], "Alice");
     assert_eq!(board["members"][0]["impact_score"], 6.0);
     assert_eq!(board["members"][1]["member"], "Bob");
+    assert_eq!(board["members"][1]["impact_score"], 0.0);
     let repo = PgRepositories::new(pool.clone());
     let raw = repo
         .leaderboard_projection(pm_router::now_seconds(), 90.)
@@ -223,7 +224,7 @@ async fn run(dsn: String, schema: String) {
     let weights = pm_service::live::settlement_weights(&raw.contributions.nodes).unwrap();
     assert_eq!(
         weights,
-        std::collections::BTreeMap::from([("Alice", 6_000_000), ("Bob", 1_200_000)])
+        std::collections::BTreeMap::from([("Alice", 6_000_000)])
     );
     let credits = send(&app, "/api/tasks/demo/credits", ops, None, StatusCode::OK).await;
     assert_eq!(credits["contributors"][0]["contributor"], "Alice:claude");
@@ -265,5 +266,68 @@ async fn run(dsn: String, schema: String) {
     assert_eq!(latest.history.len(), 2);
     assert_eq!(latest.history[0].new_contributor, winner.new_contributor);
     assert_eq!(latest.history[1].new_contributor, "Alice:claude");
+    legacy_split_contract(&pool, &repo).await;
     pool.close().await;
+}
+
+async fn legacy_split_contract(pool: &PgPoolHandle, repo: &PgRepositories) {
+    // This fixture exercises evidence projection and settlement, not the verifier.
+    let weight = || async {
+        let raw = repo.leaderboard_projection(1., 90.).await.unwrap();
+        pm_service::live::settlement_weights(&raw.contributions.nodes)
+            .unwrap()
+            .get("Planner")
+            .copied()
+            .unwrap_or(0)
+    };
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status,merged_source)
+         VALUES ('split','Split','P','[]','lean','PREFLIGHT_PASSED','sample');
+         INSERT INTO nodes(node_id,task_id,parent_node_id,statement,imports,status,contributor)
+         VALUES ('split-root','split',NULL,'P','[]','DECOMPOSED','Planner:cli'),
+                ('left','split','split-root','A','[]','VERIFIED','Ada'),
+                ('right','split','split-root','B','[]','VERIFIED','Bo');
+         SELECT points_invalidate_split('old','old-split',1,'REPLAN','Planner');"
+    ).execute(pool.pool()).await.unwrap();
+    // A merged source and terminal nodes without a FULL receipt do not pay.
+    assert_eq!(weight().await, 0);
+    let full = "INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,
+                    duration_ms,lean_error_digest,verifiable_fact,compiler_checked)
+                SELECT node_id,lease_epoch,'FULL','lean',1,1,0,'','fixture',1
+                FROM nodes WHERE node_id='split-root'";
+    let merge = || async {
+        let mut tx = pool.pool().begin().await.unwrap();
+        sqlx::query(full).execute(&mut *tx).await.unwrap();
+        sqlx::query("SELECT points_freeze_legacy_penalties('split')")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    merge().await;
+    assert_eq!(weight().await, 600_000);
+    sqlx::query("SELECT points_invalidate_split('other','other-split',1,'REPLAN','Planner')")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    merge().await;
+    // Repeated FULL or later unrelated incidents cannot reprice this split.
+    assert_eq!(weight().await, 600_000);
+    for _ in 0..2 {
+        sqlx::query(
+            "SELECT points_invalidate_split(task_id,node_id,version,'TAUTOLOGICAL_SPLIT','Planner')
+                     FROM nodes WHERE node_id='split-root'",
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(weight().await, 0);
+    }
+    let risk: i64 = sqlx::query_scalar(
+        "SELECT low_quality_split_penalty FROM points_split_risk WHERE member_id='planner'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(risk, 3);
 }

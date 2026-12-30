@@ -21,6 +21,7 @@ fn unused_domain<T>() -> Result<T, DomainError> {
 #[derive(Clone, Default)]
 pub(super) struct InMemoryPlannerRepo {
     settings: Arc<Mutex<BTreeMap<String, RuntimeSettingRecord>>>,
+    pub(super) exhausted: Arc<Mutex<BTreeMap<String, PlannerQuota>>>,
     created_tasks: Arc<Mutex<Vec<String>>>,
     policy_updates: Arc<Mutex<Vec<UpdateTaskPolicyDbParams>>>,
 }
@@ -125,6 +126,11 @@ impl PlannerWriteRepository for InMemoryPlannerRepo {
         &self,
         params: &CreateTaskDbParams,
     ) -> Result<TaskPolicyMetadata, DomainError> {
+        if let Some(member) = &params.planner_charged_to {
+            if let Some(quota) = self.exhausted.lock().unwrap().get(member) {
+                return Err(DomainError::PlannerTaskRateLimited(quota.clone()));
+            }
+        }
         self.created_tasks
             .lock()
             .unwrap()

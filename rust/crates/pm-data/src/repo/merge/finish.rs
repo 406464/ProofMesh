@@ -92,6 +92,7 @@ impl PgRepositories {
             .bind(format!("Trusted full-file Lean preflight {request_id}"))
             .execute(&mut *tx)
             .await?;
+            self.enqueue_merged_splits(&mut tx, &task.task_id).await?;
         }
         tx.commit().await?;
         Ok(applied)

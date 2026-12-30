@@ -24,6 +24,7 @@ pub(super) async fn prune(
     let checked_at = crate::lease_clock::lease_now(tx, req.now)
         .await
         .map_err(crate::DataError::into_domain)?;
+    crate::repo::points_outbox::invalidate_replanned_splits(tx, &plan.cleanup_scope).await?;
     // 8. Force-release active sessions & remove outgoing shared edges on target + pruned nodes.
     sqlx::query(
         "UPDATE contribution_sessions
@@ -128,6 +129,7 @@ pub(super) async fn update_target(
     tx: &mut PgConnection,
     req: &ApplyReplanDecompositionRequest,
     target_version: i32,
+    actor: Option<&str>,
 ) -> Result<i32, DomainError> {
     // 10. Update target node to DECOMPOSED with new verified glue & bumped version.
     let parent_imports_json = serde_json::to_string(&req.parent_imports)
@@ -141,6 +143,8 @@ pub(super) async fn update_target(
              initial_activity_deadline_at = NULL, session_deadline_at = NULL,
              max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0,
              contributor = NULL,
+             split_author_member = CASE WHEN $6::text IS NULL THEN $7::text
+                 ELSE (SELECT proposer_member FROM replan_proposals WHERE proposal_id=$6) END,
              glue_proof = $1, glue_helpers = $2,
              verified_body = NULL, verified_helpers = '',
              draft_checkpoint = NULL, first_false_family = NULL, first_false_version = NULL,
@@ -153,6 +157,8 @@ pub(super) async fn update_target(
     .bind(&parent_imports_json)
     .bind(&req.target_node_id)
     .bind(target_version)
+    .bind(req.proposal_id.as_deref())
+    .bind(actor)
     .fetch_one(&mut *tx)
     .await
     .map_err(map_sqlx)?;

@@ -80,6 +80,8 @@ fn decomp_input(sub: &str) -> McpDecompositionDispatchInput {
             parent_node_id: "n-1".into(),
             agent_id: "Ada:1".into(),
             member_key: "Ada".into(),
+            authenticated_member: Some("Ada".into()),
+            authenticated_admin: false,
             lease_epoch: Some(2),
             expected_version: None,
             glue_proof:

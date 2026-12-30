@@ -15,7 +15,10 @@ pub(super) async fn load(
     dashboard: bool,
     include_raw_sessions: bool,
 ) -> Result<History, DataError> {
-    let nodes = cache.nodes(db).await?;
+    let mut nodes = cache.nodes(db).await?;
+    if nodes.iter().any(|n| n.status == "DECOMPOSED") {
+        project_split_evidence(db, &mut nodes).await?;
+    }
     let loaded = cache.sessions(db, dashboard, include_raw_sessions).await?;
     Ok(History {
         inputs: ContributionInputs {
@@ -28,6 +31,59 @@ pub(super) async fn load(
         active_seconds: loaded.active_seconds,
         recent: loaded.recent,
     })
+}
+
+// A source-cache hit proves nothing about a later merge, replan or incident.
+// Always read current evidence in the same repeatable-read transaction.
+async fn project_split_evidence(
+    db: &mut PgConnection,
+    nodes: &mut [ContributionNode],
+) -> Result<(), DataError> {
+    let mut evidence: std::collections::HashMap<_, _> = sqlx::query_as::<_, (String, bool, bool, i64)>(
+        "WITH merged AS (
+            SELECT DISTINCT t.task_id
+            FROM tasks t JOIN nodes root ON root.task_id=t.task_id
+            WHERE t.status IN ('PREFLIGHT_PASSED','GOLDBACH_PROVED')
+            AND (t.merged_source IS NOT NULL OR t.merged_manifest_json IS NOT NULL)
+            AND root.parent_node_id IS NULL AND root.status='DECOMPOSED'
+            AND EXISTS (
+                SELECT 1 FROM verifications v
+                WHERE v.node_id = root.node_id AND v.lease_epoch = root.lease_epoch
+                  AND v.tier='FULL' AND v.backend='lean'
+                  AND v.ok=1 AND v.guard_ok=1 AND v.compiler_checked=1
+                  AND v.counts_toward_job_outcome=1
+            )
+         )
+         SELECT n.node_id,
+            n.parent_node_id IS NULL AND m.task_id IS NOT NULL,
+            EXISTS (
+                SELECT 1 FROM points_claim_outbox o
+                WHERE o.claim_type='SPLIT_INVALIDATED'
+                  AND (o.task_id, o.node_id, o.node_version)=(n.task_id, n.node_id, n.version)
+            ),
+            CASE WHEN m.task_id IS NOT NULL
+                THEN COALESCE(f.low_quality_split_penalty, 0)
+                ELSE COALESCE(r.low_quality_split_penalty, 0) END::bigint
+         FROM nodes n
+         LEFT JOIN merged m ON m.task_id=n.task_id
+         LEFT JOIN points_legacy_split_penalties f ON f.node_id=n.node_id AND f.node_version=n.version
+         LEFT JOIN points_split_risk r ON r.member_id=lower(btrim(split_part(n.contributor, ':', 1)))
+         WHERE n.status='DECOMPOSED'",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|(id, merged, invalid, penalty)| (id, (merged, invalid, penalty)))
+    .collect();
+    for node in nodes.iter_mut().filter(|n| n.status == "DECOMPOSED") {
+        if let Some((merged, invalid, penalty)) = evidence.remove(&node.node_id) {
+            node.root_merge_verified = merged;
+            node.split_invalidated = invalid;
+            node.low_quality_split_penalty = u64::try_from(penalty)
+                .map_err(|_| DataError::Decode("negative split penalty".into()))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -70,6 +126,7 @@ pub(super) fn record_completion(recent: &mut Vec<(f64, usize)>, at: Option<f64>,
 impl DecodeRow for ContributionNode {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
+            task_id: row.try_get("task_id")?,
             node_id: row.try_get("node_id")?,
             parent_node_id: row.try_get("parent_node_id")?,
             version: row.try_get("version")?,

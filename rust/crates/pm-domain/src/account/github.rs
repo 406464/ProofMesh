@@ -8,6 +8,15 @@ pub const GITHUB_WEB_TOKEN_PREFIX: &str = "pm_web_";
 pub const GITHUB_FLOW_TTL_SECS: f64 = 600.0;
 pub const GITHUB_SESSION_TTL_SECS: f64 = 8.0 * 3600.0;
 
+/// Roles and the Planner decision from one membership snapshot. Device login
+/// can report why a requested role is missing, but must never apply for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceMemberGrants {
+    pub member_id: String,
+    pub roles: Vec<String>,
+    pub planner_cooldown_until: Option<f64>,
+}
+
 /// Persistent GitHub CLI Device Flow record stored in `github_device_flows` (`C-021`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingDeviceFlowRecord {

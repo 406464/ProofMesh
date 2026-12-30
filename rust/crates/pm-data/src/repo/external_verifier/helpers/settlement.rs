@@ -128,7 +128,7 @@ pub(in crate::repo::external_verifier) async fn settle_decomposition(
     let Selection { auto_close } = serde_json::from_str(&existing.payload_json)
         .map_err(|e| DataError::Decode(format!("invalid decomposition payload: {e}")))?;
     if auto_close.is_empty() {
-        return execute_commit_decomposition_in_tx(repo, commit_req, sp, settlement_time, false)
+        return execute_commit_decomposition_in_tx(repo, commit_req, sp, settlement_time, false, 0)
             .await;
     }
     // Removing a child must not bypass the normal new-node uniqueness check.
@@ -143,8 +143,15 @@ pub(in crate::repo::external_verifier) async fn settle_decomposition(
         )));
     }
     if !commit_req.children.is_empty() || !commit_req.shared_child_ids.is_empty() {
-        return execute_commit_decomposition_in_tx(repo, commit_req, sp, settlement_time, false)
-            .await;
+        return execute_commit_decomposition_in_tx(
+            repo,
+            commit_req,
+            sp,
+            settlement_time,
+            false,
+            auto_close.len(),
+        )
+        .await;
     }
 
     // Attribute the parent leaf to the original submitter, with one proof

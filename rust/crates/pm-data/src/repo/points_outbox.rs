@@ -172,6 +172,17 @@ impl PointsRepository for PgRepositories {
             evidence["node_version"] = json!(version);
             evidence["settled_at"] = json!(settled_at);
             let key = points_idempotency_key(&kind, &task, &node, version, &source);
+            if kind == "SPLIT_INVALIDATED" {
+                return Ok(PendingPointsClaim {
+                    event_id,
+                    payload: json!({
+                        "claim_type": kind, "idempotency_key": key,
+                        "user_id": member, "member_login": member,
+                        "task_id": task, "node_id": node, "node_version": version,
+                        "reason": evidence["reason"],
+                    }),
+                });
+            }
             if !source.is_empty() {
                 evidence["source_leaf"] = json!(source);
             }
@@ -206,11 +217,27 @@ impl PointsRepository for PgRepositories {
         decision: &Value,
     ) -> Result<(), DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        sqlx::query("UPDATE points_claim_outbox SET delivered_at = now(), decision = $2 WHERE event_id = $1 AND delivered_at IS NULL")
-            .bind(event_id)
-            .bind(decision)
-            .execute(&mut *tx)
-            .await?;
+        let penalty = decision["low_quality_split_penalty"]
+            .as_i64()
+            .filter(|count| *count >= 0);
+        sqlx::query(
+            "WITH completed AS (
+                UPDATE points_claim_outbox SET delivered_at=now(), decision=$2
+                WHERE event_id=$1 AND delivered_at IS NULL
+                RETURNING member_id, claim_type
+             )
+             INSERT INTO points_split_penalties AS stored (member_id, low_quality_split_penalty)
+             SELECT lower(member_id), $3 FROM completed
+             WHERE claim_type='SPLIT_INVALIDATED' AND $3::bigint IS NOT NULL
+             ON CONFLICT (member_id) DO UPDATE
+             SET low_quality_split_penalty=greatest(stored.low_quality_split_penalty,
+                                                   excluded.low_quality_split_penalty)",
+        )
+        .bind(event_id)
+        .bind(decision)
+        .bind(penalty)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -295,97 +322,176 @@ impl PgRepositories {
         let Some(startup_mode) = self.points_startup_mode else {
             return Ok(());
         };
-        sqlx::query(ENQUEUE_CLAIMS)
-            .bind(claim_type)
-            .bind(node_id)
-            .bind(member_id)
-            .bind(settled_at)
-            .bind(startup_mode)
+        if claim_type == "DECOMP_ACCEPTED" {
+            // This records the split identity and sibling statements only.
+            // It must not result in an HTTP claim before FULL verification.
+            sqlx::query(FREEZE_SPLIT)
+                .bind(node_id)
+                .bind(member_id)
+                .bind(startup_mode)
+                .execute(&mut **tx)
+                .await?;
+        } else if claim_type == "PROOF_SOLVED" {
+            sqlx::query(ENQUEUE_PROOF)
+                .bind(node_id)
+                .bind(member_id)
+                .bind(settled_at)
+                .bind(startup_mode)
+                .execute(&mut **tx)
+                .await?;
+        } else {
+            return Err(DataError::InvalidInput("unknown Points claim".into()));
+        }
+        Ok(())
+    }
+
+    /// Called only in the transaction writing a fresh successful FULL receipt.
+    pub(super) async fn enqueue_merged_splits(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        task_id: &str,
+    ) -> Result<(), DataError> {
+        sqlx::query("SELECT points_freeze_legacy_penalties($1)")
+            .bind(task_id)
             .execute(&mut **tx)
             .await?;
+        if self.points_startup_mode.is_some() {
+            sqlx::query(ENQUEUE_MERGED_SPLITS)
+                .bind(task_id)
+                .execute(&mut **tx)
+                .await?;
+        }
         Ok(())
     }
 }
 
-// Freeze the lineage and sibling statements at the same snapshot as the terminal
-// write. Never include proof bodies or call an external service in this transaction.
-const ENQUEUE_CLAIMS: &str = r#"
-WITH RECURSIVE lineage AS (
-    SELECT n.task_id, n.node_id, n.parent_node_id, n.difficulty, n.version AS node_version,
-           $1::text AS kind, $3::text AS member, -1 AS depth, ARRAY[n.node_id] AS path,
-           COALESCE(n.settlement_mode, (
-               SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
-                                      WHEN '"legacy"' THEN 'legacy'
-                                      ELSE NULL END
-               FROM runtime_settings WHERE name = 'scoring_mode'
-           ), $5) AS settlement_mode
-    FROM nodes n
-    WHERE n.node_id = $2
-    UNION ALL
-    SELECT p.task_id, p.node_id, p.parent_node_id, child.difficulty, p.version,
-           'DECOMP_ACCEPTED', btrim(split_part(p.contributor, ':', 1)), child.depth + 1,
-           child.path || p.node_id,
-           COALESCE(p.settlement_mode, (
-               SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
-                                      WHEN '"legacy"' THEN 'legacy'
-                                      ELSE NULL END
-               FROM runtime_settings WHERE name = 'scoring_mode'
-           ), $5)
-    FROM lineage child
-    JOIN nodes p ON p.node_id = child.parent_node_id AND p.task_id = child.task_id
-    WHERE $1 = 'PROOF_SOLVED' AND p.status <> 'PRUNED' AND NOT p.node_id = ANY(child.path)
-), decomposition_parents AS (
-    SELECT DISTINCT task_id, node_id AS parent_node_id, node_version AS parent_version
-    FROM lineage
-    WHERE kind = 'DECOMP_ACCEPTED' AND settlement_mode = 'microservice'
-), missing_evidence AS (
-    SELECT p.*
-    FROM decomposition_parents p
-    WHERE NOT EXISTS (
-        SELECT 1 FROM points_decomposition_evidence e
-        WHERE e.parent_node_id = p.parent_node_id
-          AND e.parent_version = p.parent_version
-    )
-), frozen_evidence AS (
-    INSERT INTO points_decomposition_evidence(
-        parent_node_id, parent_version, task_id, sibling_statements
-    )
-    SELECT m.parent_node_id, m.parent_version, m.task_id,
-           COALESCE(
-               jsonb_agg(c.statement ORDER BY c.seq) FILTER (WHERE c.node_id IS NOT NULL),
-               '[]'::jsonb
-           )
-    FROM missing_evidence m
-    LEFT JOIN nodes c ON c.parent_node_id = m.parent_node_id
-                     AND c.task_id = m.task_id
-                     AND c.status <> 'PRUNED'
-    GROUP BY m.parent_node_id, m.parent_version, m.task_id
-    ORDER BY m.parent_node_id, m.parent_version
-    ON CONFLICT (parent_node_id, parent_version) DO NOTHING
-    RETURNING parent_node_id, parent_version
+const FREEZE_SPLIT: &str = r#"
+INSERT INTO points_decomposition_evidence(
+    parent_node_id, parent_version, task_id, sibling_statements, split_member_id
 )
-INSERT INTO points_claim_outbox
-    (claim_type, task_id, node_id, node_version, member_id, difficulty,
-     settled_at, source_leaf, extra_evidence,
-     evidence_parent_node_id, evidence_parent_version)
-SELECT l.kind, l.task_id, l.node_id, l.node_version, l.member, l.difficulty, $4,
-       CASE WHEN l.depth >= 0 THEN $2 ELSE '' END,
-       CASE WHEN l.kind = 'DECOMP_ACCEPTED' THEN jsonb_build_object(
-           'verified_leaf', l.depth >= 0, 'ancestor_depth', greatest(0, l.depth),
-           'solver_login', CASE WHEN l.depth >= 0 THEN $3 END
-       ) ELSE jsonb_build_object(
-           'parent_author', (SELECT p.contributor FROM nodes p WHERE p.node_id = l.parent_node_id)
-       ) END,
-       CASE WHEN l.kind = 'DECOMP_ACCEPTED' THEN l.node_id END,
-       CASE WHEN l.kind = 'DECOMP_ACCEPTED' THEN l.node_version END
-FROM lineage l
-WHERE l.settlement_mode = 'microservice'
-  AND (l.depth = -1 OR EXISTS (
-      SELECT 1 FROM nodes n
-      WHERE n.node_id = l.node_id AND n.task_id = l.task_id
-        AND n.status = 'DECOMPOSED' AND l.member <> ''
-  ))
-ORDER BY l.node_id, l.node_version, CASE WHEN l.depth >= 0 THEN $2 ELSE '' END, l.kind
+SELECT n.node_id, n.version, n.task_id, COALESCE((
+    SELECT jsonb_agg(c.statement ORDER BY c.seq)
+    FROM nodes c WHERE c.parent_node_id=n.node_id AND c.task_id=n.task_id
+    AND c.status<>'PRUNED'
+), '[]'::jsonb), $2
+FROM nodes n
+WHERE n.node_id=$1 AND n.status='DECOMPOSED'
+AND COALESCE(n.settlement_mode, (
+    SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
+                            WHEN '"legacy"' THEN 'legacy' END
+    FROM runtime_settings WHERE name='scoring_mode'
+), $3)='microservice'
+ON CONFLICT (parent_node_id, parent_version) DO NOTHING
+"#;
+
+/// The caller holds the ordered subtree and task locks. Invalidate the old
+/// generation before any version bump, prune or attribution reset.
+pub(super) async fn invalidate_replanned_splits(
+    tx: &mut sqlx::PgConnection,
+    scope: &[String],
+) -> Result<(), pm_domain::DomainError> {
+    sqlx::query(
+        "SELECT points_invalidate_split(task_id, node_id, version, 'REPLAN',
+                    split_part(contributor, ':', 1))
+         FROM nodes WHERE node_id=ANY($1)
+           AND status IN ('DECOMPOSED','NEEDS_REPLAN') AND glue_proof IS NOT NULL
+         ORDER BY node_id",
+    )
+    .bind(scope)
+    .execute(tx)
+    .await
+    .map_err(DataError::from)
+    .map_err(DataError::into_domain)?;
+    Ok(())
+}
+
+// Follow ownership edges only. A DAG reuse edge cannot mint another proof
+// budget. Child counts include the unresolved siblings, not just winners.
+const ENQUEUE_PROOF: &str = r#"
+WITH RECURSIVE lineage AS (
+    SELECT n.task_id, n.node_id, n.parent_node_id, n.difficulty, n.version,
+           ARRAY[n.node_id] AS path
+    FROM nodes n
+    WHERE n.node_id=$1 AND n.status='VERIFIED'
+    AND COALESCE(n.settlement_mode, (
+        SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
+                                WHEN '"legacy"' THEN 'legacy' END
+        FROM runtime_settings WHERE name='scoring_mode'
+    ), $4)='microservice'
+    UNION ALL
+    SELECT p.task_id, p.node_id, p.parent_node_id, p.difficulty, p.version,
+           c.path || p.node_id
+    FROM lineage c
+    JOIN nodes p ON p.node_id=c.parent_node_id AND p.task_id=c.task_id
+    WHERE p.status <> 'PRUNED' AND NOT p.node_id=ANY(c.path)
+)
+INSERT INTO points_claim_outbox(
+    claim_type, task_id, node_id, node_version, member_id, difficulty,
+    settled_at, extra_evidence
+)
+SELECT 'PROOF_SOLVED', n.task_id, n.node_id, n.version, $2, n.difficulty, $3,
+    jsonb_build_object(
+        'parent_author', (SELECT contributor FROM nodes WHERE node_id=n.parent_node_id),
+        'subtree_path', (SELECT jsonb_agg(jsonb_build_object(
+            'node_id', l.node_id, 'difficulty', l.difficulty,
+            'child_count', (SELECT count(*) FROM nodes c WHERE c.task_id=l.task_id
+                AND c.parent_node_id=l.node_id AND c.status<>'PRUNED')
+        ) ORDER BY cardinality(l.path) DESC) FROM lineage l)
+    )
+FROM lineage n WHERE n.node_id=$1 AND EXISTS (
+    SELECT 1 FROM lineage WHERE parent_node_id IS NULL
+)
+ON CONFLICT (claim_type, task_id, node_id, node_version, source_leaf) DO NOTHING
+"#;
+
+const ENQUEUE_MERGED_SPLITS: &str = r#"
+WITH RECURSIVE live AS (
+    SELECT node_id, parent_node_id, status, difficulty, version,
+           nullif(btrim(split_part(contributor, ':', 1)), '') AS member,
+           count(*) OVER (PARTITION BY parent_node_id) AS siblings
+    FROM nodes WHERE task_id=$1 AND status <> 'PRUNED'
+), tree AS (
+    SELECT n.node_id, n.status, n.version, n.member, n.difficulty,
+           ARRAY[n.node_id] AS ids, jsonb_build_array() AS ancestors
+    FROM live n WHERE n.parent_node_id IS NULL AND n.siblings=1
+    UNION ALL
+    SELECT c.node_id, c.status, c.version, c.member, c.difficulty, p.ids || c.node_id,
+           p.ancestors || jsonb_build_object('node_id', p.node_id,
+               'difficulty', p.difficulty, 'child_count', c.siblings)
+    FROM tree p JOIN live c ON c.parent_node_id=p.node_id
+), solved AS (
+    SELECT ancestor, min(lower(t.member)) AS first_solver, max(lower(t.member)) AS last_solver
+    FROM tree t CROSS JOIN LATERAL unnest(t.ids) AS a(ancestor)
+    WHERE t.status='VERIFIED' AND t.member IS NOT NULL GROUP BY ancestor
+), child_counts AS (
+    SELECT parent_node_id, count(*) AS children FROM live GROUP BY parent_node_id
+)
+INSERT INTO points_claim_outbox(
+    claim_type, task_id, node_id, node_version, member_id, difficulty, settled_at,
+    extra_evidence, evidence_parent_node_id, evidence_parent_version
+)
+SELECT 'DECOMP_ACCEPTED', $1, n.node_id, n.version, e.split_member_id, n.difficulty,
+       extract(epoch FROM statement_timestamp()),
+       jsonb_build_object(
+           'merged', true, 'verified_leaf', true,
+           'self_decomposed', s.first_solver=lower(e.split_member_id)
+                              AND s.last_solver=lower(e.split_member_id),
+           'reduction_bps', CASE WHEN c.children=1 THEN 0 ELSE 10000 END,
+           'subtree_path', n.ancestors || jsonb_build_object('node_id', n.node_id,
+               'difficulty', n.difficulty, 'child_count', c.children)
+       ), n.node_id, n.version
+FROM tree n
+JOIN points_decomposition_evidence e ON e.task_id=$1
+    AND e.parent_node_id=n.node_id AND e.parent_version=n.version
+JOIN solved s ON s.ancestor=n.node_id
+JOIN child_counts c ON c.parent_node_id=n.node_id
+WHERE n.status='DECOMPOSED' AND e.split_member_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM points_claim_outbox o
+    WHERE o.claim_type='SPLIT_INVALIDATED' AND o.task_id=$1
+      AND o.node_id=n.node_id AND o.node_version=n.version
+  )
+ORDER BY n.node_id
 ON CONFLICT (claim_type, task_id, node_id, node_version, source_leaf) DO NOTHING
 "#;
 

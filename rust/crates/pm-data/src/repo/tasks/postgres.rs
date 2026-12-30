@@ -301,7 +301,7 @@ impl TaskRepository for PgRepositories {
         let mut tx = self.pool.begin_read_only().await?;
         let rows = sqlx::query(
             "SELECT node_id, version, dispatch_paused, claimed_by, lease_epoch, lease_expires_at,
-                    CASE WHEN status = 'LEASED' AND lease_expires_at <= $2 THEN 'OPEN'
+                    CASE WHEN status = 'LEASED' AND lease_expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id) THEN 'OPEN'
                          ELSE status END AS status
              FROM nodes WHERE task_id = $1 AND status != 'PRUNED' ORDER BY seq",
         )
