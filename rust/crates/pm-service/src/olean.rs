@@ -64,15 +64,16 @@ fn visible(auth: &AuthContext, row: &OleanRecord) -> bool {
     if scope.scope_kind == "base" || auth.roles.contains("admin") || auth.trusted_verifier {
         return true;
     }
-    if auth.roles.contains("planner") {
-        // Standalone project caches have no task owners.
-        return if scope.task_id.is_some() {
-            row.task_planner
-        } else {
-            row.project_member
-        };
+    // A named planner is also a prover. A task they do not manage may
+    // still authorize their active lease or project membership explicitly.
+    if auth.roles.contains("planner")
+        && ((scope.task_id.is_some() && row.task_planner)
+            || (scope.task_id.is_none() && row.project_member))
+    {
+        return true;
     }
-    row.policy_current
+    pm_domain::member_allows_role(&auth.roles, "prover")
+        && row.policy_current
         && match scope.access_policy.as_str() {
             "active_claimers" => row.active_claim,
             "project_members" => row.project_member,

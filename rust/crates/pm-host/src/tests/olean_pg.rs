@@ -151,6 +151,19 @@ async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
     check(register(&project).bearer_auth(ADMIN), 200).await;
     check(grant("project", MEMBER), 503).await;
     check(grant("project", OTHER), 403).await;
+    // A planner who neither owns nor co-plans this task still qualifies
+    // as an explicitly authorized project member, but not for older grants.
+    check(grant("project", THIRD), 403).await;
+    sqlx::query("UPDATE pm_projects SET members=ARRAY['Third'] WHERE project_id='proj'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    check(grant("project", THIRD), 503).await;
+    check(grant("initial", THIRD), 403).await;
+    assert_eq!(
+        check(visible(THIRD), 200).await["snapshots"][0]["snapshot_id"],
+        "project"
+    );
     sqlx::query("UPDATE pm_projects SET members='{}'")
         .execute(pool.pool())
         .await

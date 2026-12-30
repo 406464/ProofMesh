@@ -98,6 +98,31 @@ async fn olean_refuses_anonymous_draft_unnamed_and_instance() {
 }
 
 #[test]
+fn olean_planner_retains_scoped_prover_grants() {
+    let planner = caller("planner");
+    let mut row = OleanRecord {
+        release: release(),
+        task_planner: false,
+        active_claim: true,
+        project_member: false,
+        policy_current: true,
+    };
+    assert!(visible(&planner, &row));
+    row.policy_current = false;
+    assert!(!visible(&planner, &row));
+    row.policy_current = true;
+    row.active_claim = false;
+    assert!(!visible(&planner, &row));
+    row.project_member = true;
+    row.release.snapshot.project_id = Some("proj".into());
+    row.release.snapshot.access_policy = "project_members".into();
+    assert!(row.release.valid());
+    assert!(visible(&planner, &row));
+    row.release.snapshot.access_policy = "planners_only".into();
+    assert!(!visible(&planner, &row));
+}
+
+#[test]
 fn olean_rejects_untrusted_metadata() {
     let entry = release();
     assert!(entry.valid());
