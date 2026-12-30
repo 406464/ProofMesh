@@ -56,8 +56,11 @@ impl AdmissionPolicy {
     ) -> Result<(), DomainError> {
         let verifier = verifier.ok_or_else(|| {
             DomainError::ServiceUnavailable(
-                "ADMISSION_UNAVAILABLE: ask the operator to configure a trusted Lean verifier"
-                    .into(),
+                if task.shared_prelude.is_empty() {
+                    "ADMISSION_UNAVAILABLE: ask the operator to configure a trusted Lean verifier".into()
+                } else {
+                    "ADMISSION_UNAVAILABLE: shared_prelude requires a trusted Lean verifier; omit it or ask the operator to configure one".into()
+                },
             )
         })?;
         for (probe, mode) in self.checks() {

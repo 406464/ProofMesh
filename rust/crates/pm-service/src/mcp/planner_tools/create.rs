@@ -15,15 +15,18 @@ pub(super) fn input(args: &Value, backend: &str) -> Result<CreateTaskInput, Doma
             "create_task only creates independent roots; use decompose_node for subgoals".into(),
         ));
     }
-    if args
-        .get("backend")
-        .and_then(Value::as_str)
-        .is_some_and(|b| b != backend)
-    {
-        return Err(DomainError::BadRequest(
-            "task backend must match the configured Host backend".into(),
-        ));
-    }
+    // An isolated mock Host may exercise the real Lean queue for one
+    // task. The inverse would let a Planner skip configured Lean checks.
+    let backend = match args.get("backend") {
+        None | Some(Value::Null) => backend,
+        Some(Value::String(b)) if b == "lean" => "lean",
+        Some(Value::String(b)) if b == "mock" && backend == "mock" => "mock",
+        _ => {
+            return Err(DomainError::BadRequest(
+                "backend must be lean; mock is only available on a mock Host".into(),
+            ))
+        }
+    };
     Ok(CreateTaskInput {
         task_id: args
             .get("task_id")
@@ -72,4 +75,21 @@ fn admission_refuses_cross_task_parameters_and_backend_override() {
     }
     assert_eq!(input(&root, "lean").unwrap().backend, "lean");
     assert_eq!(input(&root, "mock").unwrap().backend, "mock");
+}
+
+#[test]
+fn admission_backend_defaults_to_host_and_can_only_upgrade_to_lean() {
+    let mut args = json!({"module_name":"Demo.Top","frozen_statement":"True"});
+    for default in ["mock", "lean"] {
+        args["backend"] = Value::Null;
+        assert_eq!(input(&args, default).unwrap().backend, default);
+        args["backend"] = json!("lean");
+        assert_eq!(input(&args, default).unwrap().backend, "lean");
+        args["backend"] = json!("mock");
+        assert_eq!(input(&args, default).is_ok(), default == "mock");
+        for bad in [json!(""), json!("other"), json!(false)] {
+            args["backend"] = bad;
+            assert!(input(&args, default).is_err());
+        }
+    }
 }

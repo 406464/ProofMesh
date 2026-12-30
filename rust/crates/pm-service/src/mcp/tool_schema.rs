@@ -432,7 +432,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "module_name":{"type":"string","minLength":1,
                     "pattern":r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$"},
                 "frozen_statement":nonempty(), "root_node_id":entity_id(),
-                "imports":modules(), "backend":{"type":"string","enum":["lean","mock"]},
+                "imports":modules(), "backend":{"type":"string","enum":["lean","mock"],"description":"Defaults to the Host backend. A mock Host also accepts explicit lean. A Lean Host never accepts mock."},
                 "allowed_imports":modules(),
                 "shared_prelude":{"type":"string",
                     "description":"Non-empty declarations require a signed Lean admission check in the configured Host environment."},
