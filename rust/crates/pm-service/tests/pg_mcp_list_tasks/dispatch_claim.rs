@@ -384,7 +384,7 @@ async fn pressure_uses_current_version_streak_and_rechecks_filters_on_claim() {
          INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
             lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest)
          SELECT 'pit',2,CASE WHEN i=2 THEN 'OTHER' ELSE 'LOCAL_STUCK' END,
-            i::text,'','','','','unknown','','' FROM generate_series(1,23) i ORDER BY i;
+            i::text,'','','','','unknown','','' FROM generate_series(1,23) AS sample(i) ORDER BY sample.i;
          INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
             lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest)
          VALUES ('pit',1,'OTHER','older','','','','','unknown','',''),
