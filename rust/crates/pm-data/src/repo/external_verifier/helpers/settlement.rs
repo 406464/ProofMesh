@@ -110,7 +110,12 @@ pub(in crate::repo::external_verifier) async fn record_external_verification_run
         // lease. Attribute both to the original session, never today's owner.
         // Replans do not require a prover lease. Never treat queue time or
         // wall-clock audit duration as compiler time on older verifiers.
-        let compile_ms = val["compile_ms"].as_i64().unwrap_or_default().max(0);
+        // This optional observation can be unsigned. Bound it at the Host's
+        // one-day runner ceiling for statistics, never use it for scoring.
+        let compile_ms = val["compile_ms"]
+            .as_i64()
+            .filter(|ms| (0..=86_400_000).contains(ms))
+            .unwrap_or_default();
         sqlx::query(
             "UPDATE contribution_sessions
              SET verify_calls = LEAST(verify_calls::bigint + 1, 2147483647)::integer,

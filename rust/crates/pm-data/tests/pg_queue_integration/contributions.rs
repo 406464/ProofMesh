@@ -57,6 +57,7 @@ async fn remote_metrics_are_atomic_scoped_and_idempotent() {
         (3, r#"{"ok":true,"elapsed_ms":231000}"#, false),
         (4, r#"{"ok":true,"compile_ms":-99}"#, false),
         (5, r#"{"ok":true,"compile_ms":1200}"#, false),
+        (6, r#"{"ok":true,"compile_ms":86400001}"#, false),
     ] {
         let job = reserve("verify_draft", id);
         assert!(f.repo.reserve_external_job(&job).await.unwrap().inserted);
@@ -68,10 +69,10 @@ async fn remote_metrics_are_atomic_scoped_and_idempotent() {
             .unwrap();
         assert!(!settled.pending);
     }
-    assert_eq!(counters(&f).await, [(4, 1431)]);
+    assert_eq!(counters(&f).await, [(5, 1431)]);
 
     // Successful terminal settlement closes the session before the audit.
-    let job = reserve("submit_proof", 6);
+    let job = reserve("submit_proof", 7);
     assert!(f.repo.reserve_external_job(&job).await.unwrap().inserted);
     let proof = verified_req(
         "leaf",
@@ -96,7 +97,7 @@ async fn remote_metrics_are_atomic_scoped_and_idempotent() {
             .await
             .unwrap();
         assert!(!done.pending);
-        assert_eq!(counters(&f).await, [(5, 1431)]);
+        assert_eq!(counters(&f).await, [(6, 1431)]);
     }
     assert_eq!(
         f.session_tokens("leaf", lease.lease_epoch).await.0,
