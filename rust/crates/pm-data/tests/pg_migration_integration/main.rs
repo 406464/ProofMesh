@@ -213,14 +213,25 @@ async fn assert_claim_indexes(pool: &PgPoolHandle) {
     .await
     .unwrap();
     sqlx::query(
+        "INSERT INTO nodes(node_id, task_id, statement, imports, depends_on, status)
+         VALUES ('N-wide-root', 'T-wide-deps', 'True', '[]', '[]', 'OPEN')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
         "INSERT INTO nodes(node_id, task_id, parent_node_id, statement, imports, depends_on, status)
-         VALUES ('N-wide-deps', 'T-wide-deps', 'N-root', 'True', '[]', $1, 'OPEN')",
+         VALUES ('N-wide-deps', 'T-wide-deps', 'N-wide-root', 'True', '[]', $1, 'OPEN')",
     )
     .bind(&large_deps_json)
     .execute(pool.pool())
     .await
     .unwrap();
-    sqlx::query("DELETE FROM nodes WHERE task_id = 'T-wide-deps'")
+    sqlx::query("DELETE FROM nodes WHERE node_id = 'N-wide-deps'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM nodes WHERE node_id = 'N-wide-root'")
         .execute(pool.pool())
         .await
         .unwrap();
