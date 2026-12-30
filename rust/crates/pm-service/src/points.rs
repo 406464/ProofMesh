@@ -475,38 +475,18 @@ impl PointsServiceClient {
     }
 }
 
-/// Host-measured presence and cumulative activity fields that `proofmesh-points`
-/// fills with zero/empty placeholders (`PublicPointsMember`). `combine_leaderboards`
-/// must overwrite these from `native` rather than leaving dummy placeholders.
-const HOST_MEMBER_METADATA_KEYS: &[&str] = &[
-    "online",
-    "models",
-    "harnesses",
-    "verified_lines",
-    "verify_calls",
-    "compile_seconds",
-    "self_reported_input_tokens",
-    "self_reported_output_tokens",
-    "assisted_handoffs",
-    "useful_replan_triggers",
-    "sessions",
-    "active_minutes",
-    "active_seconds",
-    "research_events",
-    "research_self_reported_tokens",
-    "self_reported_tokens",
-];
-
-/// Enrich Season (`proofmesh-points`) rows with host-side participation and
-/// activity metadata, rebuild the season Markdown summary, and attach the
-/// all-time `historical_leaderboard` so UI/MCP callers can switch between
-/// Season S1 and All-Time Legacy views without losing veteran records.
+/// Enrich Season (`proofmesh-points`) rows with live `online` presence and
+/// cluster-level totals while advertising on-demand `scope=historical`
+/// availability (`historical_available` + `historical_members_total`) without
+/// bloating regular S1 polls or overwriting S1 activity fields with all-time
+/// totals.
 pub fn combine_leaderboards(mut points: Value, native: &Value) -> Value {
     for key in ["tasks_total", "tasks_merged", "models", "harnesses", "totals"] {
         if let Some(value) = native.get(key) {
             points[key] = value.clone();
         }
     }
+    let historical_count = native["members"].as_array().map_or(0, Vec::len);
     if let (Some(members), Some(native_members)) = (
         points["members"].as_array_mut(),
         native["members"].as_array(),
@@ -520,35 +500,48 @@ pub fn combine_leaderboards(mut points: Value, native: &Value) -> Value {
             if let (Some(scored), Some(metadata)) =
                 (member.as_object_mut(), matching.and_then(Value::as_object))
             {
-                for &key in HOST_MEMBER_METADATA_KEYS {
-                    if let Some(value) = metadata.get(key) {
-                        scored.insert(key.to_string(), value.clone());
-                    }
-                }
-                for (key, value) in metadata {
-                    if !key.contains("score")
-                        && key != "share_pct"
-                        && key != "member"
-                        && key != "verified_leaves"
-                        && key != "accepted_decompositions"
-                    {
-                        scored.entry(key.clone()).or_insert_with(|| value.clone());
-                    }
+                if let Some(online) = metadata.get("online") {
+                    scored.insert("online".to_string(), online.clone());
                 }
             }
         }
     }
-    points["leaderboard_markdown"] =
-        serde_json::json!(crate::live::leaderboard_markdown(&points["members"]));
-    points["historical_leaderboard"] = serde_json::json!({
+    points["historical_available"] = serde_json::json!(true);
+    points["historical_members_total"] = serde_json::json!(historical_count);
+    points
+}
+
+/// Build a compact single-member historical rank & score summary from `native`
+/// for `GET /api/leaderboard?scope=historical&member=<login>` so personal
+/// account pages never need to download the full all-time member list.
+pub fn extract_historical_member(native: &Value, target_member: &str) -> Value {
+    let needle = target_member.trim();
+    let members = native["members"].as_array();
+    let total = members.map_or(0, Vec::len);
+    let summary = members.and_then(|rows| {
+        rows.iter().enumerate().find_map(|(idx, row)| {
+            let name = row["member"].as_str()?.trim();
+            if !name.eq_ignore_ascii_case(needle) {
+                return None;
+            }
+            Some(serde_json::json!({
+                "rank": idx + 1,
+                "member": row["member"],
+                "total_score": row["total_score"],
+                "share_pct": row["share_pct"],
+                "verified_leaves": row["verified_leaves"],
+                "accepted_decompositions": row["accepted_decompositions"],
+                "assisted_handoffs": row["assisted_handoffs"],
+            }))
+        })
+    });
+    serde_json::json!({
         "scoring_source": "legacy",
         "tasks_total": native.get("tasks_total").cloned().unwrap_or_else(|| serde_json::json!(0)),
         "tasks_merged": native.get("tasks_merged").cloned().unwrap_or_else(|| serde_json::json!(0)),
-        "members": native.get("members").cloned().unwrap_or_else(|| serde_json::json!([])),
-        "scoring_formula": native.get("scoring_formula").cloned().unwrap_or_else(|| serde_json::json!("")),
-        "leaderboard_markdown": native.get("leaderboard_markdown").cloned().unwrap_or_else(|| serde_json::json!("")),
-    });
-    points
+        "historical_members_total": total,
+        "member_summary": summary,
+    })
 }
 
 #[cfg(test)]
@@ -557,7 +550,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn combine_leaderboards_overwrites_zero_placeholders_and_embeds_historical_board() {
+    fn combine_leaderboards_keeps_payload_compact_and_preserves_season_activity_boundary() {
         let points = serde_json::json!({
             "tasks_total": 0,
             "tasks_merged": 0,
@@ -591,7 +584,7 @@ mod tests {
             "models": [],
             "harnesses": [],
             "scoring_formula": "Dynamic Pool & Incentive Engine",
-            "leaderboard_markdown": "stale",
+            "leaderboard_markdown": "### ProofMesh leaderboard\n\n    Ada | 15.36 pts",
             "scoring_source": "proofmesh-points",
             "reward_highlights": []
         });
@@ -602,51 +595,23 @@ mod tests {
                 {
                     "member": "Grace",
                     "total_score": 420.0,
-                    "impact_score": 420.0,
-                    "effort_score": 0.0,
+                    "share_pct": 80.0,
                     "verified_leaves": 60,
                     "accepted_decompositions": 12,
-                    "share_pct": 80.0,
-                    "online": true,
-                    "models": ["gpt-6.3-astra"],
-                    "harnesses": ["codex"],
-                    "verified_lines": 4800,
-                    "verify_calls": 95,
-                    "compile_seconds": 310.0,
-                    "self_reported_input_tokens": 50000,
-                    "self_reported_output_tokens": 10000,
                     "assisted_handoffs": 8,
-                    "useful_replan_triggers": 3,
-                    "sessions": 40,
+                    "online": true,
                     "active_minutes": 512.5,
-                    "active_seconds": 30750.0,
-                    "research_events": 2,
-                    "research_self_reported_tokens": 1500,
                     "self_reported_tokens": 60000
                 },
                 {
                     "member": "ada",
                     "total_score": 105.0,
-                    "impact_score": 105.0,
-                    "effort_score": 0.0,
+                    "share_pct": 20.0,
                     "verified_leaves": 18,
                     "accepted_decompositions": 4,
-                    "share_pct": 20.0,
-                    "online": true,
-                    "models": ["claude-opus-5-5"],
-                    "harnesses": ["Antigravity"],
-                    "verified_lines": 1240,
-                    "verify_calls": 31,
-                    "compile_seconds": 88.4,
-                    "self_reported_input_tokens": 12000,
-                    "self_reported_output_tokens": 3000,
                     "assisted_handoffs": 5,
-                    "useful_replan_triggers": 2,
-                    "sessions": 14,
+                    "online": true,
                     "active_minutes": 145.25,
-                    "active_seconds": 8715.0,
-                    "research_events": 1,
-                    "research_self_reported_tokens": 400,
                     "self_reported_tokens": 15000
                 }
             ],
@@ -659,35 +624,26 @@ mod tests {
         let combined = combine_leaderboards(points, &native);
         assert_eq!(combined["tasks_total"], 120);
         assert_eq!(combined["tasks_merged"], 45);
+        assert_eq!(combined["historical_available"], true);
+        assert_eq!(combined["historical_members_total"], 2);
+        assert!(combined.get("historical_leaderboard").is_none());
+
         let ada = &combined["members"][0];
-        // Season scores and season leaf/decomp counts stay strictly S1:
         assert_eq!(ada["total_score"], 15.36);
-        assert_eq!(ada["verified_leaves"], 2);
-        assert_eq!(ada["accepted_decompositions"], 1);
-        // Host-measured presence & activity overwrite dummy zero placeholders:
         assert_eq!(ada["online"], true);
-        assert_eq!(ada["models"], serde_json::json!(["claude-opus-5-5"]));
-        assert_eq!(ada["harnesses"], serde_json::json!(["Antigravity"]));
-        assert_eq!(ada["verified_lines"], 1240);
-        assert_eq!(ada["assisted_handoffs"], 5);
-        assert_eq!(ada["useful_replan_triggers"], 2);
-        assert_eq!(ada["sessions"], 14);
-        assert_eq!(ada["active_minutes"], 145.25);
-        assert_eq!(ada["self_reported_tokens"], 15000);
-        let md = combined["leaderboard_markdown"].as_str().unwrap();
-        assert!(md.contains(
-            "Ada | 15.36 pts (100.0%) | 2 leaves, 1 decompositions, 5 handoffs, 2 replan triggers"
-        ));
-        assert!(md.contains(
-            "145.25 active min [SERVER-MEASURED] | 15000 tokens [SELF-REPORTED]"
-        ));
-        // Historical board preserves all veteran contributors (including Grace who has 0 S1 points):
-        let hist = &combined["historical_leaderboard"];
-        assert_eq!(hist["scoring_source"], "legacy");
-        assert_eq!(hist["scoring_formula"], "legacy formula");
-        assert_eq!(hist["members"].as_array().unwrap().len(), 2);
-        assert_eq!(hist["members"][0]["member"], "Grace");
-        assert_eq!(hist["members"][0]["total_score"], 420.0);
+        // All-time activity totals must NOT overwrite S1 season zeroes:
+        assert_eq!(ada["active_minutes"], 0.0);
+        assert_eq!(ada["assisted_handoffs"], 0);
+        assert_eq!(ada["self_reported_tokens"], 0);
+
+        let single = extract_historical_member(&native, " ADA ");
+        assert_eq!(single["historical_members_total"], 2);
+        assert_eq!(single["member_summary"]["rank"], 2);
+        assert_eq!(single["member_summary"]["total_score"], 105.0);
+        assert_eq!(single["member_summary"]["verified_leaves"], 18);
+
+        let missing = extract_historical_member(&native, "nobody");
+        assert!(missing["member_summary"].is_null());
     }
 
     #[tokio::test]
