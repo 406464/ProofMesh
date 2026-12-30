@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod preemption;
+mod pure_release;
 mod quota;
 mod runner;
 mod settlement;

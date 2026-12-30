@@ -16,6 +16,11 @@ pub(super) fn reply(
             "Use your assigned agent_id for Prover tools: {agent_id}"
         ));
     }
+    if session.notice_recipient().is_some() {
+        instructions.push(
+            r#"On connection, read _meta["proofmesh/broadcasts"] or call notices(action="list", unread=true). After reading each notice, call notices(action="ack", notice_id=<id>) to stop repeat delivery."#.to_string(),
+        );
+    }
     instructions.push(DECOMPOSITION_GUIDANCE.to_string());
     if matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance() {
         instructions.push(catalog::PLANNER_REFLECTOR.to_string());
@@ -35,4 +40,32 @@ pub(super) fn reply(
         result["instructions"] = Value::String(instructions.join("\n"));
     }
     rpc_ok(rpc_id, result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_notice_recipients_are_prompted_to_read_then_ack() {
+        for (member, agent) in [(None, None), (Some("Ada"), None), (None, Some("Ada:1"))] {
+            let session = McpSession::from_auth(AuthContext {
+                member_id: member.map(str::to_owned),
+                agent_id: agent.map(str::to_owned),
+                ..Default::default()
+            });
+            let McpOutcome::Reply(response) = reply(&session, json!(1), &json!({}), false) else {
+                panic!("missing initialize response")
+            };
+            let prompt = response["result"]["instructions"].as_str().unwrap();
+            let recipient = member.is_some() || agent.is_some();
+            for hint in [
+                "proofmesh/broadcasts",
+                r#"notices(action="list", unread=true)"#,
+                r#"notices(action="ack", notice_id=<id>)"#,
+            ] {
+                assert_eq!(prompt.contains(hint), recipient);
+            }
+        }
+    }
 }
