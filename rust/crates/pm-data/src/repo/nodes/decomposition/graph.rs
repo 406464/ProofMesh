@@ -67,13 +67,17 @@ pub(crate) async fn validate(
 
     let switches = crate::repo::split_switches(db, task_id).await?;
     let count = shared.len() + req.children.len() + inlined_count;
-    if admission && !switches.topology {
-        if req.operation == "submit_refinement" && !(2..=4).contains(&count) {
+    // Mock jobs commit directly, without Lean admission or child inlining.
+    // Check their original refinement bounds here, after receipt replay.
+    if !switches.topology && (admission || backend == "mock") {
+        // Legacy MCP counted the submitted list, before shared edges were deduplicated.
+        let submitted = req.shared_child_ids.len() + req.children.len();
+        if req.operation == "submit_refinement" && !(2..=4).contains(&submitted) {
             return Err(DataError::Conflict(
                 "REFLECTOR_FANOUT: a refinement requires 2 to 4 total child hypotheses".into(),
             ));
         }
-        if !switches.observe {
+        if admission && !switches.observe {
             return Ok(());
         }
     }
