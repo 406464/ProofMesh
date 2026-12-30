@@ -8,9 +8,9 @@ mod impact;
 mod tests;
 
 use super::{decimal_round as round, tiers::TierConfig};
-use attribution::{
-    known_names, public_attribution_key, MAX_PUBLIC_HARNESS_BYTES, MAX_PUBLIC_MODEL_BYTES,
-};
+#[cfg(test)]
+use attribution::MAX_PUBLIC_HARNESS_BYTES;
+use attribution::{known_names, public_attribution_key, HarnessNames, MAX_PUBLIC_MODEL_BYTES};
 use impact::proof_impact;
 use pm_domain::{canonical_member, ContributionInputs, DomainError};
 use serde_json::{json, Value};
@@ -98,6 +98,7 @@ struct Groups<'a> {
     members: BTreeMap<&'a str, Member<'a>>,
     models: BTreeMap<String, Counts>,
     harnesses: BTreeMap<&'a str, Counts>,
+    harness_names: HarnessNames<'a>,
 }
 impl<'a> Groups<'a> {
     fn record(
@@ -107,12 +108,12 @@ impl<'a> Groups<'a> {
         harness: &'a str,
     ) -> (&mut Member<'a>, &mut Counts, &mut Counts) {
         let model = public_attribution_key(model, MAX_PUBLIC_MODEL_BYTES);
-        let aggregate_harness = if harness == "unknown" {
+        let member_harness = self.harness_names.canonical(harness);
+        let aggregate_harness = if member_harness == "unknown" {
             "other"
         } else {
-            public_attribution_key(harness, MAX_PUBLIC_HARNESS_BYTES)
+            member_harness
         };
-        let member_harness = public_attribution_key(harness, MAX_PUBLIC_HARNESS_BYTES);
         let person = self.members.entry(member).or_default();
         person.models.insert(model);
         person.harnesses.insert(member_harness);
