@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-pub(super) fn probe_lean_version(
+pub(crate) fn probe_lean_version(
     sandbox: &SandboxConfig,
     lean_bin: &Path,
     lean_path: &str,
@@ -41,7 +41,7 @@ pub(super) fn probe_lean_version(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn compile_one_module(
+pub(crate) fn compile_one_module(
     sandbox: &SandboxConfig,
     lean_bin: &Path,
     lean_path: &str,
