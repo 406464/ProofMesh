@@ -215,15 +215,28 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
         Ok(auth) => auth,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    let pairs = match parse_pairs(request.uri()) {
+        Ok(pairs) => pairs,
+        Err(error) => return error.into_response(),
+    };
+    let historical_only = match query_value(&pairs, "scope") {
+        None | Some("season") => false,
+        Some("historical" | "legacy" | "all_time") => true,
+        Some(_) => return ApiError::bad_request("invalid_leaderboard_scope").into_response(),
+    };
     if let Some(response) = state
         .traffic
         .preflight(request.method(), &auth, Query::BOARD)
     {
         return response;
     }
-    let points_board = match state.points() {
-        Some(points) => points.leaderboard().await,
-        None => None,
+    let points_board = if historical_only {
+        None
+    } else {
+        match state.points() {
+            Some(points) => points.leaderboard().await,
+            None => None,
+        }
     };
     let native_board = state
         .service()
