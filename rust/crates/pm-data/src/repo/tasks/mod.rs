@@ -1,7 +1,10 @@
 mod catalogue_sql;
 mod postgres;
 
-use self::catalogue_sql::{CATALOG_COUNT, SUMMARIES, SUMMARIES_LIVE};
+use self::catalogue_sql::{
+    CATALOG_COUNT, CATALOG_FILTER_COUNT, CATALOG_FILTER_SUMMARIES, CATALOG_PILL_COUNTS,
+    RECENT_ACTIVITY_FOR_TASKS, SUMMARIES, SUMMARIES_LIVE, SUMMARIES_WITHOUT_ACTIVITY,
+};
 use super::*;
 use async_trait::async_trait;
 use sqlx::Row;
@@ -39,6 +42,18 @@ pub type TaskCatalogueRows = (
     BTreeMap<String, Vec<TaskFailureClassRecord>>,
 );
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogPillCounts {
+    pub all: i64,
+    pub active: i64,
+    pub needs_replan: i64,
+    pub pending_proposals: i64,
+    pub merged: i64,
+    pub merge_failed: i64,
+    pub archived: i64,
+    pub attention: i64,
+}
+
 #[async_trait]
 pub trait TaskRepository: Send + Sync {
     async fn task_summaries(
@@ -55,6 +70,9 @@ pub trait TaskRepository: Send + Sync {
             .collect())
     }
     async fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError>;
+    async fn get_task_summary(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError> {
+        self.get_task(task_id).await
+    }
     async fn task_failure_history(
         &self,
         task_id: &str,
@@ -85,6 +103,61 @@ pub trait TaskRepository: Send + Sync {
             .take(limit as usize)
             .collect();
         Ok(((page, nodes, failures), total))
+    }
+
+    async fn task_catalogue_filtered_page(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+        query: &CatalogQuery,
+    ) -> Result<(TaskCatalogueRows, i64, Option<CatalogPillCounts>), DataError> {
+        let (mut tasks, nodes, failures) = self.task_catalogue(now, filter).await?;
+        let pill_counts = compute_pill_counts(&tasks);
+        tasks.retain(|t| {
+            if query.leased && t.leased_nodes == 0 {
+                return false;
+            }
+            if query.attention
+                && t.needs_replan_nodes == 0
+                && t.paused_count == 0
+                && t.dispatch_enabled
+            {
+                return false;
+            }
+            match query.status.as_deref() {
+                Some("NEEDS_REPLAN") => t.needs_replan_nodes > 0,
+                Some("PENDING_PROPOSALS") => t.pending_replan_proposals > 0,
+                Some(status) => t.status == status,
+                None => true,
+            }
+        });
+        match query.sort {
+            CatalogSort::Recent => (),
+            CatalogSort::LeasedAsc => tasks.sort_by_key(|t| t.leased_nodes),
+            CatalogSort::LeasedDesc => tasks.sort_by_key(|t| std::cmp::Reverse(t.leased_nodes)),
+        }
+        let total = tasks.len() as i64;
+        let offset = query.offset() as usize;
+        let limit = query.limit as usize;
+        let page = tasks.into_iter().skip(offset).take(limit).collect();
+        Ok(((page, nodes, failures), total, Some(pill_counts)))
+    }
+
+    async fn task_catalogue_for_search(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+    ) -> Result<(TaskCatalogueRows, Option<CatalogPillCounts>), DataError> {
+        let (tasks, nodes, failures) = self.task_catalogue(now, filter).await?;
+        let pill_counts = compute_pill_counts(&tasks);
+        Ok(((tasks, nodes, failures), Some(pill_counts)))
+    }
+
+    async fn populate_recent_activity(
+        &self,
+        _tasks: &mut [TaskSummaryRecord],
+    ) -> Result<(), DataError> {
+        Ok(())
     }
 
     async fn list_task_nodes(
@@ -292,10 +365,44 @@ pub(super) async fn task_details(
     Ok((nodes, failures))
 }
 
+pub(super) fn compute_pill_counts(tasks: &[TaskSummaryRecord]) -> CatalogPillCounts {
+    let mut counts = CatalogPillCounts {
+        all: tasks.len() as i64,
+        ..Default::default()
+    };
+    for t in tasks {
+        match t.status.as_str() {
+            "ACTIVE" => counts.active += 1,
+            "MERGED" => counts.merged += 1,
+            "MERGE_FAILED" => counts.merge_failed += 1,
+            "ARCHIVED" => counts.archived += 1,
+            _ => (),
+        }
+        if t.needs_replan_nodes > 0 {
+            counts.needs_replan += 1;
+        }
+        if t.pending_replan_proposals > 0 {
+            counts.pending_proposals += 1;
+        }
+        if !t.dispatch_enabled || t.needs_replan_nodes > 0 || t.paused_count > 0 {
+            counts.attention += 1;
+        }
+    }
+    counts
+}
+
 pub(super) const TASK: &str = "
 SELECT task_id, module_name, status, backend, owner_planner, co_planners, priority, tags,
     dispatch_enabled, pause_reason, frozen_statement, imports, merged_source, merge_mode, single_file_recovery,
     merged_manifest_json, merge_error, merge_version, allowed_imports, trusted_module_versions,
+    shared_prelude, overlay_pins
+FROM tasks
+WHERE task_id = $1";
+
+pub(super) const TASK_SUMMARY: &str = "
+SELECT task_id, module_name, status, backend, owner_planner, co_planners, priority, tags,
+    dispatch_enabled, pause_reason, frozen_statement, imports, NULL::text AS merged_source, merge_mode, single_file_recovery,
+    NULL::text AS merged_manifest_json, merge_error, merge_version, allowed_imports, trusted_module_versions,
     shared_prelude, overlay_pins
 FROM tasks
 WHERE task_id = $1";
@@ -327,7 +434,7 @@ const NODES: &str = "
 WITH shared_parents AS (
     SELECT DISTINCT e.task_id, e.parent_id
     FROM node_edges e
-    JOIN nodes c ON c.task_id = e.task_id AND c.node_id = e.child_id
+    JOIN nodes c ON c.node_id = e.child_id AND (c.task_id || '') = e.task_id
     WHERE e.task_id = ANY($2::text[]) AND c.status != 'PRUNED'
 )
 SELECT n.task_id, n.node_id, n.parent_node_id, CASE WHEN $3 THEN n.statement ELSE '' END AS statement,
