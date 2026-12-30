@@ -234,7 +234,7 @@ where
     let tier_reload = tier_metadata(&tiers);
     let model_count = tiers.models().len();
     let live_key = AdminLiveKey {
-        tier_digest: tiers.digest,
+        tier_digest: tiers.digest.clone(),
         online_window_bits: online_window_seconds.to_bits(),
         host_started_bits: host_started_at.map(f64::to_bits),
     };
