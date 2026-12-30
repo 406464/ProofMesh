@@ -287,6 +287,11 @@ where
         args: &Value,
         now: f64,
     ) -> Result<Value, DomainError> {
+        if tool == "create_task" && args.get("planner_guidance").is_some_and(|v| !v.is_null()) {
+            return Err(DomainError::BadRequest(
+                "set guidance separately with update_node after task creation".into(),
+            ));
+        }
         match tool {
             "list_tasks" => {
                 let ready_only = optional_bool(args, "ready_only")?.unwrap_or(false);
@@ -509,11 +514,6 @@ where
                     tags: optional_string_list(args, "tags")?,
                     dispatch_enabled: optional_bool(args, "dispatch_enabled")?.unwrap_or(true),
                 };
-                if args.get("planner_guidance").is_some_and(|v| !v.is_null()) {
-                    return Err(DomainError::BadRequest(
-                        "set guidance separately with update_node after task creation".into(),
-                    ));
-                }
                 Ok(json!(
                     crate::planner::PlannerWriteService::new(self.repo.clone())
                         .with_planner_can_create_tasks(session.planner_can_create_tasks)
