@@ -27,6 +27,20 @@
 - **内部 Verifier 隔离回调（`POST /internal/verifiers/quarantine`）**：当配置 `PM_VERIFY_QUARANTINE_TOKEN` 时自动挂载，供统一 `pm-verifier-server` 上报负向金丝雀异常时即时隔离对应 PAT。反向代理不得公网暴露 `/internal/*`。
 - **根路径安装器跳转（`/install.sh`、`/install.ps1`）**：随 `runtime` 路由组（属 `core-read` 默认组）挂载，返回 HTTP `307` 重定向至 `/client/v3/install.sh` 与 `/client/v3/install.ps1`。
 
+### Lean 缓存快照
+
+执行数据库迁移后，`tasks` 路由组挂载 `GET /api/olean-cache/snapshots`。可按 `task_id`、`project_id` 筛选。响应仅列出当前具名成员可访问的快照元数据，不含资产 URL。纯草稿验证器、受限实例、匿名调用和无成员身份的 Host 令牌均不能读取或换签。
+
+启用 `tasks` 并同时启用 `mcp` 或 `admin-control` 后可向 `POST /api/olean-cache/snapshots/{snapshot_id}/grant` 提交 JSON 空对象。默认的 `core-read` 不提供写入额度记录的换签接口。每次申请一份快照消耗一份成员额度，向 GitHub 请求前即预留。拒绝访问和缺少配置不消耗额度。上游失败仍计一次，以免重复触发换签。额度耗尽时返回 429 和 `Retry-After`。公开基座使用固定的 GitHub Release 链接，私有快照只接受指向 `objects.githubusercontent.com` 的 HTTPS 302 预签链接，其他响应一律返回 502。客户端下载时不得向 GitHub 转发成员凭据。
+
+仅 `admin-control` 提供管理员登记接口 `POST /api/admin/olean-cache/snapshots`，接收 [Registration](../rust/crates/pm-domain/src/olean.rs) 对应的 JSON。登记前由管理员核对已发布的仓库、标签、资产编号以及实测长度和摘要。登记只验证元数据结构，不主动下载或验证二进制。快照编号不可复用。登记任务快照时，同一事务更新该题的 `olean_access`，默认 `planners_only`。
+
+- 私有任务允许管理员、受信验证器、该题负责人及共同规划者。无负责人时沿用任务管理规则，允许具名规划者。独立项目快照只向项目内的规划者、管理员及受信验证器开放。
+- 若管理员为具名证明者开放 `active_claimers` 或 `project_members`，换签时检查对应题目的活跃租约或登记项目的成员关系。关联任务时还要求该题当前策略与快照策略一致。签发前再次检查。回收资格可阻止新换签，已发放的 GitHub 链接在过期前仍可能有效。
+- 发回短链前重新核对成员凭据和角色。快照数据库仅保存元数据与编号。应用日志记录换签成员、快照编号与链接解析结果，不记录短链、凭据或上游响应体。
+- v1 登记需要一个 `olean-manifest.v1.json` 及 1 至 63 个从 `part-0001.olean.tar.gz` 起连续编号的分片。每件上限 180 MiB，含清单合计上限 8 GiB。客户端安装还要检查清单内的单文件布局声明。
+- 每份快照每批最多并发申请 4 个链接，同一 Host 服务最多同时请求 16 个，换签总时限为 25 秒。客户端因单片链接失效重新申请整份快照时，每次续签也使用一份额度。
+
 ### 维护模式（`host_maintenance`）边界
 
 - 开启维护模式后，**仅 `POST /api/admin/maintenance` 保持豁免**（且仍校验 Admin 权限，非 Admin 返回 `403`）。
@@ -69,6 +83,8 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | 否 | `config.rs` | 启用 GitHub 登录与会话读取 |
 | `PROOFMESH_GITHUB_CLIENT_ID` | 无 | 否 | `config.rs` | GitHub App Client ID（须与 Secret 成对配置） |
 | `PROOFMESH_GITHUB_CLIENT_SECRET` | 无 | 是（已脱敏） | `config.rs` | GitHub App Client Secret（成对配置） |
+| `PROOFMESH_OLEAN_CACHE_TOKEN` | 无 | 是（仅记录是否配置） | `config.rs` | 私有缓存仓专用令牌，仅授予单仓 Contents 只读。未配置时私有快照换签返回 503，公开基座不依赖令牌。 |
+| `PROOFMESH_OLEAN_GRANTS_PER_HOUR` | `30` | 否 | `config.rs` | 单个具名成员每个 UTC 整点小时的换签额度，取值 1 至 10000。各实例共享 PostgreSQL 计数。 |
 | `PROOFMESH_OPEN_REGISTRATION` | 始终默认 `false`（无域名例外） | 否 | `config.rs` | 是否开放 GitHub 自助注册；必须显式设置 `1`/`true` 才开放，staging/prod 升级前须先行写入 env |
 | `PROOFMESH_TRUST_PROXY_HOPS` | `0`（模板 `1`） | 否 | `config.rs` | 反向代理可信跳数（限流与来源 IP 解析） |
 | `PROOFMESH_RUST_BACKEND` | `lean` | 否 | `config.rs` | 验证后端标识（`lean` 或 `mock`） |

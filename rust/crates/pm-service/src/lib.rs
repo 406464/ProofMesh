@@ -9,6 +9,7 @@ pub mod dispatch;
 pub mod live;
 pub mod mcp;
 pub mod metrics;
+pub mod olean;
 pub mod planner;
 pub mod planning;
 pub mod points;

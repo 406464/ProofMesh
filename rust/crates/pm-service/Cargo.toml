@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Only used by pm-host integration tests, with a fixed synthetic credential.
+olean-loopback-test = []
+
 [dependencies]
 async-trait.workspace = true
 base64 = "0.22"

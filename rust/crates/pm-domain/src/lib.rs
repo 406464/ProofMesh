@@ -151,6 +151,7 @@ pub mod event_stream;
 mod external_verifier;
 mod metrics;
 pub mod multi_merge;
+pub mod olean;
 mod planner;
 pub mod projects;
 mod proof;

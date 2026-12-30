@@ -6,6 +6,7 @@ mod lease_clock_pg;
 mod live_singleflight;
 mod model_tiers_pg;
 mod multi_merge_pg;
+mod olean_pg;
 mod presence_pg;
 mod proof_tree_pages;
 mod task_http;
@@ -136,6 +137,8 @@ fn unwired_config() -> HostConfig {
         delivery_verifiers: Vec::new(),
         verifier_quarantine_token: None,
         multi_merge: None,
+        olean_cache_token: None,
+        olean_grants_per_hour: 30,
     }
 }
 

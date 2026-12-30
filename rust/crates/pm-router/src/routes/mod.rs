@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod model_tiers;
 pub mod multi_merge;
+pub mod olean;
 pub mod planner;
 pub mod projects;
 pub mod proposals;

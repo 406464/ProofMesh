@@ -12,6 +12,8 @@ pub use merge::{
     MultiMergeRepository, MultiMergeTopologySnapshot, MULTI_MERGE_EXPORT_FORMAT_VERSION,
 };
 mod nodes;
+mod olean;
+pub use olean::{OleanRecord, OleanRepository};
 mod planner;
 mod points_outbox;
 mod points_quotes;

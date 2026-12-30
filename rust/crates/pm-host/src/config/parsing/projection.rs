@@ -82,6 +82,8 @@ impl fmt::Debug for HostConfig {
             .field("open_registration", &self.open_registration)
             .field("github_origin", &self.github_origin)
             .field("github_client_id", &self.github_client_id)
+            .field("olean_cache_configured", &self.olean_cache_token.is_some())
+            .field("olean_grants_per_hour", &self.olean_grants_per_hour)
             .field(
                 "github_client_secret",
                 &self.github_client_secret.as_ref().map(|_| "[REDACTED]"),
