@@ -182,6 +182,29 @@ def test_halt_at_failed_gate(tmp_path, case):
         assert server.draft
 
 
+@pytest.mark.parametrize("stage", ["draft", "sealed"])
+@pytest.mark.parametrize("change", ["name", "size", "digest", "state", "duplicate", "tag_name"])
+def test_refuse_changed_release_even_when_asset_ids_match(tmp_path, change, stage):
+    server = Server(public=True)
+    pin, review = assets(tmp_path / "slice")
+
+    def race(method, url, data=None, **kwargs):
+        reply = server(method, url, data, **kwargs)
+        if method == "GET" and url.endswith("/releases/42") and server.draft == (stage == "draft"):
+            if change == "tag_name":
+                reply["tag_name"] = "other"
+            elif change == "duplicate":
+                reply["assets"].append(reply["assets"][0])
+            else:
+                reply["assets"][1][change] = 42 if change == "size" else "changed"
+        return reply
+
+    with pytest.raises(pub.PublishError, match="release or assets changed"):
+        pub.publish(tmp_path / "slice", pin, "v1", True, send=race, **review)
+    assert server.index is None
+    assert server.draft == (stage == "draft")
+
+
 def test_manual_release_workflow():
     wf = yaml.load(Path(".github/workflows/publish-oleans.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     assert list(wf["on"]) == ["workflow_dispatch"] and wf["permissions"] == {"contents": "read"}

@@ -164,6 +164,19 @@ def api(method, path, payload=None, *, missing=False):
         conn.close()
 
 
+def check_release(release, tag, assets, *, draft):
+    # Asset IDs survive renames. Recheck the inventory before sealing and
+    # again before advertising the URLs.
+    expected = {a["asset_id"]: (a["asset_name"], a["size_bytes"], "sha256:" + a["sha256"])
+                for a in assets}
+    remote = release["assets"]
+    require(release["draft"] is draft and release["tag_name"] == tag
+            and (draft or release["immutable"] is True)
+            and len(remote) == len(expected) and all(a["state"] == "uploaded" for a in remote)
+            and {a["id"]: (a["name"], a["size"], a["digest"]) for a in remote} == expected,
+            "release or assets changed")
+
+
 def publish(root, pin, tag, public=False, policy="planners_only", *,
             approval, approval_pin, expected_slice, send=api):
     require(approval and approval_pin and expected_slice, "review, review pin and slice required")
@@ -199,12 +212,9 @@ def publish(root, pin, tag, public=False, policy="planners_only", *,
         require(remote["id"] == asset_id and remote["name"] == name and remote["state"] == "uploaded"
                 and remote["size"] == len(blob) and remote["digest"] == "sha256:" + asset["sha256"],
                 "asset read-back mismatch")
-    latest = send("GET", release)
-    require(latest["draft"] is True and {a["id"] for a in latest["assets"]} == ids, "draft changed")
+    check_release(send("GET", release), tag, assets, draft=True)
     send("PATCH", release, dict(draft=False, make_latest="false"))
-    final = send("GET", release)
-    require(final["immutable"] is True and final["draft"] is False and final["tag_name"] == tag
-            and {a["id"] for a in final["assets"]} == ids, "published release not sealed")
+    check_release(send("GET", release), tag, assets, draft=False)
     registration = dict(snapshot_id=tag, github_repo=repo, release_tag=tag, assets=assets,
                         scope_kind="base" if public else "task", visibility="public" if public else "private",
                         task_id=None if public else doc["task_id"], project_id=None, access_policy=policy,
