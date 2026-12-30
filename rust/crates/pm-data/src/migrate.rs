@@ -17,6 +17,8 @@ mod bundle;
 mod dev_0033;
 mod lease_index;
 mod ledger;
+mod points_outbox;
+mod points_quote_features;
 mod session;
 #[cfg(test)]
 mod tests;

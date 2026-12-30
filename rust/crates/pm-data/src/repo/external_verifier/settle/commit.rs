@@ -55,7 +55,7 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
     job_id: &str,
     submission_id: &str,
     verifier_worker_id: Option<&str>,
-    mut now: f64,
+    now: f64,
 ) -> Result<ExternalVerificationJobRecord, DataError> {
     let started = std::time::Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
@@ -94,20 +94,32 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
     let mut sp = tx.begin().await?;
     // Count pool, savepoint and row-lock waits once. Keep the lease decision,
     // contribution session, job and audit on the same logical timestamp.
-    let commit_res =
-        execute_commit_verified_proof_in_tx(repo, commit_req, &mut sp, Some(job_id), || {
-            now += started.elapsed().as_secs_f64();
-            now
-        })
-        .await;
+    let commit_res = execute_commit_verified_proof_in_tx(
+        repo,
+        commit_req,
+        &mut sp,
+        Some(job_id),
+        || now + started.elapsed().as_secs_f64(),
+        false,
+    )
+    .await;
     match commit_res {
-        Ok(outcome) => {
+        Ok((outcome, settled_at)) => {
             let result_json =
                 format_verified_proof_job_result(Ok(&outcome), submission_id, verifier_worker_id);
             if let Some(settled) =
-                update_pending_job(&mut sp, job_id, None, &result_json, now).await?
+                update_pending_job(&mut sp, job_id, None, &result_json, settled_at).await?
             {
-                record_external_verification_run(&mut sp, &settled, &result_json, now).await?;
+                repo.enqueue_points_claim(
+                    &mut sp,
+                    "PROOF_SOLVED",
+                    &settled.node_id,
+                    &settled.member_id,
+                    settled_at,
+                )
+                .await?;
+                record_external_verification_run(&mut sp, &settled, &result_json, settled_at)
+                    .await?;
                 sp.commit().await?;
                 tx.commit().await?;
                 return Ok(settled);
@@ -120,7 +132,9 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
         Err(DataError::InvalidInput(msg) | DataError::Conflict(msg)) => {
             sp.rollback().await?;
             lock_job_node(&mut tx, job_id).await?;
-            let checked_at = crate::lease_clock::lease_now(&mut tx, now).await?;
+            let checked_at =
+                crate::lease_clock::lease_now(&mut tx, now + started.elapsed().as_secs_f64())
+                    .await?;
             let result_json =
                 format_verified_proof_job_result(Err(&msg), submission_id, verifier_worker_id);
             if let Some(settled) =
@@ -151,7 +165,7 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
     job_id: &str,
     expected_request_json: &str,
     verifier_worker_id: Option<&str>,
-    mut now: f64,
+    now: f64,
 ) -> Result<ExternalVerificationJobRecord, DataError> {
     let started = std::time::Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
@@ -163,23 +177,35 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
 
     let mut sp = tx.begin().await?;
     let commit_res = settle_decomposition(repo, commit_req, &existing, &mut sp, || {
-        now += started.elapsed().as_secs_f64();
-        now
+        now + started.elapsed().as_secs_f64()
     })
     .await;
     match commit_res {
-        Ok(outcome) => {
+        Ok((outcome, settled_at)) => {
             let result_json = format_decomposition_job_result(Ok(&outcome), verifier_worker_id);
             if let Some(settled) = update_pending_job(
                 &mut sp,
                 job_id,
                 Some(expected_request_json),
                 &result_json,
-                now,
+                settled_at,
             )
             .await?
             {
-                record_external_verification_run(&mut sp, &settled, &result_json, now).await?;
+                repo.enqueue_points_claim(
+                    &mut sp,
+                    if outcome.status == "VERIFIED" {
+                        "PROOF_SOLVED"
+                    } else {
+                        "DECOMP_ACCEPTED"
+                    },
+                    &settled.node_id,
+                    &settled.member_id,
+                    settled_at,
+                )
+                .await?;
+                record_external_verification_run(&mut sp, &settled, &result_json, settled_at)
+                    .await?;
                 sp.commit().await?;
                 tx.commit().await?;
                 return Ok(settled);
@@ -202,17 +228,21 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
             // Only after rollback: decomposition acquires member and instance
             // locks before its (ordered) node locks.
             lock_job_node(&mut tx, job_id).await?;
+            let checked_at =
+                crate::lease_clock::lease_now(&mut tx, now + started.elapsed().as_secs_f64())
+                    .await?;
             let result_json = format_decomposition_job_result(Err(&msg), verifier_worker_id);
             if let Some(settled) = update_pending_job(
                 &mut tx,
                 job_id,
                 Some(expected_request_json),
                 &result_json,
-                now,
+                checked_at,
             )
             .await?
             {
-                record_external_verification_run(&mut tx, &settled, &result_json, now).await?;
+                record_external_verification_run(&mut tx, &settled, &result_json, checked_at)
+                    .await?;
                 tx.commit().await?;
                 return Ok(settled);
             }

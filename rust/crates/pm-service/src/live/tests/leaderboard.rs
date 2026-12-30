@@ -49,3 +49,30 @@ fn member_names_get_the_legacy_whitespace_treatment() {
     let members = json!([member_row("  Ada   Lovelace ", 1.0, 1.0)]);
     assert!(leaderboard_markdown(&members).contains("    Ada Lovelace |"));
 }
+
+#[test]
+fn points_leaderboard_schema_rejects_sensitive_fields_and_rebuilds_markdown() {
+    let input = serde_json::json!({
+        "tasks_total": 1, "tasks_merged": 0,
+        "members": [{
+            "member": " Ada ", "total_score": 1.0, "impact_score": 1.0,
+            "effort_score": 0.0, "solve_score": 1.0, "compute_score": 0.0,
+            "verified_leaves": 1, "accepted_decompositions": 0, "share_pct": 100.0,
+            "online": false, "models": [], "harnesses": [], "verified_lines": 0,
+            "verify_calls": 0, "compile_seconds": 0.0,
+            "self_reported_input_tokens": 0, "self_reported_output_tokens": 0,
+            "assisted_handoffs": 0, "useful_replan_triggers": 0, "sessions": 0,
+            "active_minutes": 0.0, "active_seconds": 0.0, "research_events": 0,
+            "research_self_reported_tokens": 0, "self_reported_tokens": 0
+        }],
+        "models": [], "harnesses": [], "scoring_formula": "public",
+        "leaderboard_markdown": "leaked", "scoring_source": "proofmesh-points",
+        "reward_highlights": [{"badge": "A", "title": "B", "summary": "C"}]
+    });
+    let sanitized = crate::points::sanitize_leaderboard(input).expect("public schema");
+    assert!(sanitized["leaderboard_markdown"].as_str().unwrap().contains("Ada"));
+    assert!(!sanitized["leaderboard_markdown"].as_str().unwrap().contains("leaked"));
+    let mut sensitive = sanitized;
+    sensitive["secret"] = serde_json::json!("must reject");
+    assert!(crate::points::sanitize_leaderboard(sensitive).is_none());
+}

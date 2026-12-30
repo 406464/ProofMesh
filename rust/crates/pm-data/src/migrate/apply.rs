@@ -1,7 +1,7 @@
 use super::ledger::{check_bootstrap_state, verify_ledger, verify_recorded_checksum};
 use super::{
-    dev_0033, execute_error, lease_index, locked_session, validate_schema_bundle, MigrationError,
-    PgPoolHandle, RecordedMigration, SchemaLock,
+    dev_0033, execute_error, lease_index, locked_session, points_outbox, points_quote_features,
+    validate_schema_bundle, MigrationError, PgPoolHandle, RecordedMigration, SchemaLock,
 };
 use pm_domain::{MigrationApplyReport, SchemaMigrationBundle};
 use sqlx::{Connection, Row};
@@ -34,6 +34,7 @@ pub async fn apply_schema_migrations_with_lock_timeout(
 
     let mut conn = locked_session(pool, SchemaLock::Migrate, lock_timeout_ms).await?;
     let prepared = lease_index::prepare(&mut conn, bundle, false).await?;
+    let points_quote_features_prepared = points_quote_features::prepare(&mut conn, bundle).await?;
     let mut tx = conn.begin().await.map_err(execute_error)?;
 
     check_bootstrap_state(&mut tx, bundle.baseline.version).await?;
@@ -125,7 +126,10 @@ pub async fn apply_schema_migrations_with_lock_timeout(
 
         // Even CREATE INDEX IF NOT EXISTS takes a SHARE lock. Never run
         // that statement again on the prepared upgrade path.
-        if !(prepared && migration.version == lease_index::VERSION) {
+        if !(prepared && migration.version == lease_index::VERSION)
+            && !(points_quote_features_prepared
+                && migration.version == points_quote_features::VERSION)
+        {
             sqlx::raw_sql(&migration.sql)
                 .execute(&mut *tx)
                 .await
@@ -141,6 +145,12 @@ pub async fn apply_schema_migrations_with_lock_timeout(
                 .execute(&mut *tx)
                 .await
                 .map_err(execute_error)?;
+            }
+            if migration.version == points_outbox::VERSION {
+                points_outbox::verify(&mut tx).await?;
+            }
+            if migration.version == points_outbox::EVIDENCE_VERSION {
+                points_outbox::verify_decomposition_evidence(&mut tx).await?;
             }
         }
         sqlx::query(
@@ -175,6 +185,15 @@ pub async fn apply_schema_migrations_with_lock_timeout(
 
     if lease_index::definition(bundle).is_some() {
         lease_index::verify(&mut tx).await?;
+    }
+    if recorded.contains_key(&points_outbox::VERSION) {
+        points_outbox::verify(&mut tx).await?;
+    }
+    if recorded.contains_key(&points_outbox::EVIDENCE_VERSION) {
+        points_outbox::verify_decomposition_evidence(&mut tx).await?;
+    }
+    if recorded.contains_key(&points_quote_features::VERSION) {
+        points_quote_features::verify(&mut tx).await?;
     }
 
     if rekeyed {

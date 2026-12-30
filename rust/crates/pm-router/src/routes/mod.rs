@@ -16,6 +16,7 @@ pub mod planner;
 pub mod projects;
 pub mod proposals;
 pub mod runtime;
+pub mod settlement;
 pub mod tasks;
 
 use std::sync::OnceLock;

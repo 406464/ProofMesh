@@ -9,6 +9,10 @@ where
     R: Clone + AuthRepository + TaskRepository + ClusterRepository + Send + Sync + 'static,
     S: SystemRepository + Send + Sync + 'static,
 {
+    fn redact_value(&self, value: &mut Value) {
+        self.registry.live.redact_value(value);
+    }
+
     fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
         self.registry.live.runtime()
     }

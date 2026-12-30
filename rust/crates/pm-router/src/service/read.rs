@@ -7,6 +7,10 @@ use serde_json::Value;
 /// Read-only service surface behind the Phase 1 routes and `/metrics` authorization.
 #[async_trait]
 pub trait ReadService: Send + Sync {
+    /// Apply the Host's final public redaction pass to an already validated
+    /// response assembled by the router.
+    fn redact_value(&self, _value: &mut Value) {}
+
     /// Runtime metadata, used by `GET /api/runtime`.
     fn runtime(&self) -> Result<RuntimeInfo, DomainError>;
 
