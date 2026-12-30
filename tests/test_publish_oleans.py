@@ -12,6 +12,7 @@ from scripts import publish_github_oleans as pub
 
 
 def assets(tmp_path, bad=None):
+    tmp_path.mkdir()
     payload = b"synthetic"
     name = "Demo/Shared.olean"
     buf = io.BytesIO()
@@ -26,7 +27,8 @@ def assets(tmp_path, bad=None):
     shard = "part-0001.olean.tar.gz"
     (tmp_path / shard).write_bytes(blob)
     digest = pub.sha(payload)
-    doc = {"schema_version": 1, "slice": "base", "module_count": 1, "task_id": "Demo",
+    doc = {"schema_version": 1, "artifact_layout": "single-olean-v1",
+           "slice": "base", "module_count": 1, "task_id": "Demo",
            "merge_version": 3, "lean_toolchain": "leanprover/lean4:v4.36.0",
            "approval_sha256": digest, "manifest_sha256": digest, "lake_manifest_sha256": digest,
            "dag_sha256": digest, "env_fingerprint_sha256": digest,
@@ -46,13 +48,25 @@ def assets(tmp_path, bad=None):
         doc["modules"][0]["approval_kind"] = "L1"
     if bad == "missing_kind":
         del doc["modules"][0]["approval_kind"]
+    if bad == "missing_layout":
+        del doc["artifact_layout"]
+    if bad == "other_layout":
+        doc["artifact_layout"] = "multi-file"
     if bad == "long_id":
         doc["task_id"] = "题" * 171
     if bad == "path":
         doc["shards"][0]["asset_name"] = "../x"
+    review = {k: doc[k] for k in ("task_id", "merge_version", "lean_toolchain", "manifest_sha256",
+                                 "dag_sha256", "lake_manifest_sha256", "env_fingerprint_sha256")}
+    review["modules"] = {"Demo.Shared": dict(status="VERIFIED", kind="BASE",
+                                              source_sha256=digest, olean_sha256=digest)}
+    approved = json.dumps(review).encode()
+    path = tmp_path.parent / "approval.json"
+    path.write_bytes(approved)
+    doc["approval_sha256"] = pub.sha(approved)
     raw = json.dumps(doc).encode()
     (tmp_path / pub.MANIFEST).write_bytes(raw)
-    return pub.sha(raw)
+    return pub.sha(raw), dict(approval=path, approval_pin=pub.sha(approved), expected_slice=doc["slice"])
 
 
 class Server:
@@ -102,25 +116,66 @@ class Server:
 @pytest.mark.parametrize("public", [False, True])
 def test_roundtrip(tmp_path, public):
     server = Server(public=public)
-    reg = pub.publish(tmp_path, assets(tmp_path), "v1", public, send=server)
+    pin, review = assets(tmp_path / "slice")
+    reg = pub.publish(tmp_path / "slice", pin, "v1", public, send=server, **review)
     assert reg["task_id"] == (None if public else "Demo")
     assert reg["total_bytes"] == sum(a["size"] for a in server.assets.values())
     assert json.loads(pub.base64.b64decode(server.index)) == reg
 
 
 @pytest.mark.parametrize("case", ["link", "../x.olean", "/x.olean", "digest", "member",
-                                  "path", "private", "extra", "pin", "task_module", "missing_kind", "long_id"])
+                                  "path", "private", "extra", "pin", "task_module", "missing_kind", "long_id",
+                                  "missing_layout", "other_layout"])
 def test_reject_before_network(tmp_path, case):
-    pin = assets(tmp_path, case)
+    pin, review = assets(tmp_path / "slice", case)
     with pytest.raises(pub.PublishError):
-        pub.publish(tmp_path, "0"*64 if case == "pin" else pin, "v1", True, send=pytest.fail)
+        pub.publish(tmp_path / "slice", "0"*64 if case == "pin" else pin, "v1", True, send=pytest.fail, **review)
+
+
+@pytest.mark.parametrize("bad", ["pin", "absent", "slice", "version", "env", "source", "artifact",
+                                 "unlisted", "kind", "status", "missing_digest"])
+def test_requires_independent_review_before_network(tmp_path, bad):
+    root = tmp_path / "slice"
+    pin, args = assets(root)
+    approval = args["approval"]
+    if bad == "pin":
+        args["approval_pin"] = "1" * 64
+    elif bad == "absent":
+        args = dict.fromkeys(args)
+    elif bad == "slice":
+        args["expected_slice"] = "allowlist"
+    else:
+        # Manifest, payload and shard digests still agree with each other.
+        review = json.loads(approval.read_bytes())
+        entry = review["modules"]["Demo.Shared"]
+        if bad == "version":
+            review["merge_version"] += 1
+        elif bad == "env":
+            review["env_fingerprint_sha256"] = "1" * 64
+        elif bad == "unlisted":
+            review["modules"].clear()
+        elif bad == "missing_digest":
+            del entry["olean_sha256"]
+        else:
+            key = {"source": "source_sha256", "artifact": "olean_sha256", "kind": "kind", "status": "status"}[bad]
+            entry[key] = {"kind": "GLUE", "status": "DRAFT"}.get(bad, "1" * 64)
+        approval.write_bytes(json.dumps(review).encode())
+        manifest = root / pub.MANIFEST
+        doc = json.loads(manifest.read_bytes())
+        doc["approval_sha256"] = args["approval_pin"] = pub.sha(approval.read_bytes())
+        manifest.write_bytes(json.dumps(doc).encode())
+        pin = pub.sha(manifest.read_bytes())
+        pub.preflight(root, pin)
+    with pytest.raises(pub.PublishError):
+        pub.publish(root, pin, "v1", send=pytest.fail, **args)
 
 
 @pytest.mark.parametrize("case", ["exists", "visibility", "mutable", "hash", "seal", "index"])
 def test_halt_at_failed_gate(tmp_path, case):
     server = Server(case)
+    pin, review = assets(tmp_path / "slice")
     with pytest.raises(pub.PublishError):
-        pub.publish(tmp_path, assets(tmp_path), "v1", send=server)
+        pub.publish(tmp_path / "slice", pin, "v1", send=server, **review)
     if case != "index":
         assert server.index is None
     if case not in ("seal", "index"):
@@ -135,4 +190,8 @@ def test_manual_release_workflow():
     build, publish = job["steps"][-2:]
     assert "--network=none" in build["run"] and "PUBLISH_TOKEN" not in str(build)
     assert "--publish" in publish["run"] and "PUBLISH_TOKEN" in str(publish)
+    for step in (build, publish):
+        assert "--approval reviewed/approval.json --approval-sha256" in step["run"]
+        assert '--slice "$KIND"' in step["run"]
+        assert "${{ vars.PM_APPROVAL_SHA256 }}" in step["env"].values()
     assert not any("upload-artifact" in str(step) for step in job["steps"])

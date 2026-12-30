@@ -6,6 +6,49 @@ use pm_service::verifier::assembly::multi_file::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+// v1 stores one .olean per source. With our fixed Lean flags (no --setup),
+// only the header's first token can enable multi-part module output. Check
+// approved source even for cache hits, where sidecars are already absent.
+pub(super) fn require_legacy_module(name: &str, src: &[u8]) -> Result<(), String> {
+    let mut text = std::str::from_utf8(src).map_err(|_| "invalid UTF-8")?;
+    loop {
+        text = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if text.starts_with("--") {
+            text = text.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some(rest) = text.strip_prefix("/-") {
+            // Lean.Parser.Basic.whitespace consumes the third character of
+            // ordinary comments before scanning nested /- ... -/ pairs.
+            if rest.starts_with(['-', '!']) {
+                return Ok(()); // doc comments are themselves command tokens
+            }
+            let mut chars = rest.chars();
+            chars.next();
+            let mut depth = 1;
+            while depth > 0 {
+                match chars.next() {
+                    Some('/') if chars.as_str().starts_with('-') => depth += 1,
+                    Some('-') if chars.as_str().starts_with('/') => depth -= 1,
+                    Some(_) => continue,
+                    None => return Err(format!("unterminated header comment in {name}")),
+                }
+                chars.next();
+            }
+            text = chars.as_str();
+        } else {
+            break;
+        }
+    }
+    if text.strip_prefix("module").is_some_and(|tail| {
+        !tail
+            .starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?'))
+    }) {
+        return Err(format!(
+            "unsupported Lean module header in {name}: cache v1 cannot export .olean.server and .olean.private"
+        ));
+    }
+    Ok(())
+}
+
 fn base(name: &str) -> bool {
     let leaf = name.rsplit('.').next().unwrap_or_default();
     matches!(leaf, "Shared" | "Contract") || leaf.starts_with("Vendor")
@@ -205,4 +248,30 @@ pub(super) fn plan<'a>(
     }
     order.retain(|m| selected.contains(m.module_name.as_str()));
     Ok(order)
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_initial_lean_header_selects_module_mode() {
+    for source in [
+        "module",
+        "module-- header\npublic def x := 1",
+        "\u{feff}-- heading\r\n/- α /- β -/ -/module/- note -/\n",
+        "/-/- comment -/module\nprelude",
+    ] {
+        assert!(
+            require_legacy_module("M", source.as_bytes()).is_err(),
+            "{source}"
+        );
+    }
+    for source in [
+        "-- module\n/- module -/\nimport Module",
+        "import Demo.moduleName\n#check Nat",
+        "/-! module -/\ndef test := \"module\"",
+        "module_name",
+        "-- module",
+    ] {
+        require_legacy_module("M", source.as_bytes()).unwrap();
+    }
+    assert!(require_legacy_module("M", b"/- broken").is_err());
 }

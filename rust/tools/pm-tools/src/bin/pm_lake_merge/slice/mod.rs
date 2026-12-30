@@ -51,6 +51,10 @@ struct Module {
     cache_key: String,
 }
 
+fn approved_digest(s: &str) -> bool {
+    s.len() == 64 && is_verifiable_baseline_sha256(s) && !s.bytes().any(|b| b.is_ascii_uppercase())
+}
+
 fn read(root: &Path, relative: &str) -> Result<Vec<u8>, String> {
     let mut path = root.to_owned();
     for part in relative.split('/') {
@@ -184,7 +188,7 @@ pub(super) fn run(flags: &Flags) -> Result<(), String> {
     let project = temp.path().join("src");
     let build = temp.path().join("build");
     let dest = temp.path().join("dist");
-    for dir in [&project, &build, &dest] {
+    for dir in [&project, &build] {
         fs::create_dir(dir).map_err(|e| e.to_string())?;
     }
     let forbidden = regex::Regex::new(r"\b(sorry|admit|sorryAx|bySorry)\b").unwrap();
@@ -201,6 +205,19 @@ pub(super) fn run(flags: &Flags) -> Result<(), String> {
         {
             return Err(format!("changed or draft module {}", m.module_name));
         }
+        plan::require_legacy_module(&m.module_name, &src)?;
+        // Check the entire closure before starting Lean. A source digest alone
+        // cannot authorize compiler output, including in direct-unsafe mode.
+        if !approval.modules[&m.module_name]
+            .olean_sha256
+            .as_deref()
+            .is_some_and(approved_digest)
+        {
+            return Err(format!(
+                "missing approved artifact digest or invalid digest for {}",
+                m.module_name
+            ));
+        }
         save(&project, &m.rel_path, &src)?;
     }
     let mut compiler = None;
@@ -214,11 +231,7 @@ pub(super) fn run(flags: &Flags) -> Result<(), String> {
         approval
             .env_fingerprint_sha256
             .clone()
-            .filter(|s| {
-                s.len() == 64
-                    && is_verifiable_baseline_sha256(s)
-                    && !s.bytes().any(|b| b.is_ascii_uppercase())
-            })
+            .filter(|s| approved_digest(s))
             .ok_or("missing approved cache environment")?
     } else {
         let opts = build_verify_opts(flags, vec![], None)?;
@@ -274,20 +287,18 @@ pub(super) fn run(flags: &Flags) -> Result<(), String> {
             dep_states: &deps,
         });
         let bytes = if let Some(root) = &cache {
-            let bytes = OleanCache::read_export(root, &key, name)?;
-            if proof.olean_sha256.is_none() {
-                return Err(format!("missing approved cache digest for {name}"));
-            }
-            save(&build, &m.olean_rel_path, &bytes)?;
-            bytes
+            OleanCache::read_export(root, &key, name)?
         } else {
             let (opts, path, _, _) = compiler.as_ref().unwrap();
+            // Only this invocation's output is mounted writable under bwrap.
+            // The checked dependency tree stays on the read-only LEAN_PATH.
+            let output = tempfile::tempdir_in(temp.path()).map_err(|e| e.to_string())?;
             lean::compile_one_module(
                 &opts.sandbox,
                 &opts.lean_bin,
                 path,
                 &project,
-                &build,
+                output.path(),
                 m,
                 &dag.target,
                 opts.lean_threads,
@@ -295,17 +306,28 @@ pub(super) fn run(flags: &Flags) -> Result<(), String> {
                 opts.module_timeout_secs,
             )
             .map_err(|(_, _, detail)| detail)?;
-            read(&build, &m.olean_rel_path)?
+            // Double-check the compiler's actual output as well as the header.
+            for suffix in ["server", "private"] {
+                let sidecar = output.path().join(format!("{}.{suffix}", m.olean_rel_path));
+                match fs::symlink_metadata(sidecar) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
+                    Ok(_) => return Err(format!("unsupported multipart .olean for {name}")),
+                }
+            }
+            read(output.path(), &m.olean_rel_path)?
         };
         let hash = sha256_hex(&bytes);
         total += bytes.len() as u64;
         if bytes.is_empty()
             || total > 8 * 1024 * 1024 * 1024
             || bytes.len() > 2 * 1024 * 1024 * 1024
-            || proof.olean_sha256.as_ref().is_some_and(|s| s != &hash)
+            || proof.olean_sha256.as_ref() != Some(&hash)
         {
             return Err(format!("invalid or unapproved artifact {name}"));
         }
+        // Promote only the reviewed bytes. Never copy auxiliary compiler output.
+        save(&build, &m.olean_rel_path, &bytes)?;
         states.insert(
             name.clone(),
             (hash.clone(), OleanCache::compute_module_state(&key, &hash)),
@@ -327,9 +349,11 @@ pub(super) fn run(flags: &Flags) -> Result<(), String> {
         }
     }
     modules.sort_by(|a, b| a.path.cmp(&b.path));
+    fs::create_dir(&dest).map_err(|e| e.to_string())?;
     let shards = pack::write(&build, &dest, &modules, cap)?;
     let result = serde_json::json!({
         "schema_version": 1,
+        "artifact_layout": "single-olean-v1",
         "task_id": dag.task_id,
         "merge_version": dag.merge_version,
         "manifest_sha256": approval.manifest_sha256,

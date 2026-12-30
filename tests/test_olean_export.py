@@ -70,6 +70,19 @@ def fixture(root, draft=False):
     return review
 
 
+def pin_demo_oleans(root, review, names=("Shared", "A", "B")):
+    """Independently build approval digests for these trusted test fixtures."""
+    source = root / "project"
+    ref = root / "reference"
+    (ref / "Demo").mkdir(parents=True)
+    env = {**os.environ, "LEAN_PATH": os.pathsep.join(map(str, (ref, root / "baseline")))}
+    for leaf in names:
+        out = ref / "Demo" / f"{leaf}.olean"
+        subprocess.run([LEAN, "-DautoImplicit=false", "-R", source, "-o", out,
+                        source / "Demo" / f"{leaf}.lean"], cwd=source, env=env, check=True, timeout=60)
+        review["modules"][f"Demo.{leaf}"]["olean_sha256"] = sha(out.read_bytes())
+
+
 def export(root, review, mode, *args, dest="out", compile_subset=False, fail=None):
     if not TOOL.is_file():
         pytest.skip("build pm-lake-merge first")
@@ -99,6 +112,7 @@ def test_closure_and_determinism(tmp_path, mode, args, want):
     review = fixture(tmp_path)
     for dest in ("first", "again"):
         result = export(tmp_path, review, mode, *args, "--shard-bytes", "512", dest=dest)
+        assert result["artifact_layout"] == "single-olean-v1"
         assert [m["module_name"] for m in result["modules"]] == ["Demo." + n for n in want]
         assert len(result["shards"]) == len(want)
         for s in result["shards"]:
@@ -123,7 +137,7 @@ def test_base_requires_explicit_base_approval(tmp_path, kind):
 @pytest.mark.parametrize("case,reason", [
     ("Audit", "excluded"), ("Root", "excluded"), ("unknown", "unknown"), ("DRAFT", "unverified"),
     ("PRUNED", "unverified"), ("sorry", "draft"), ("cache", "cache contents"),
-    ("pin", "missing approved"), ("changed", "changed"), ("graph", "DAG"),
+    ("pin", "missing approved"), ("wrong_pin", "unapproved artifact"), ("changed", "changed"), ("graph", "DAG"),
     ("missing", "cache entry"), ("marked", "excluded"), ("cycle", "cycles"),
 ])
 def test_fail_closed(tmp_path, case, reason):
@@ -133,6 +147,8 @@ def test_fail_closed(tmp_path, case, reason):
         proof["status"] = case
     if case == "pin":
         proof.pop("olean_sha256")
+    if case == "wrong_pin":
+        proof["olean_sha256"] = sha(b"other reviewed artifact")
     if case in {"cache", "missing"}:
         for f in (tmp_path / "cache").rglob("*.olean"):
             if case == "cache":
@@ -154,6 +170,20 @@ def test_fail_closed(tmp_path, case, reason):
     export(tmp_path, review, "allowlist", "--modules", "Demo." + target, fail=reason)
 
 
+@pytest.mark.parametrize("digest", [None, "", "0" * 64, "A" * 64, "z" * 64])
+def test_compile_requires_artifact_pins_for_entire_closure_before_lean(tmp_path, monkeypatch, digest):
+    review = fixture(tmp_path)
+    proof = review["modules"]["Demo.A"]
+    if digest is None:
+        proof.pop("olean_sha256")
+    else:
+        proof["olean_sha256"] = digest
+    # Demo.Shared precedes Demo.A. Even the version probe must not run.
+    monkeypatch.setitem(globals(), "LEAN", str(tmp_path / "absent-lean"))
+    export(tmp_path, review, "allowlist", "--modules", "Demo.B", compile_subset=True,
+           fail="missing approved artifact digest or invalid digest for Demo.A")
+
+
 @pytest.mark.skipif(not LEAN, reason="set PM_TEST_LEAN to the absolute Lean 4.36 binary")
 def test_real_lean_import_without_any_upstream_sources(tmp_path):
     review = fixture(tmp_path)
@@ -164,7 +194,17 @@ def test_real_lean_import_without_any_upstream_sources(tmp_path):
     base.mkdir()
     (base / "Baseline.lean").write_bytes(b"def baseValue : Nat := 1\n")
     subprocess.run([LEAN, "-o", "Baseline.olean", "Baseline.lean"], cwd=base, check=True)
+    pin_demo_oleans(tmp_path, review)
+    last = review["modules"]["Demo.B"]
+    approved = last["olean_sha256"]
+    last["olean_sha256"] = sha(b"other reviewed artifact")
+    export(tmp_path, review, "allowlist", "--modules", "Demo.B", compile_subset=True,
+           fail="unapproved artifact Demo.B")
+    last["olean_sha256"] = approved
     result = export(tmp_path, review, "allowlist", "--modules", "Demo.B", compile_subset=True)
+    assert result["artifact_layout"] == "single-olean-v1"
+    assert all(m["olean_sha256"] == review["modules"][m["module_name"]]["olean_sha256"]
+               for m in result["modules"])
     downstream = tmp_path / "downstream"
     lib = downstream / ".lake/build/lib/lean"
     lib.mkdir(parents=True)
@@ -214,9 +254,9 @@ def test_native_export_verify_and_readonly_v2(tmp_path):
     review = dict(task_id=receipt["task_id"], merge_version=1, manifest_sha256=receipt["manifest_sha256"],
                   lean_toolchain=TC, dag_sha256=sha((src / "dag.json").read_bytes()),
                   lake_manifest_sha256=sha(b"{}"), modules={item["module_name"]: proof})
+    proof["olean_sha256"] = sha((tmp_path / "verify" / "ProofMeshTask/Contract.olean").read_bytes())
     build = export(tmp_path, review, "base", dest="built", compile_subset=True)
     review["env_fingerprint_sha256"] = build["env_fingerprint_sha256"]
-    proof["olean_sha256"] = sha((tmp_path / "verify" / "ProofMeshTask/Contract.olean").read_bytes())
     def entries():
         return {p: (p.stat().st_mtime_ns, sha(p.read_bytes())) for p in (tmp_path / "cache").rglob("*")
                 if p.is_file()}

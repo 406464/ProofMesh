@@ -64,13 +64,36 @@ def regular_files(blob):
         require(not pending and data.read(513) == bytes(512), "bad tar trailer")
 
 
-def preflight(root, pin):
+def check_approval(doc, approval, approval_pin, expected_slice):
+    """Bind the compiler output to a separately pinned review outside its writable directory."""
+    require(approval and approval_pin and expected_slice, "review, review pin and slice required")
+    require(approval.is_file() and not approval.is_symlink(), "invalid review file")
+    raw = approval.read_bytes()
+    require(sha(raw) == approval_pin == doc["approval_sha256"], "review pin mismatch")
+    review = json.loads(raw)
+    require(doc["slice"] == expected_slice and type(review["merge_version"]) is int and
+            all(doc[k] == review[k] for k in ("task_id", "merge_version", "lean_toolchain",
+                                               "manifest_sha256", "dag_sha256", "lake_manifest_sha256")),
+            "wrong reviewed snapshot")
+    if review.get("env_fingerprint_sha256") is not None:
+        require(review["env_fingerprint_sha256"] == doc["env_fingerprint_sha256"], "wrong environment")
+    for module in doc["modules"]:
+        entry = review["modules"].get(module["module_name"])
+        require(entry and entry.get("status") == "VERIFIED"
+                and entry.get("kind") in ("BASE", "L1", "GLUE")
+                and entry["kind"] == module["approval_kind"]
+                and entry.get("source_sha256") == module["source_sha256"]
+                and entry.get("olean_sha256") == module["olean_sha256"], "unapproved module or artifact")
+
+
+def preflight(root, pin, *, approval=None, approval_pin=None, expected_slice=None):
     root = root.absolute()
     require(not any(p.is_symlink() for p in (root, *root.parents)), "symlinked input")
     raw = asset_bytes(root, MANIFEST)
     require(sha(raw) == pin, "manifest pin mismatch")
     doc = json.loads(raw)
-    require(doc["schema_version"] == 1 and doc["slice"] in ("base", "allowlist", "frozen-ancestors")
+    require(doc["schema_version"] == 1 and doc.get("artifact_layout") == "single-olean-v1"
+            and doc["slice"] in ("base", "allowlist", "frozen-ancestors")
             and type(doc["merge_version"]) is int and 0 <= doc["merge_version"] <= 2147483647
             and 0 < len(doc["task_id"].encode("utf-8")) <= 512 and doc["task_id"].isprintable()
             and re.fullmatch(r"leanprover/lean4:v[0-9][0-9A-Za-z.+-]{0,90}", doc["lean_toolchain"]),
@@ -91,6 +114,8 @@ def preflight(root, pin):
         paths.add(name.lower())
         for field in ("olean_sha256", "deps_merkle_sha256", "source_sha256", "cache_key"):
             require(SHA.fullmatch(mod[field]), "invalid module digest")
+    if any(x is not None for x in (approval, approval_pin, expected_slice)):
+        check_approval(doc, approval, approval_pin, expected_slice)
     assets = [dict(asset_name=MANIFEST, size_bytes=len(raw), sha256=pin)]
     total = index = 0
     for number, shard in enumerate(doc["shards"], 1):
@@ -139,8 +164,10 @@ def api(method, path, payload=None, *, missing=False):
         conn.close()
 
 
-def publish(root, pin, tag, public=False, policy="planners_only", *, send=api):
-    doc, assets = preflight(root, pin)
+def publish(root, pin, tag, public=False, policy="planners_only", *,
+            approval, approval_pin, expected_slice, send=api):
+    require(approval and approval_pin and expected_slice, "review, review pin and slice required")
+    doc, assets = preflight(root, pin, approval=approval, approval_pin=approval_pin, expected_slice=expected_slice)
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", tag)
             and not tag.endswith((".", ".lock")) and ".." not in tag, "invalid tag")
     require(policy in ("planners_only", "active_claimers"), "invalid task policy")
@@ -195,17 +222,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--approval", type=Path)
+    parser.add_argument("--approval-sha256", dest="approval_pin")
+    parser.add_argument("--slice", dest="expected_slice", choices=["base", "allowlist", "frozen-ancestors"])
     parser.add_argument("--tag")
     parser.add_argument("--policy", default="planners_only", choices=["planners_only", "active_claimers"])
     parser.add_argument("--publish", action="store_true")
     parser.add_argument("--public-base", action="store_true", help="explicit opt-in for reviewed public content")
     args = parser.parse_args()
+    review = dict(approval=args.approval, approval_pin=args.approval_pin, expected_slice=args.expected_slice)
     if args.publish:
         require(args.tag, "--tag required")
-        publish(args.directory, args.manifest_sha256, args.tag, args.public_base, args.policy)
+        publish(args.directory, args.manifest_sha256, args.tag, args.public_base, args.policy, **review)
         print("Release and manifest verified")
     else:
-        doc, assets = preflight(args.directory, args.manifest_sha256)
+        doc, assets = preflight(args.directory, args.manifest_sha256, **review)
         print(f"Offline checks passed: {doc['module_count']} modules, {len(assets)} assets")
 
 

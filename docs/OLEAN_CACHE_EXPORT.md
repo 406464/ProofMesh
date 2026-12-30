@@ -45,7 +45,14 @@ rust/target/debug/pm-lake-merge export-cache-slice \
 - `frozen-ancestors` 按任务内直接下游数筛选，默认至少 2 个。指定 `--max-depth N` 时按从无依赖模块算起的最长路径筛选有下游的祖先，若另设扇出则两者均须满足。Root 和 Audit 不算下游。
 - `allowlist` 用 `--modules A.B,A.C` 精确选择，或用 `--module-prefix A.B` 选该模块及其子命名空间。三种策略均补全任务内依赖闭包，基线由 Lake 提供。Root、Audit 和标为 is_audit 的条目不出包。
 
-缓存模式严格按原版 v2 键查找，校验 CacheMeta、长度、内容及外部批准摘要。缺项时停止，不进行自动修复。独立构建时把 `--cache-dir "$CACHE"` 替换为 `--lean-bin "$LEAN" --lean-path "$LEAN_PATH"`，仅编译选中闭包。此模式可以省略批准清单中的环境及产物摘要，给出时会校验。Linux 默认用 bwrap。工作流仅在无网络、无凭据的隔离容器内使用 direct-unsafe。环境指纹包含路径和文件元数据，跨机器不保证相同。
+两种模式都要求入选闭包内**每个**模块有来自受信核验记录的 `olean_sha256`，包括所有依赖。缺少产物摘要时先在独立的受信环境完成核验并更新审批。禁止拿本次导出目录里的值自我批准。
+
+- 缓存模式按原版 v2 键查找，校验 CacheMeta、长度、内容、环境指纹及外部批准摘要。缺项时停止，不进行自动修复。
+- 独立构建时把 `--cache-dir "$CACHE"` 替换为 `--lean-bin "$LEAN" --lean-path "$LEAN_PATH"`，仅编译选中闭包。此模式允许省略环境指纹，给出时会校验。指纹包含路径和文件元数据，跨机器可能不同。Linux 默认用 bwrap。每个模块单独输出，验过摘要再加入依赖目录。手动工作流在无网络、无凭据的容器内使用 direct-unsafe，容器内没有逐进程的文件系统隔离。容器退出后由外部脚本对照固定审批逐个复核包内产物。
+
+v1 仅支持传统单文件 `.olean` 模块。Lean 4.36 的新式 `module` 还需要配套文件，例如 `.olean.server` 与 `.olean.private`。选中这类模块或其下游时导出会停止。请缩小选择范围，或让使用方在完整工程中自行构建。不要手动删去模块声明或只复制主文件。
+
+导出器在 `olean-manifest.v1.json` 顶层写入 `"artifact_layout": "single-olean-v1"`。发布脚本拒绝缺少该标识或声明其他布局的清单。登记时请把清单与所有分片一起登记，让客户端在安装前核对其内容。旧切片须从原工程重新审核和导出，不能只补写标识。客户端遇到同模块旧的配套文件时，请改用干净的 Lake 工作区。
 
 输出按路径排序的 GNU tar + gzip 分片与 `olean-manifest.v1.json`。每片默认最多 180 MiB，可用 `--shard-bytes` 调低，最多 63 片外加清单。相同输入字节、指纹和工具版本下可比较两次打包结果。清单记录源码、产物、直接依赖状态列表的摘要和可传递追溯的 v2 键。
 
@@ -56,8 +63,11 @@ rust/target/debug/pm-lake-merge export-cache-slice \
 **通道 A** 使用 [发布脚本](../scripts/publish_github_oleans.py)。默认离线复核，无需凭据。由发布方从可信导出步骤取得清单摘要。
 
 ```sh
-python3 -I scripts/publish_github_oleans.py "$OUT" --manifest-sha256 "$MANIFEST_SHA"
+python3 -I scripts/publish_github_oleans.py "$OUT" --manifest-sha256 "$MANIFEST_SHA" \
+  --approval "$APPROVAL" --approval-sha256 "$APPROVED_SHA" --slice frozen-ancestors
 ```
+
+仅传清单摘要可以离线检查包内一致性。实际发布必须同时传入原始审批文件、独立固定的审批摘要和本次选定的切片类型。发布脚本在网络请求前检查任务、版本、基线、模块状态、类别、源文件和产物摘要，逐文件复核压缩包。清单摘要绑定本次导出，审批摘要绑定此前核验，二者不能相互替代。
 
 实际发布须明确授权。通过环境变量 `PM_CACHE_PUBLISH_TOKEN` 提供目标仓凭据，在上面命令末尾加 `--publish --tag "$NEW_TAG"`。默认私有任务、仅 Planner。可选 `--policy active_claimers`。仅当基座模块、任务编号、摘要和依赖信息都已批准公开时，才可另加 `--public-base` 发布到 `ProofMesh-org/pmev-packs-pilot`。公开仓的文件对任何人可见。
 
@@ -71,7 +81,7 @@ python3 -I scripts/publish_github_oleans.py "$OUT" --manifest-sha256 "$MANIFEST_
 
 ```sh
 cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --bin pm-lake-merge
-PM_TEST_LEAN=/opt/lean/bin/lean python3 -m pytest -q tests/test_olean_export.py tests/test_publish_oleans.py
+PM_TEST_LEAN=/opt/lean/bin/lean python3 -m pytest -q tests/test_olean_export.py tests/test_olean_module_mode.py tests/test_publish_oleans.py
 ```
 
 先构建上面的 CLI。真实 Lean 用例在独立临时目录编译固定测试样本，须使用实际 Lean 4.36.0 可执行文件。其余测试采用合成元数据或内存模拟服务，没有网络请求。
