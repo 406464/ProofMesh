@@ -206,15 +206,15 @@ pub(super) async fn prover_session_hash(
     member_id: &str,
     agent_id: &str,
 ) -> Result<Option<Option<String>>, DataError> {
-    let mut tx = repo.pool.begin_read_only().await?;
+    let pool = repo.pool.read_pool().unwrap_or_else(|| repo.pool.pool());
     let row = sqlx::query(
-        "SELECT session_hash FROM prover_instances WHERE LOWER(member_id) = LOWER($1) AND agent_id = $2",
+        "SELECT session_hash FROM prover_instances \
+         WHERE LOWER(member_id) = LOWER($1) AND agent_id = $2",
     )
     .bind(member_id)
     .bind(agent_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(pool)
     .await?;
-    tx.commit().await?;
     match row {
         None => Ok(None),
         Some(r) => Ok(Some(r.try_get("session_hash")?)),
