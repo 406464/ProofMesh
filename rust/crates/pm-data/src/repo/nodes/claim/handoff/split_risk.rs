@@ -15,6 +15,8 @@ pub(super) struct Scope {
 
 // UNION (not UNION ALL) terminates even on a bad historical cycle. The
 // (task_id, parent_node_id) index bounds descent to the affected branch.
+// The caller locks the reported child again to check its lease. Include
+// it in order even if verification finished after the initial lookup.
 const SUBTREE: &str = "
 WITH RECURSIVE branch(task_id, node_id) AS (
     SELECT task_id, node_id FROM nodes
@@ -25,7 +27,7 @@ WITH RECURSIVE branch(task_id, node_id) AS (
     WHERE c.status<>'PRUNED'
 )
 SELECT n.node_id FROM nodes n JOIN branch b ON b.node_id=n.node_id
-WHERE n.status <> 'VERIFIED'
+WHERE n.status <> 'VERIFIED' OR n.node_id = $3
 ORDER BY n.node_id";
 
 pub(super) async fn lock_scope(
@@ -57,6 +59,7 @@ pub(super) async fn lock_scope(
         sqlx::query_scalar(&format!("{SUBTREE} FOR UPDATE OF n"))
             .bind(&parent)
             .bind(version)
+            .bind(&req.node_id)
             .fetch_all(&mut **tx)
             .await?
     } else {
@@ -125,6 +128,7 @@ impl Scope {
         let current: Vec<String> = sqlx::query_scalar(SUBTREE)
             .bind(&self.parent)
             .bind(self.version)
+            .bind(&req.node_id)
             .fetch_all(&mut *tx)
             .await?;
         if current != self.ids || !current.contains(&req.node_id) {

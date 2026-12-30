@@ -55,7 +55,6 @@ pub(super) async fn commit_decomposition(
         req,
         &mut tx,
         || req.now + started.elapsed().as_secs_f64(),
-        true,
         0,
     )
     .await?;
@@ -74,7 +73,6 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     req: &CommitDecompositionRequest,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     settlement_time: impl FnOnce() -> f64,
-    enqueue_points: bool,
     inlined_count: usize,
 ) -> Result<(CommitDecompositionOutcome, f64), DataError> {
     let mut request = req.clone();
@@ -391,7 +389,11 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     .execute(&mut **tx)
     .await?;
 
-    if enqueue_points {
+    // Both direct commits and external settlement run inside the same
+    // transaction as the graph mutation. A lost job CAS rolls back its
+    // savepoint. A retained batch earns no claim until activate succeeds,
+    // even if only the retained child survived automatic inlining.
+    if first_proof_deadline.is_none() {
         repo.enqueue_points_claim(
             tx,
             "DECOMP_ACCEPTED",

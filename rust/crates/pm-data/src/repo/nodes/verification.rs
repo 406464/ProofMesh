@@ -297,7 +297,7 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
         ));
     }
 
-    super::first_proof_settle::activate(tx, req, accepted_job, now).await?;
+    super::first_proof_settle::activate(repo, tx, req, accepted_job, now).await?;
 
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);

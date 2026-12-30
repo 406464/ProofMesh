@@ -1,7 +1,7 @@
 //! Atomic settlement of first-proof batches. Shared children never change
 //! state. Successful receipts and disposed checkpoints remain replayable.
 
-use crate::DataError;
+use crate::{DataError, PgRepositories};
 use pm_domain::CommitVerifiedProofRequest;
 use sqlx::{PgConnection, Row};
 
@@ -47,7 +47,8 @@ pub(crate) async fn lock_family(
 /// An acknowledged VERIFYING job submitted in time retains its reservation
 /// even when verification runs long (0048-final-proof-lock).
 pub(super) async fn activate(
-    tx: &mut PgConnection,
+    repo: &PgRepositories,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     req: &CommitVerifiedProofRequest,
     accepted_job: Option<&str>,
     now: f64,
@@ -67,7 +68,7 @@ pub(super) async fn activate(
     .bind(&req.agent_id)
     .bind(accepted_job.is_some())
     .bind(now)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(batch) = batch else {
         return Ok(());
@@ -84,7 +85,7 @@ pub(super) async fn activate(
     )
     .bind(&children)
     .bind(batch.try_get::<&str, _>("parent_node_id")?)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     if opened.rows_affected() + 1 != children.len() as u64 {
         return Err(DataError::Conflict(
@@ -93,9 +94,18 @@ pub(super) async fn activate(
     }
     sqlx::query("DELETE FROM first_proof_batches WHERE kept_node_id=$1")
         .bind(&req.node_id)
-        .execute(tx)
+        .execute(&mut **tx)
         .await?;
-    Ok(())
+    // The matching batch binds this proof to the original member and
+    // parent version. Freeze ownership before the leaf claim is generated.
+    repo.enqueue_points_claim(
+        tx,
+        "DECOMP_ACCEPTED",
+        batch.try_get("parent_node_id")?,
+        &req.member_key,
+        now,
+    )
+    .await
 }
 
 /// Handoffs and failed proof settlements close their own session first. The

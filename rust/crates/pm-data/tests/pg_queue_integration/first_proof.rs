@@ -99,6 +99,31 @@ async fn status(f: &QueueCasFixture, id: &str) -> String {
         .unwrap()
 }
 
+async fn assert_unpaid(f: &QueueCasFixture) {
+    let clean: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT FROM points_claim_outbox WHERE task_id='t')
+            AND NOT EXISTS(SELECT FROM points_decomposition_evidence WHERE parent_node_id='p')",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    assert!(clean, "pending or discarded first proof issued a claim");
+}
+
+async fn assert_activated_once(f: &QueueCasFixture) {
+    let issued: (i64, i64, bool) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE claim_type='DECOMP_ACCEPTED' AND source_leaf=''),
+                count(*) FILTER (WHERE claim_type='PROOF_SOLVED'),
+                min(event_id) FILTER (WHERE claim_type='DECOMP_ACCEPTED' AND source_leaf='')
+                   < min(event_id) FILTER (WHERE claim_type='PROOF_SOLVED')
+         FROM points_claim_outbox WHERE task_id='t' AND member_id='Ada'",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(issued, (1, 1, true));
+}
+
 async fn assert_unavailable(f: &QueueCasFixture, node_id: &str, now: f64) {
     let direct = ClaimNodeRequest {
         node_id: node_id.into(),
@@ -271,9 +296,10 @@ async fn pending_batch_cannot_be_replanned_downgraded_or_recursively_split() {
 
 #[tokio::test]
 async fn only_successful_first_proof_settlement_publishes_the_siblings() {
-    let Some(f) = queue_cas_fixture("pm_first_settle", 4).await else {
+    let Some(mut f) = queue_cas_fixture("pm_first_settle", 4).await else {
         return;
     };
+    f.repo = f.repo.clone().with_points_startup_mode("microservice");
     let req = request(&f).await;
     let split = f.repo.commit_decomposition(&req).await.unwrap();
     let kept = split.kept_claim.unwrap();
@@ -281,6 +307,7 @@ async fn only_successful_first_proof_settlement_publishes_the_siblings() {
     assert_eq!(kept.node_id, "b");
     assert_eq!(kept.claimed_by, "Ada:1");
     assert!(f.repo.commit_decomposition(&req).await.unwrap().replayed);
+    assert_unpaid(&f).await;
     for id in ["a", "c"] {
         assert_eq!(status(&f, id).await, "STAGED");
         assert_unavailable(&f, id, 120.).await;
@@ -350,6 +377,7 @@ async fn only_successful_first_proof_settlement_publishes_the_siblings() {
     .await
     .unwrap();
     assert!(settle().await.is_err());
+    assert_unpaid(&f).await;
     assert_eq!(status(&f, "b").await, "VERIFYING");
     assert_eq!(status(&f, "a").await, "STAGED");
     assert_dispatch(&f, 125., &[]).await;
@@ -380,6 +408,7 @@ async fn only_successful_first_proof_settlement_publishes_the_siblings() {
     let sibling = f.claim("c", "Bob:1", "Bob", 127.).await;
     assert_eq!(sibling.node_id, "c");
     assert_eq!(settle().await.unwrap(), done);
+    assert_activated_once(&f).await;
     assert_eq!(status(&f, "c").await, "LEASED");
     f.cleanup().await;
 }
@@ -433,19 +462,12 @@ async fn voluntary_release_keeps_checkpoint_and_reopens_original_parent_only() {
         .await
         .unwrap();
     assert_rollback(&f, 121.).await;
-    let (prior, current, owner): (i32, i32, String) = sqlx::query_as(
-        "SELECT e.parent_version,n.version,o.member_id
-         FROM nodes n JOIN points_decomposition_evidence e ON e.parent_node_id=n.node_id
-         JOIN points_claim_outbox o ON o.node_id=e.parent_node_id AND o.node_version=e.parent_version
-              AND o.task_id=e.task_id AND o.claim_type='DECOMP_ACCEPTED' AND o.source_leaf=''
-         WHERE n.node_id='p'",
-    )
-    .fetch_one(f.pool.pool())
-    .await
-    .unwrap();
-    assert_eq!(Some(prior), req.expected_version);
-    assert_eq!(current, prior + 1);
-    assert_eq!(owner, "Ada");
+    assert_unpaid(&f).await;
+    let current: i32 = sqlx::query_scalar("SELECT version FROM nodes WHERE node_id='p'")
+        .fetch_one(f.pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(current, req.expected_version.unwrap() + 1);
     let draft: String = sqlx::query_scalar("SELECT draft_checkpoint FROM nodes WHERE node_id='b'")
         .fetch_one(f.pool.pool())
         .await
@@ -696,5 +718,48 @@ async fn in_flight_final_survives_deadline_and_rejection_discards_the_batch() {
     assert!(!done.pending);
     assert_eq!(f.session_tokens("b", kept.lease_epoch).await.0, "FAILED");
     assert_rollback(&f, 8003.).await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn external_split_defers_points_even_when_no_sibling_is_staged() {
+    let Some(mut f) = queue_cas_fixture("pm_first_external", 4).await else {
+        return;
+    };
+    f.repo = f.repo.clone().with_points_startup_mode("microservice");
+    let mut req = request(&f).await;
+    req.children.retain(|c| c.node_id == "b");
+    let job = external_reserve_req(
+        "submit_refinement",
+        &format!("vj_{:032x}", 14760),
+        "p",
+        "t",
+        "Ada:1",
+        "Ada",
+        1,
+        1,
+        "split",
+        105.,
+    );
+    req.request_digest = Some(job.request_digest.clone());
+    f.repo.reserve_external_job(&job).await.unwrap();
+    let split = || {
+        f.repo.commit_decomposition_and_complete_job(
+            &req,
+            &job.job_id,
+            &job.verifier_request_json,
+            None,
+            req.now,
+        )
+    };
+    let done = split().await.unwrap();
+    assert!(!done.pending);
+    assert_eq!(split().await.unwrap(), done);
+    assert_eq!(status(&f, "b").await, "LEASED");
+    assert_unpaid(&f).await;
+    let proof = verified_req("b", "Ada:1", "Ada", 1, 1, "final", &"b".repeat(64), 124.);
+    assert!(!f.repo.commit_verified_proof(&proof).await.unwrap().replayed);
+    assert!(f.repo.commit_verified_proof(&proof).await.unwrap().replayed);
+    assert_activated_once(&f).await;
     f.cleanup().await;
 }

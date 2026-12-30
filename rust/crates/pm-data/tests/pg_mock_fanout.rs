@@ -26,15 +26,20 @@ async fn mock_matches_legacy_refinement_counts() {
         ("default", 8, false),
         ("shared", 2, true),
         ("shared", 5, false),
+        ("duplicate", 2, false),
+        ("duplicate", 3, false),
+        ("duplicate_topology", 2, false),
+        ("duplicate_lean", 2, false),
         ("observe", 5, false),
         ("topology", 5, true),
         ("skeleton", 1, true),
         ("skeleton", 8, true),
     ] {
         let task = format!("mock_{mode}_{n}");
-        if matches!(mode, "observe" | "topology") {
+        let switch = mode.strip_prefix("duplicate_").unwrap_or(mode);
+        if matches!(switch, "observe" | "topology") {
             sqlx::query("INSERT INTO runtime_settings VALUES ($1,'true',1)")
-                .bind(format!("split_{mode}_enabled:{task}"))
+                .bind(format!("split_{switch}_enabled:{task}"))
                 .execute(pool.pool())
                 .await
                 .unwrap();
@@ -42,9 +47,14 @@ async fn mock_matches_legacy_refinement_counts() {
         let root = format!("{task}_root");
         sqlx::query(
             "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
-             VALUES ($1,'Demo','2 + 2 = 4','[]','mock','owner')",
+             VALUES ($1,'Demo','2 + 2 = 4','[]',$2,'owner')",
         )
         .bind(&task)
+        .bind(if mode == "duplicate_lean" {
+            "lean"
+        } else {
+            "mock"
+        })
         .execute(pool.pool())
         .await
         .unwrap();
@@ -59,7 +69,8 @@ async fn mock_matches_legacy_refinement_counts() {
         .await
         .unwrap();
         let mut shared_child_ids = Vec::new();
-        if mode == "shared" {
+        let duplicate = mode.starts_with("duplicate");
+        if mode == "shared" || duplicate {
             let id = format!("{task}_shared");
             sqlx::query(
                 "INSERT INTO nodes(task_id,node_id,statement,imports,status)
@@ -70,8 +81,8 @@ async fn mock_matches_legacy_refinement_counts() {
             .execute(pool.pool())
             .await
             .unwrap();
-            // The 5-entry request has only 4 unique children after deduplication.
-            shared_child_ids = vec![id; if n == 5 { 2 } else { 1 }];
+            // Two copies must never count as two obligations, with or without new children.
+            shared_child_ids = vec![id; if duplicate || n == 5 { 2 } else { 1 }];
         }
         let req = CommitDecompositionRequest {
             operation: if mode == "skeleton" {
@@ -101,11 +112,18 @@ async fn mock_matches_legacy_refinement_counts() {
             now: 100.,
             ..Default::default()
         };
-        assert_eq!(
-            repo.preflight_split(&task, &req).await.is_ok(),
-            expected,
-            "{task}"
-        );
+        let preflight = repo.preflight_split(&task, &req).await;
+        assert_eq!(preflight.is_ok(), expected, "{task}");
+        if duplicate {
+            assert!(
+                matches!(preflight, Err(pm_data::DataError::Conflict(ref msg)) if msg.contains("shared_child_ids must be distinct")),
+                "{task}"
+            );
+            if mode == "duplicate_lean" {
+                // Lean requests stop at preflight, before dispatching a verifier job.
+                continue;
+            }
+        }
         let committed = repo.commit_mock_decomposition(&req).await;
         if expected {
             assert!(!committed.unwrap().replayed);
@@ -128,7 +146,14 @@ async fn mock_matches_legacy_refinement_counts() {
                 .fetch_one(pool.pool())
                 .await
                 .unwrap();
-            assert_eq!(count, if mode == "shared" { 2 } else { 1 });
+            assert_eq!(
+                count,
+                if req.shared_child_ids.is_empty() {
+                    1
+                } else {
+                    2
+                }
+            );
         }
     }
     pool.close().await;

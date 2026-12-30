@@ -1,5 +1,6 @@
 //! Snapshot and validate the proposed live task graph before dispatch or commit.
 use super::{decode_json_vec, CommitDecompositionRequest, DataError};
+use crate::repo::planner::replanning::dag::reject_duplicate_ids;
 use pm_domain::assembly::{validate_assembly_graph, AssemblyNode};
 use pm_domain::reflector::SplitPolicy;
 use sqlx::{PgConnection, Row};
@@ -65,14 +66,17 @@ pub(crate) async fn validate(
         ));
     }
 
+    // Admission sees the submitted list, but settlement sees unique edges.
+    // Check the original request at both stages, after receipt replay.
+    reject_duplicate_ids("shared_child_ids", &req.shared_child_ids).map_err(|_| {
+        DataError::Conflict("REFLECTOR_FANOUT: shared_child_ids must be distinct".into())
+    })?;
     let switches = crate::repo::split_switches(db, task_id).await?;
     let count = shared.len() + req.children.len() + inlined_count;
     // Mock jobs commit directly, without Lean admission or child inlining.
     // Check their original refinement bounds here, after receipt replay.
     if !switches.topology && (admission || backend == "mock") {
-        // Legacy MCP counted the submitted list, before shared edges were deduplicated.
-        let submitted = req.shared_child_ids.len() + req.children.len();
-        if req.operation == "submit_refinement" && !(2..=4).contains(&submitted) {
+        if req.operation == "submit_refinement" && !(2..=4).contains(&count) {
             return Err(DataError::Conflict(
                 "REFLECTOR_FANOUT: a refinement requires 2 to 4 total child hypotheses".into(),
             ));

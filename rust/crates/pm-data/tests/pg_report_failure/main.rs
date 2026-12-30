@@ -14,3 +14,4 @@ include!("helpers.rs");
 include!("corroboration.rs");
 include!("count_evidence.rs");
 include!("split_risk.rs");
+include!("split_lock.rs");
