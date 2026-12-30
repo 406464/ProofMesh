@@ -25,7 +25,10 @@ fn report(inputs: &ContributionInputs) -> Report {
     aggregate(
         inputs,
         &BTreeSet::from(["A".to_owned()]),
-        &[("model".into(), "S".into())],
+        &TierConfig {
+            tier_overrides: vec![("model".into(), "S".into())],
+            ..Default::default()
+        },
         Boards::Full,
     )
     .unwrap()
@@ -37,7 +40,7 @@ fn public_aggregates_keep_totals_without_a_named_leaderboard() {
         ..Default::default()
     };
     let online = BTreeSet::from(["PrivateHandle".to_owned()]);
-    let view = |boards| aggregate(&raw, &online, &[], boards).unwrap();
+    let view = |boards| aggregate(&raw, &online, &TierConfig::default(), boards).unwrap();
     let full = view(Boards::Full);
     let public = view(Boards::Public);
     assert_eq!(full.leaderboards["members"][0]["member"], "PrivateHandle");
@@ -436,7 +439,10 @@ fn session_rollup_matches_raw_sessions_across_boards_and_edge_cases() {
         ..Default::default()
     };
     let online = BTreeSet::from(["Bo".to_owned()]);
-    let tiers = vec![("model".into(), "S".into())];
+    let tiers = TierConfig {
+        tier_overrides: vec![("model".into(), "S".into())],
+        ..Default::default()
+    };
     for boards in [Boards::Full, Boards::Public, Boards::Omit] {
         let a = aggregate(&raw, &online, &tiers, boards).unwrap();
         let b = aggregate(&compact, &online, &tiers, boards).unwrap();

@@ -12,6 +12,34 @@ use std::sync::Arc;
 
 mod dispatch_claim;
 
+async fn catalog_mcp(repo: PgRepositories) -> McpService<PgRepositories> {
+    catalog_mcp_with_config(repo, McpConfig::default()).await
+}
+
+async fn catalog_mcp_with_config(
+    repo: PgRepositories,
+    config: McpConfig,
+) -> McpService<PgRepositories> {
+    let tiers = TierConfig::new(
+        repo.init_model_tiers(&[], &Default::default())
+            .await
+            .unwrap(),
+    );
+    let live = LiveService::new((), (), &Default::default(), tiers.clone());
+    let planner = Arc::new(
+        RepositoryPlannerTools::new(repo.clone(), "lean")
+            .with_workbench(pm_service::WorkbenchService::new(repo.clone(), tiers)),
+    );
+    McpService::new(
+        repo,
+        McpConfig {
+            model_tiers: live.model_tier_catalog(),
+            ..config
+        }
+        .with_planner_tools(planner),
+    )
+}
+
 struct Cleanup {
     admin: PgPoolHandle,
     schema: String,

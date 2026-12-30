@@ -1,5 +1,5 @@
 use super::DispatchQuery;
-use crate::live::tiers::{canonical_model_name, normalize_model_id};
+use crate::live::tiers::{normalize_model_form, normalize_model_id};
 use pm_domain::DomainError;
 
 /// Retired `attribution.MODEL_ID` character set: a leading alphanumeric,
@@ -28,7 +28,7 @@ pub fn infer_model_family(model_id: &str, explicit_family: &str) -> Result<Strin
         }
         return Ok(explicit_family.to_string());
     }
-    let name = canonical_model_name(model_id).to_lowercase();
+    let name = normalize_model_form(model_id).to_lowercase();
     let name = name.rsplit('/').next().unwrap_or(name.as_str()).to_string();
     let bytes = name.as_bytes();
     if bytes.len() >= 2
@@ -60,7 +60,7 @@ pub fn infer_model_family(model_id: &str, explicit_family: &str) -> Result<Strin
 impl DispatchQuery {
     /// Validates the retired query surface: `ready_only` boolean text,
     /// normalized `model_id`, positive `limit`, casefolded `model_family`
-    /// resolved through `infer_model_family`.
+    /// with automatic family inference deferred until ranking.
     pub fn parse(
         model_family: Option<&str>,
         required_tags: Vec<String>,
@@ -98,7 +98,11 @@ impl DispatchQuery {
             ));
         }
         let family = model_family.unwrap_or("unknown").trim().to_lowercase();
-        let model_family = infer_model_family(&canonical_model_name(&model_id), &family)?;
+        // Keep automatic inference pending until we pin the catalog for ranking.
+        if family != "unknown" && !valid_model_id(&family) {
+            return Err(DomainError::BadRequest("invalid model_family".into()));
+        }
+        let model_family = family;
         Ok(Self {
             model_family,
             model_id,

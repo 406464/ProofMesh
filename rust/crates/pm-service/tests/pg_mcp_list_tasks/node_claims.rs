@@ -24,8 +24,7 @@ async fn skeleton_scope_agrees_for_direct_and_automatic_claims() {
                   ('submit_skeleton','maker','maker','r',1,'3','c','{"author_tier":"C","holes":[{"node_id":"low"}]}');"#,
     ).execute(pool.pool()).await.unwrap();
     let repo = PgRepositories::new(pool.clone());
-    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
-    let service = McpService::new(repo, McpConfig::default().with_planner_tools(planner));
+    let service = catalog_mcp(repo).await;
     let session = McpSession::from_auth(AuthContext {
         member_id: Some("Ada".into()),
         primary_role: Some("prover".into()),

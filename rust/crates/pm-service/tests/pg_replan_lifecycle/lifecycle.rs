@@ -90,7 +90,8 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
     );
     let service = McpService::new(
         repo.clone(),
-        McpConfig::default()
+        catalog_config(&repo)
+            .await
             .with_planner_tools(planner_tools)
             .with_external_verifier(bridge.clone()),
     );

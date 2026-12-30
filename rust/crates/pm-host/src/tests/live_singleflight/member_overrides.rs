@@ -7,6 +7,7 @@ async fn member_override_index_fails_closed_for_untracked_digest() {
     let tiers = TierConfig {
         tier_overrides: Vec::new(),
         member_tier_overrides: member_overrides,
+        ..Default::default()
     };
     let TestHarness { service, .. } = build_service(repo.clone(), tiers, true, false);
 
@@ -80,6 +81,7 @@ async fn shared_member_flight_never_leaks_leader_personal_override_added_mid_fli
     let t2 = TierSnapshot::prepare(TierConfig {
         tier_overrides: Vec::new(),
         member_tier_overrides,
+        ..Default::default()
     });
     override_index.record(t2.digest.clone(), BTreeSet::from(["Alice".to_string()]));
     registry.tier_resolver.publish(t2);

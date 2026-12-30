@@ -7,7 +7,7 @@ mod impact;
 #[cfg(test)]
 mod tests;
 
-use super::{decimal_round as round, tiers::classify_model};
+use super::{decimal_round as round, tiers::TierConfig};
 use attribution::{
     known_names, public_attribution_key, MAX_PUBLIC_HARNESS_BYTES, MAX_PUBLIC_MODEL_BYTES,
 };
@@ -144,7 +144,7 @@ fn research_kind(kind: &str) -> bool {
 pub(super) fn aggregate(
     input: &ContributionInputs,
     online: &BTreeSet<String>,
-    tiers: &[(String, String)],
+    tiers: &TierConfig,
     boards: Boards,
 ) -> Result<Report, DomainError> {
     let mut groups = Groups::default();
@@ -355,7 +355,7 @@ pub(super) fn aggregate(
         .into_iter()
         .map(|(name, counts)| {
             let mut row = counts.breakdown();
-            row["model_tier"] = classify_model(&name, tiers)["tier"].clone();
+            row["model_tier"] = json!(tiers.tier_for(&name, None));
             row["model_id"] = json!(name);
             row
         })

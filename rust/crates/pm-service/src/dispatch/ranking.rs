@@ -97,6 +97,13 @@ pub(super) fn rank_dispatch<'a>(
     mut preview: Option<&mut DispatchPreview>,
 ) -> Vec<RankedNode<'a>> {
     let mut ranked = Vec::new();
+    let family = if query.model_family == "unknown" {
+        let canonical = tiers.canonical(&query.model_id, &tiers.tier_overrides);
+        super::infer_model_family(&canonical, "unknown")
+            .expect("automatic family inference cannot fail")
+    } else {
+        query.model_family.clone()
+    };
     let skeleton_caller = matches!(caller_tier, "C" | "U");
 
     for bundle in bundles {
@@ -244,7 +251,7 @@ pub(super) fn rank_dispatch<'a>(
             }
             let diversity = if node_families.is_empty() {
                 1
-            } else if node_families.contains(&query.model_family) {
+            } else if node_families.contains(&family) {
                 0
             } else {
                 2

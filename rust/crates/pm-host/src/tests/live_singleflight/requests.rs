@@ -79,6 +79,7 @@ async fn privacy_isolation_partitions_admin_personal_override_shared_public_and_
     let tiers = TierConfig {
         tier_overrides: Vec::new(),
         member_tier_overrides: member_overrides,
+        ..Default::default()
     };
     let TestHarness { service, .. } = build_service(repo.clone(), tiers, true, true);
 
@@ -173,6 +174,7 @@ async fn concurrent_tier_reload_never_serves_pre_reload_inflight_snapshot() {
     let next_snapshot = TierSnapshot::prepare(TierConfig {
         tier_overrides: vec![("lab-new".into(), "A".into())],
         member_tier_overrides: BTreeMap::new(),
+        ..Default::default()
     });
     override_index.record(next_snapshot.digest.clone(), BTreeSet::new());
     registry.tier_resolver.publish(next_snapshot);
