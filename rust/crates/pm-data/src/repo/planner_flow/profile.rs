@@ -173,6 +173,11 @@ pub(super) async fn apply(
 ) -> Result<Value, DataError> {
     let mut tx = begin_write(repo).await?;
     let mut target = load(&mut tx, member, true).await?;
+    // A role edit can commit while an already authenticated application
+    // waits for the member lock. Only current Provers may self-promote.
+    if !member_allows_role(&normalize_role_set(&target.roles), "prover") {
+        return Err(DataError::Forbidden("prover role required".into()));
+    }
     if let Some(until) = target.cooldown.filter(|until| *until > now) {
         return Err(DataError::PlannerCooldown(until.ceil() as i64));
     }
