@@ -117,6 +117,10 @@ async fn prover_task_discovery_is_paged_and_does_not_grant_planner_access() {
         assert_eq!(call(&prover, arguments).await["error"]["code"], -32003);
     }
     let mut instance = session("prover");
+    assert_eq!(
+        call(&session("researcher"), json!({"view":"tasks"})).await["error"]["code"],
+        -32003
+    );
     instance.auth.instance_enabled = Some(true);
     assert_eq!(
         call(&instance, json!({"view":"tasks"})).await["error"]["code"],

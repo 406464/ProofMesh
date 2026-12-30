@@ -130,9 +130,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         // Keep the legacy Planner-only array handler inaccessible to Provers.
         // Existing Planner clients opt in to the compact envelope via paging or tags.
         let target = if resolved.target == "list_tasks"
-            && !session.is_instance()
-            && (primary_role == "prover"
-                || (matches!(primary_role, "planner" | "admin")
+            && (session.prover_task_discovery()
+                || (!session.is_instance()
+                    && matches!(primary_role, "planner" | "admin")
                     && ["limit", "offset", "required_tags"]
                         .iter()
                         .any(|key| args.get(key).is_some())))

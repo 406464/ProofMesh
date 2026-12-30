@@ -125,8 +125,12 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     let is_planner =
         matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
     let can_create_tasks = session.can_create_tasks();
-    let (description, required, mut properties) =
-        contract(name, is_planner, can_create_tasks, session.is_instance());
+    let (description, required, mut properties) = contract(
+        name,
+        is_planner,
+        can_create_tasks,
+        session.prover_task_discovery(),
+    );
     let mut required = required.to_vec();
 
     // resolve_agent_id supplies the authenticated identity. An unbound host
@@ -186,7 +190,7 @@ pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) ->
         | (usize::from(unbound) << 2)
         | (usize::from(approve_replan) << 3)
         | (usize::from(reward_mode) << 4)
-        | (usize::from(session.is_instance()) << 5);
+        | (usize::from(session.prover_task_discovery()) << 5);
     CACHE[idx]
         .get_or_init(|| {
             let role = if session.is_instance() {
@@ -205,7 +209,12 @@ pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) ->
         .as_str()
 }
 
-fn contract(name: &str, is_planner: bool, can_create_tasks: bool, is_instance: bool) -> Contract {
+fn contract(
+    name: &str,
+    is_planner: bool,
+    can_create_tasks: bool,
+    prover_task_discovery: bool,
+) -> Contract {
     match name {
         "claim_node" => (
             "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. After release, RECLAIM_COOLDOWN gives the last member a retry delay in seconds. Auto-claim skips cooling nodes and returns retry_after_seconds if none can be claimed during cooldown. Only planners can force a takeover or override lease duration.",
@@ -344,7 +353,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool, is_instance: b
                 "required_tags":{"type":"array","items":nonempty(),"description":"For tasks, at most 32 tags of 512 characters each."},
             }),
         ),
-        "list_work" if !is_instance => (
+        "list_work" if prover_task_discovery => (
             "Discover task IDs with view='tasks' (no task_id needed). Match every required tag; ready_only requires at least one ready open node. Read items, total, has_more and next_offset, then use view='open_nodes' with task_id for nodes, handoffs and Lean submission_capacity. Readiness does not guarantee a claim.",
             &["view"],
             json!({
@@ -743,6 +752,10 @@ mod tests {
         session.auth.instance_enabled = Some(true);
         assert_ne!(prover_hash, session.tools_hash());
         let instance = definition("list_work", &session);
+        session.auth.instance_enabled = None;
+        session.auth.primary_role = Some("researcher".into());
+        assert_ne!(prover_hash, session.tools_hash());
+        assert_eq!(instance, definition("list_work", &session));
         assert_eq!(
             instance["inputSchema"]["required"],
             json!(["view", "task_id"])

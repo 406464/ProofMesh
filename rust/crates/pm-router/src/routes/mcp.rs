@@ -104,7 +104,7 @@ fn mcp_preflight_authorized(message: &Value, session: &pm_service::mcp::McpSessi
         return false;
     };
     if !session.auth.planner() {
-        return session.auth.primary_role.as_deref() == Some("prover")
+        return session.prover_task_discovery()
             && message["params"]["name"] == "list_work"
             && message["params"]["arguments"]["view"] == "tasks"
             && message["params"]["arguments"]["managed_only"] != true;
