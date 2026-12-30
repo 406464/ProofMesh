@@ -268,7 +268,6 @@ where
         now: f64,
     ) -> Result<Value, DomainError> {
         match tool {
-            "list_task_catalog" => task_catalog::page(&self.workbench, session, args, now).await,
             "list_tasks" => {
                 let ready_only = optional_bool(args, "ready_only")?.unwrap_or(false);
                 let managed_only = optional_bool(args, "managed_only")?.unwrap_or(false);
@@ -442,6 +441,7 @@ where
                     (None, Err(error)) => Err(error),
                 }
             }
+            "list_task_catalog" => task_catalog::page(&self.workbench, session, args, now).await,
             "get_dispatch_queue" => {
                 let query = claim_query(args)?;
                 self.workbench
