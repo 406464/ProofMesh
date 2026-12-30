@@ -18,6 +18,7 @@ impl Diagnostics {
         let mut fields = Self::default();
         let mut remaining = MAX_DIAGNOSTIC_CHARS;
         let mut unclassified = String::new();
+        let mut raw_remaining = MAX_DIAGNOSTIC_CHARS;
         // Scan before truncating. Bound the entire list including separators,
         // not just each block. Keep counting warnings past the output limit.
         visit_blocks(raw, |severity, block| match severity {
@@ -27,8 +28,15 @@ impl Diagnostics {
                 fields.errors.push(part);
             }
             Some(Severity::Warning) => fields.warning_count += 1,
-            None if unclassified.is_empty() => {
-                unclassified = block.chars().take(MAX_DIAGNOSTIC_CHARS).collect();
+            None if raw_remaining > 0 => {
+                if !unclassified.is_empty() {
+                    unclassified.push('\n');
+                    raw_remaining -= 1;
+                }
+                for ch in block.chars().take(raw_remaining) {
+                    unclassified.push(ch);
+                    raw_remaining -= 1;
+                }
             }
             _ => {}
         });
@@ -110,6 +118,12 @@ mod tests {
         let result = Diagnostics::from_detail(false, Some("warning: unused\nbwrap: failed"));
         assert_eq!(result.warning_count, 1);
         assert_eq!(result.diagnostic, "bwrap: failed");
+        assert!(result.errors.is_empty());
+        let result = Diagnostics::from_detail(
+            false,
+            Some("Lean failed\nTarget.lean:1:1: warning: deprecated\nbwrap: missing lib"),
+        );
+        assert_eq!(result.diagnostic, "Lean failed\nbwrap: missing lib");
         assert!(result.errors.is_empty());
         let result = Diagnostics::from_detail(true, Some("error: emitted during a successful run"));
         assert!(result.errors.is_empty());
