@@ -73,7 +73,7 @@ pub(crate) async fn save_checkpoint(
         }
     }
 
-    let checked_at = lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?;
+    let (requested_at, checked_at) = super::extension_times(&mut tx, req.now, started).await?;
     if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
         || !lease_expires_at.is_some_and(|exp| exp > checked_at)
@@ -109,14 +109,14 @@ pub(crate) async fn save_checkpoint(
     } else {
         let policy = current_schedule_policy(&mut tx, checked_at).await?;
         let ttl = effective_checkpoint_lease_ttl(req.lease_ttl_seconds);
-        let capped_proposed = capped_expiry(&policy, &task_id, req.now + ttl);
+        let capped_proposed = capped_expiry(&policy, &task_id, requested_at + ttl);
         let initial_deadline_after = if has_draft {
             None
         } else {
             initial_activity_deadline_at
         };
         let next_expiry = compute_checkpoint_keep_lease_expiry(
-            req.now,
+            requested_at,
             lease_expires_at,
             initial_deadline_after,
             capped_proposed,
@@ -358,9 +358,10 @@ pub(crate) async fn report_failure(
         }
     }
 
+    let checked_at = lease_now(&mut tx, req.now).await?;
     if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
-        || !lease_expires_at.is_some_and(|exp| exp > req.now)
+        || !lease_expires_at.is_some_and(|exp| exp > checked_at)
         || req.lease_epoch.is_some_and(|e| e != current_epoch)
         || req.expected_version.is_some_and(|v| v != version)
     {
@@ -453,12 +454,12 @@ pub(crate) async fn report_failure(
             .bind(&req.node_id)
             .bind(current_epoch)
             .bind(version)
-            .bind(req.now)
+            .bind(checked_at)
             .execute(&mut *tx)
             .await?;
         sqlx::query(CLOSE_SESSION_ON_FAILURE)
             .bind(transition.session_outcome)
-            .bind(req.now)
+            .bind(checked_at)
             .bind(req.input_tokens.max(0))
             .bind(req.output_tokens.max(0))
             .bind(total_tokens)
@@ -478,7 +479,7 @@ pub(crate) async fn report_failure(
                 .await?;
         }
         sqlx::query(UPDATE_SESSION_ON_FAILURE)
-            .bind(req.now)
+            .bind(checked_at)
             .bind(req.input_tokens.max(0))
             .bind(req.output_tokens.max(0))
             .bind(total_tokens)
