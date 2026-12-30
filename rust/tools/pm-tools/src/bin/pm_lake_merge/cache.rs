@@ -91,6 +91,47 @@ pub struct OleanCache {
 }
 
 impl OleanCache {
+    /// Read-only export. Unlike restore, never touch timestamps or repair bad entries.
+    pub(crate) fn read_export(root: &Path, key: &str, name: &str) -> Result<Vec<u8>, String> {
+        let cache = Self {
+            root: root.to_owned(),
+            max_bytes: 0,
+        };
+        let (file, meta) = cache.entry_paths(key).ok_or("invalid cache key")?;
+        for path in [
+            root.join(CACHE_SCHEMA_DIR),
+            file.parent().unwrap().to_owned(),
+            file.clone(),
+            meta.clone(),
+        ] {
+            let ty = fs::symlink_metadata(&path)
+                .map_err(|e| format!("cache entry {name}: {e}"))?
+                .file_type();
+            if ty.is_symlink() || (path == file || path == meta) && !ty.is_file() {
+                return Err(format!("unsafe cache path for {name}"));
+            }
+        }
+        if fs::metadata(&meta).map_err(|e| e.to_string())?.len() > 65536 {
+            return Err("oversized cache metadata".into());
+        }
+        let meta: CacheMeta = serde_json::from_slice(&fs::read(meta).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        if meta.schema != CACHE_FORMAT_VERSION
+            || meta.key != key
+            || meta.module_name != name
+            || meta.size_bytes == 0
+            || meta.size_bytes > 2 * 1024 * 1024 * 1024
+            || fs::metadata(&file).map_err(|e| e.to_string())?.len() != meta.size_bytes
+        {
+            return Err(format!("cache metadata mismatch for {name}"));
+        }
+        let bytes = fs::read(file).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 != meta.size_bytes || sha256_hex(&bytes) != meta.olean_sha256 {
+            return Err(format!("cache contents mismatch for {name}"));
+        }
+        Ok(bytes)
+    }
+
     pub fn open(config: CacheConfig) -> Result<Self, String> {
         let schema_dir = config.dir.join(CACHE_SCHEMA_DIR);
         fs::create_dir_all(&schema_dir)

@@ -1,0 +1,227 @@
+"""CLI integration on synthetic, disposable inputs. No external calls."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+
+import pytest
+
+TOOL = Path(os.getenv("PM_LAKE_MERGE", "rust/target/debug/pm-lake-merge" + (".exe" if os.name == "nt" else ""))).absolute()
+LEAN = os.getenv("PM_TEST_LEAN")
+TC = "leanprover/lean4:v4.36.0"
+INDEX = "olean-manifest.v1.json"
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+
+
+def fixture(root, draft=False):
+    src = root / "project"
+    (src / "Demo").mkdir(parents=True)
+    (src / "lean-toolchain").write_bytes((TC + "\n").encode())
+    (src / "lake-manifest.json").write_bytes(b"{}")
+    graph = dict(format_version=1, task_id="test-1", merge_version=4, target="demo")
+    manifest = dict(graph, module_name="Demo", files=[], node_count=3, total_source_bytes=0,
+                    allowed_imports=[], frozen_statement_sha256=sha(b"demo"))
+    graph["modules"] = []
+    review = dict(task_id="test-1", merge_version=4, modules={}, lean_toolchain=TC,
+                  lake_manifest_sha256=sha(b"{}"), env_fingerprint_sha256=sha(b"test"))
+    states = {}
+    for leaf, deps in [("Shared", []), ("Contract", ["Shared"]), ("A", ["Shared"]),
+                       ("B", ["A"]), ("C", ["A"]), ("Root", ["B", "C"]), ("Audit", ["Root"])]:
+        name = f"Demo.{leaf}"
+        path = f"Demo/{leaf}.lean"
+        source = "".join(f"import Demo.{d}\n" for d in deps)
+        source += f"def demo{leaf} : Nat := " + (f"demo{deps[0]}" if deps else "42") + "\n"
+        if draft and leaf == "A":
+            source += "example : True := by sorry\n"
+        data = source.encode()
+        (src / path).write_bytes(data)
+        parents = [f"Demo.{d}" for d in deps]
+        graph["modules"].append(dict(module_name=name, rel_path=path, olean_rel_path=f"Demo/{leaf}.olean",
+                                     deps=parents, is_audit=leaf == "Audit"))
+        manifest["files"].append(dict(rel_path=path, module_name=name, node_id=None, seq=None,
+                                      sha256=sha(data), bytes=len(data)))
+        manifest["total_source_bytes"] += len(data)
+        key = sha(canonical(dict(schema=2, task_id="test-1", toolchain=TC, baseline_manifest_sha256=sha(b"{}"),
+                                 env_fingerprint_sha256=sha(b"test"), lean_args=["-DautoImplicit=false"],
+                                 module_name=name, rel_path=path, source_sha256=sha(data),
+                                 deps=[states[p] for p in parents])))
+        payload = name.encode() * 250
+        states[name] = (name, sha(payload), sha((key + ":" + sha(payload)).encode()))
+        review["modules"][name] = dict(kind="BASE" if leaf in ("Shared", "Contract") else "L1",
+                                       status="VERIFIED", source_sha256=sha(data), olean_sha256=sha(payload))
+        cache = root / "cache/v2" / key[:2]
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / (key + ".olean")).write_bytes(payload)
+        (cache / (key + ".meta.json")).write_bytes(canonical(dict(schema=2, key=key, module_name=name,
+                                                                    size_bytes=len(payload), olean_sha256=sha(payload))))
+    manifest["manifest_sha256"] = review["manifest_sha256"] = sha(canonical(manifest))
+    review["dag_sha256"] = sha(canonical(graph))
+    (src / "dag.json").write_bytes(canonical(graph))
+    (src / "manifest.json").write_bytes(canonical(manifest))
+    return review
+
+
+def export(root, review, mode, *args, dest="out", compile_subset=False, fail=None):
+    if not TOOL.is_file():
+        pytest.skip("build pm-lake-merge first")
+    approval = root / "review.json"
+    approval.write_bytes(canonical(review))
+    out = root / dest
+    source = (["--lean-bin", LEAN, "--lean-path", root / "baseline", "--sandbox", "direct-unsafe"]
+              if compile_subset else ["--cache-dir", root / "cache"])
+    p = subprocess.run([TOOL, "export-cache-slice", "--project-dir", root / "project", "--out-dir", out,
+                        "--approval", approval, "--approval-sha256", sha(approval.read_bytes()), "--slice", mode,
+                        *source, *args], capture_output=True, timeout=120)
+    if fail:
+        assert p.returncode and fail.encode() in p.stderr, p.stderr
+        assert not out.exists()
+        return
+    assert p.returncode == 0, p.stderr
+    return json.loads((out / INDEX).read_bytes())
+
+@pytest.mark.parametrize("mode,args,want", [
+    ("base", [], ["Contract", "Shared"]),
+    ("frozen-ancestors", [], ["A", "Shared"]),
+    ("frozen-ancestors", ["--max-depth", "1"], ["A", "Shared"]),
+    ("allowlist", ["--modules", "Demo.B"], ["A", "B", "Shared"]),
+    ("allowlist", ["--module-prefix", "Demo"], ["A", "B", "C", "Contract", "Shared"]),
+])
+def test_closure_and_determinism(tmp_path, mode, args, want):
+    review = fixture(tmp_path)
+    for dest in ("first", "again"):
+        result = export(tmp_path, review, mode, *args, "--shard-bytes", "512", dest=dest)
+        assert [m["module_name"] for m in result["modules"]] == ["Demo." + n for n in want]
+        assert len(result["shards"]) == len(want)
+        for s in result["shards"]:
+            path = tmp_path / dest / s["asset_name"]
+            assert path.stat().st_size == s["size_bytes"] <= 512
+            assert sha(path.read_bytes()) == s["sha256"]
+            with tarfile.open(path) as archive:
+                assert all(m.uid == m.gid == m.mtime == 0 and m.isfile() for m in archive)
+    for f in (tmp_path / "first").iterdir():
+        assert f.read_bytes() == (tmp_path / "again" / f.name).read_bytes()
+
+
+@pytest.mark.parametrize("kind", ["L1", "GLUE"])
+def test_base_requires_explicit_base_approval(tmp_path, kind):
+    review = fixture(tmp_path)
+    review["modules"]["Demo.Shared"]["kind"] = kind
+    export(tmp_path, review, "base", fail="unverified")
+    private = export(tmp_path, review, "allowlist", "--modules", "Demo.Shared")
+    assert private["modules"][0]["approval_kind"] == kind
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("Audit", "excluded"), ("Root", "excluded"), ("unknown", "unknown"), ("DRAFT", "unverified"),
+    ("PRUNED", "unverified"), ("sorry", "draft"), ("cache", "cache contents"),
+    ("pin", "missing approved"), ("changed", "changed"), ("graph", "DAG"),
+    ("missing", "cache entry"), ("marked", "excluded"), ("cycle", "cycles"),
+])
+def test_fail_closed(tmp_path, case, reason):
+    review = fixture(tmp_path, case == "sorry")
+    proof = review["modules"]["Demo.A"]
+    if case in {"DRAFT", "PRUNED"}:
+        proof["status"] = case
+    if case == "pin":
+        proof.pop("olean_sha256")
+    if case in {"cache", "missing"}:
+        for f in (tmp_path / "cache").rglob("*.olean"):
+            if case == "cache":
+                f.write_bytes(b"x" * f.stat().st_size)
+            else:
+                f.unlink()
+    if case == "changed":
+        (tmp_path / "project/Demo/A.lean").write_bytes(b"changed")
+    if case in {"graph", "marked", "cycle"}:
+        path = tmp_path / "project/dag.json"
+        graph = json.loads(path.read_bytes())
+        graph["modules"][2]["is_audit"] = case != "cycle"
+        if case == "cycle":
+            graph["modules"][2]["deps"] = ["Demo.B"]
+        path.write_bytes(canonical(graph))
+        if case != "graph":
+            review["dag_sha256"] = sha(path.read_bytes())
+    target = case if case in {"Audit", "Root", "unknown"} else "A"
+    export(tmp_path, review, "allowlist", "--modules", "Demo." + target, fail=reason)
+
+
+@pytest.mark.skipif(not LEAN, reason="set PM_TEST_LEAN to the absolute Lean 4.36 binary")
+def test_real_lean_import_without_any_upstream_sources(tmp_path):
+    review = fixture(tmp_path)
+    review.pop("env_fingerprint_sha256")
+    for entry in review["modules"].values():
+        entry.pop("olean_sha256")
+    base = tmp_path / "baseline"
+    base.mkdir()
+    (base / "Baseline.lean").write_bytes(b"def baseValue : Nat := 1\n")
+    subprocess.run([LEAN, "-o", "Baseline.olean", "Baseline.lean"], cwd=base, check=True)
+    result = export(tmp_path, review, "allowlist", "--modules", "Demo.B", compile_subset=True)
+    downstream = tmp_path / "downstream"
+    lib = downstream / ".lake/build/lib/lean"
+    lib.mkdir(parents=True)
+    for s in result["shards"]:
+        with tarfile.open(tmp_path / "out" / s["asset_name"]) as archive:
+            for item in archive:
+                assert item.isfile() and item.name in {"Demo/A.olean", "Demo/B.olean", "Demo/Shared.olean"}
+                dest = lib / item.name
+                dest.parent.mkdir(exist_ok=True)
+                dest.write_bytes(archive.extractfile(item).read())
+    (downstream / "Use.lean").write_bytes(b"import Demo.B\nexample : demoB = 42 := by rfl\n")
+    subprocess.run([LEAN, "-o", "Use.olean", "Use.lean"], cwd=downstream, check=True,
+                   env={**os.environ, "LEAN_PATH": str(lib)})
+    assert (downstream / "Use.olean").stat().st_size > 0
+
+
+@pytest.mark.skipif(not LEAN or not TOOL.is_file(), reason="requires pm-lake-merge and PM_TEST_LEAN")
+def test_native_export_verify_and_readonly_v2(tmp_path):
+    """Use the real exporter, audit and v2 cache writer. Never sign or settle."""
+    base = tmp_path / "baseline"
+    base.mkdir()
+    (base / "BaseLib.lean").write_bytes(b"def baselineVal : Nat := 1\n")
+    subprocess.run([LEAN, "-o", "BaseLib.olean", "BaseLib.lean"], cwd=base, check=True)
+    statement = "theorem demo_root : baselineVal = 1"
+    imports = ["Init", "BaseLib"]
+    header = dict(kind="header", format_version=1, task_id="L-ci-cache", merge_version=1,
+                  module_name="Demo.Cache", frozen_statement=statement, imports=imports,
+                  allowed_imports=imports, shared_prelude="")
+    node = dict(kind="node", id="root", seq=1, root=True, statement=statement, imports=imports, deps=[],
+                children=[], body="by rfl", helpers="", decomposed=False)
+    src = tmp_path / "project"
+    inp = tmp_path / "task.ndjson"
+    inp.write_bytes(canonical(header) + b"\n" + canonical(node) + b"\n")
+    subprocess.run([TOOL, "export", "--input", inp, "--out-dir", src], check=True)
+    (src / "lake-manifest.json").write_bytes(b"{}")
+    outcome = tmp_path / "outcome.json"
+    subprocess.run([TOOL, "verify", "--project-dir", src, "--lean-bin", LEAN, "--lean-path", base,
+                    "--sandbox", "direct-unsafe", "--cache-dir", tmp_path / "cache",
+                    "--baseline-manifest-sha256", sha(b"{}"), "--build-dir", tmp_path / "verify",
+                    "--outcome-out", outcome, "--min-free-memory-mb", "0", "--jobs", "1"],
+                   check=True, timeout=180)
+    receipt = json.loads(outcome.read_bytes())["receipt_payload"]
+    assert receipt["outcome"] == "passed"
+    item = next(m for m in json.loads((src / "manifest.json").read_bytes())["files"]
+                if m["module_name"] == "ProofMeshTask.Contract")
+    proof = dict(kind="BASE", status="VERIFIED", source_sha256=item["sha256"])
+    review = dict(task_id=receipt["task_id"], merge_version=1, manifest_sha256=receipt["manifest_sha256"],
+                  lean_toolchain=TC, dag_sha256=sha((src / "dag.json").read_bytes()),
+                  lake_manifest_sha256=sha(b"{}"), modules={item["module_name"]: proof})
+    build = export(tmp_path, review, "base", dest="built", compile_subset=True)
+    review["env_fingerprint_sha256"] = build["env_fingerprint_sha256"]
+    proof["olean_sha256"] = sha((tmp_path / "verify" / "ProofMeshTask/Contract.olean").read_bytes())
+    def entries():
+        return {p: (p.stat().st_mtime_ns, sha(p.read_bytes())) for p in (tmp_path / "cache").rglob("*")
+                if p.is_file()}
+    before = entries()
+    cached = export(tmp_path, review, "base")
+    assert before and before == entries()
+    assert cached["modules"] == build["modules"]
+    assert cached["shards"] == build["shards"]
