@@ -311,7 +311,12 @@ pub(super) fn aggregate(
         let score = impact;
         total += score;
         let mut row = counts.breakdown();
-        let metrics = json!({"member":name,"models":known_names(person.models),"harnesses":known_names(person.harnesses),
+        let harnesses = person
+            .harnesses
+            .into_iter()
+            .map(|key| groups.harness_names.display(key))
+            .collect();
+        let metrics = json!({"member":name,"models":known_names(person.models),"harnesses":known_names(harnesses),
             "verified_lines":person.lines,"assisted_handoffs":person.handoffs.len(),"useful_replan_triggers":person.triggers.len(),
             "active_seconds":seconds,"active_minutes":minutes,"verify_calls":person.verify_calls,"compile_seconds":round(person.compile_ms as f64 / 1000.,2),
             "self_reported_input_tokens":person.input_tokens,"self_reported_output_tokens":person.output_tokens,"impact_score":impact,
@@ -361,8 +366,13 @@ pub(super) fn aggregate(
             row
         })
         .collect();
-    let harnesses: Vec<_> = groups
+    let mut harnesses: Vec<_> = groups
         .harnesses
+        .into_iter()
+        .map(|(key, counts)| (groups.harness_names.display(key), counts))
+        .collect();
+    harnesses.sort_unstable_by_key(|(name, _)| *name);
+    let harnesses: Vec<_> = harnesses
         .into_iter()
         .map(|(name, counts)| {
             let mut row = counts.breakdown();

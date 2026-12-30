@@ -1,4 +1,25 @@
 #[test]
+fn custom_harness_display_does_not_depend_on_session_order() {
+    let mut raw = ContributionInputs {
+        nodes: vec![node("leaf", None, "Ada", "VERIFIED", "P")],
+        sessions: [("Bob", "MyTool"), ("Ada", "mytool")]
+            .map(|(member, name)| ContributionSession {
+                node_id: "leaf".into(),
+                member_key: member.into(),
+                harness: name.into(),
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    };
+    let first = report(&raw).leaderboards;
+    raw.sessions.reverse();
+    assert_eq!(first, report(&raw).leaderboards);
+    assert_eq!(first["harnesses"][0]["harness"], "MyTool");
+    assert_eq!(first["harnesses"][0]["sessions"], 2);
+}
+
+#[test]
 fn harness_aliases_merge_across_nodes_sessions_and_events_without_changing_scores() {
     let mut solved = node("leaf", None, "Ada", "VERIFIED", "P");
     solved.harness = Some("Codex-CLI".into());
