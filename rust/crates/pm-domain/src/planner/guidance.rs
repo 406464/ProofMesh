@@ -26,9 +26,28 @@ fn shared_path(tail: &str) -> bool {
 
 fn local_path(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    // A Chinese character can end either prose ("运行/home/...") or a
+    // portable component ("./示例/home/..."). Track the reference itself,
+    // not just the character before each apparent absolute path.
+    let mut portable = false;
     lower.char_indices().any(|(i, c)| {
         let before = &lower[..i];
         let rest = &lower[i..];
+        if c.is_whitespace()
+            || "，。；：、！？,;()（）[]【】<>《》\"'“”‘’|=".contains(c)
+            || c == '`'
+        {
+            portable = false;
+            return false;
+        }
+        if !portable
+            && (rest.starts_with("http://")
+                || rest.starts_with("https://")
+                || rest.starts_with("./")
+                || rest.starts_with("../"))
+        {
+            portable = path_start(before);
+        }
         if rest.starts_with("file:/") || rest.starts_with("file:\\") || rest.starts_with("~/") {
             return path_start(before);
         }
@@ -43,7 +62,7 @@ fn local_path(text: &str) -> bool {
             // Leave the authority in https://host/path and other schemes intact.
             return !before.ends_with(':') && path_start(before) && shared_path(unc);
         }
-        if c != '/' || !path_start(before) {
+        if c != '/' || portable || !path_start(before) {
             return false;
         }
         let Some((root, _)) = rest[1..].split_once('/') else {
@@ -115,6 +134,13 @@ mod tests {
             "FiLe://machine.local/share/a b.txt",
             "Open (FILE:/custom/private/path).",
             "见：file:/custom/private/path",
+            "运行/home/guest/env.sh",
+            "说明file:/custom/private",
+            "https://例子.测试/home/guide，运行/home/guest/env.sh",
+            "./repo/示例/home/guide 说明file:/private",
+            "参考链接：https://example.org/目录/home/guide；见/data07/run",
+            "path: ./repo/示例/home/guide, //host/share",
+            "前缀./repo/示例/home/guide；读取file:/custom/private",
             "fi\u{200b}le:/custom/private/path",
             "//server/share/example",
             "use //example.test/share",
@@ -147,6 +173,14 @@ mod tests {
             "https://example.org/repo//server/share/example",
             "https://example.org/repo/file:/custom/path",
             "https://example.org/~/guide",
+            "https://例子.测试/home/guide",
+            "https://example.org/目录/home/guide",
+            "see (HTTP://例子.测试/指南/home/guide)",
+            "./repo/示例/home/guide",
+            "../repo/示例/home/guide",
+            "参见：https://例子.测试/帮助/data07/example",
+            "参见https://例子.测试/帮助/data07/example",
+            "查看./repo/目录/opt/guide",
             "See (HTTPS://example.org/home/guide).",
             "profile:/custom/path and my-file://host/notes",
             "git+file://user.example/demo",
