@@ -54,6 +54,9 @@ pub struct PublicVerificationJobRecord {
     pub settled_at_ms: Option<u64>,
     #[serde(skip)]
     pub remote_state: Option<String>,
+    /// Observed enqueue-to-first-lease wait, never estimated from Host time.
+    #[serde(skip)]
+    pub live_queue_wait_ms: Option<u64>,
 }
 
 /// Request to commit a verified leaf proof under row-level CAS fencing.

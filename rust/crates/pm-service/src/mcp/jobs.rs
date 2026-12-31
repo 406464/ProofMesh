@@ -272,11 +272,19 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord, now: f
         "failed"
     };
     let end_ms = job.settled_at_ms.unwrap_or((now * 1000.) as u64);
+    let queue_wait_ms = if job.pending {
+        job.live_queue_wait_ms
+    } else {
+        parsed_result
+            .as_ref()
+            .and_then(|result| result["queue_wait_ms"].as_u64())
+    };
     json!({
         "job_id": job.job_id,
         "status": job.status,
         "phase": phase,
         "remote_state": job.remote_state,
+        "queue_wait_ms": queue_wait_ms,
         "elapsed_ms": job.created_at_ms.map(|start| end_ms.saturating_sub(start)),
         "pending": job.pending,
         "operation": job.operation,

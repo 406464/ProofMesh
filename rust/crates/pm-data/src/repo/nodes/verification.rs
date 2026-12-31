@@ -111,6 +111,7 @@ pub(super) async fn get_verification_job(
             settled_at_ms: (!row.try_get::<bool, _>("pending")?)
                 .then_some((row.try_get::<f64, _>("updated_at")? * 1000.) as u64),
             remote_state: None,
+            live_queue_wait_ms: None,
         })
     })
     .transpose()

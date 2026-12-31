@@ -138,6 +138,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 let mut public = job.to_public();
                 if let Ok(TrustedJobStatus::Pending { state }) = status {
                     public.remote_state = Some(state);
+                    public.live_queue_wait_ms = metrics.queue_wait_ms;
                 }
                 return Ok(public);
             }

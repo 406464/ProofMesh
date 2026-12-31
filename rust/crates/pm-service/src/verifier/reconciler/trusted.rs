@@ -65,6 +65,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
                 let mut public = job.to_public();
                 public.remote_state = Some(state);
+                public.live_queue_wait_ms = metrics.queue_wait_ms;
                 Ok(public)
             }
             Ok(TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. })
