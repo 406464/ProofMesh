@@ -1,4 +1,21 @@
 #[cfg(target_os = "linux")]
+fn loopback_caddyfile(dir: &Path) -> PathBuf {
+    // The site address restricts Host matching, not which interfaces listen.
+    // Bind the test copy explicitly and fail before spawning if the site moves.
+    let template = template("Caddyfile.example");
+    let (prefix, body) = template
+        .split_once("{$PROOFMESH_DOMAIN} {")
+        .expect("expected the example site block");
+    let file = dir.join("Caddyfile");
+    fs::write(
+        &file,
+        format!("{prefix}{{$PROOFMESH_DOMAIN}} {{\n    bind 127.0.0.1{body}"),
+    )
+    .unwrap();
+    file
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
 fn public_metrics_denied() {
@@ -15,7 +32,7 @@ fn public_metrics_denied() {
     let mut server = CaddyServer(
         caddy()
             .args(["run", "--adapter", "caddyfile", "--config"])
-            .arg(root().join("deploy/Caddyfile.example"))
+            .arg(loopback_caddyfile(dir.path()))
             .env("PROOFMESH_DOMAIN", format!("http://{addr}"))
             .env("XDG_CONFIG_HOME", dir.path().join("config"))
             .env("XDG_DATA_HOME", dir.path().join("data"))
@@ -212,7 +229,7 @@ fn draft_routes_and_internal_isolation() {
     let mut server = CaddyServer(
         caddy()
             .args(["run", "--adapter", "caddyfile", "--config"])
-            .arg(root().join("deploy/Caddyfile.example"))
+            .arg(loopback_caddyfile(dir.path()))
             .env("PROOFMESH_DOMAIN", format!("http://{addr}"))
             .env("XDG_CONFIG_HOME", dir.path().join("config"))
             .env("XDG_DATA_HOME", dir.path().join("data"))
@@ -377,7 +394,9 @@ fn draft_routes_and_internal_isolation() {
             let bytes = response.bytes().unwrap();
             assert!(bytes.len() < expected.len());
             let mut body = String::new();
-            flate2::read::GzDecoder::new(bytes.as_ref()).read_to_string(&mut body).unwrap();
+            flate2::read::GzDecoder::new(bytes.as_ref())
+                .read_to_string(&mut body)
+                .unwrap();
             assert_eq!(body, expected);
         } else {
             assert!(!response.headers().contains_key("content-encoding"));
