@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{{title}} · ProofMesh</title>
+  <style>
+    :root {
+      --page: #f6f3ea;
+      --card: #fffdf7;
+      --text: #1d2318;
+      --muted: #555d4e;
+      --accent: #44562f;
+      --line: #d9dccc;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #0b0e0a;
+        --card: #20281d;
+        --text: #e6eadb;
+        --muted: #bfcaaf;
+        --accent: #b9cf91;
+        --line: #43513b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      padding: 1rem;
+      display: flex;
+      background: var(--page);
+      color: var(--text);
+      font: 1rem/1.7 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+      overflow-wrap: anywhere;
+    }
+    main {
+      margin: auto;
+      width: 100%;
+      max-width: 32rem;
+      padding: clamp(1rem, 5vw, 2.5rem);
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 1.25rem;
+    }
+    .brand { display: flex; align-items: center; gap: .6rem; color: var(--accent); font-weight: 700; }
+    h1 { margin: 1.5rem 0 .75rem; font-size: 1.5rem; line-height: 1.4; }
+    p { margin: 0; }
+    nav { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1.5rem 0; }
+    a {
+      flex: 1 0 8rem;
+      max-width: 100%;
+      padding: .65rem 1rem;
+      color: var(--accent);
+      border: 1px solid var(--accent);
+      border-radius: 2rem;
+      text-align: center;
+      text-decoration: none;
+      font-weight: 600;
+    }
+    a:first-child { background: var(--accent); color: var(--card); }
+    a:hover { text-decoration: underline; }
+    a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+    footer { padding-top: 1rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .875rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand">
+      <svg aria-hidden="true" width="32" height="32" viewBox="0 0 36 36" fill="currentColor">
+        <path d="M7 26 18 8 29 26Z M7 26 23 16 M12 18 29 26" stroke="currentColor" stroke-width="2" fill="none"/>
+        <circle cx="18" cy="8" r="3"/><circle cx="7" cy="26" r="3"/><circle cx="29" cy="26" r="3"/>
+      </svg>
+      ProofMesh
+    </div>
+    <h1>{{title}}</h1>
+    <p>{{message}}</p>
+    <nav aria-label="登录选项">
+      {{retry}}
+      <a href="/">返回首页</a>
+    </nav>
+    <footer>为保护账号安全，请勿分享此页网址或包含地址栏的截图。</footer>
+  </main>
+</body>
+</html>

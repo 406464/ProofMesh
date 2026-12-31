@@ -1,3 +1,5 @@
+mod recovery;
+
 use super::expect;
 use async_trait::async_trait;
 use pm_service::account::base64url_no_pad;
