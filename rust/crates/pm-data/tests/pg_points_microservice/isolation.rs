@@ -16,6 +16,13 @@ async fn legacy_claims_remain_independent_but_a_budgeted_proof_waits() {
     .execute(pool.pool())
     .await
     .unwrap();
+    // A historical v2 lease already retried eight times remains deliverable.
+    let old = repo.next_points_claim().await.unwrap().unwrap();
+    assert_eq!(old.attempts, 9);
+    assert_eq!(old.payload["user_id"], "alice");
+    repo.park_rejected_points_claim(old.event_id, old.attempts)
+        .await
+        .unwrap();
     let next = repo.next_points_claim().await.unwrap().unwrap();
     assert_eq!(next.payload["user_id"], "dan");
     repo.complete_points_claim(next.event_id, &json!({"granted":true}))
@@ -26,7 +33,7 @@ async fn legacy_claims_remain_independent_but_a_budgeted_proof_waits() {
 }
 
 #[tokio::test]
-async fn last_lease_fences_the_task_until_a_late_ack() {
+async fn stale_rejection_cannot_park_a_new_lease_or_override_a_late_ack() {
     let Some(dsn) = dsn() else { return };
     let (schema, pool) = fresh_pool(&dsn, "points_park").await;
     let repo = PgRepositories::new(pool.clone());
@@ -50,7 +57,23 @@ async fn last_lease_fences_the_task_until_a_late_ack() {
         .await
         .unwrap();
     let (left, right) = tokio::join!(repo.next_points_claim(), repo.next_points_claim());
-    assert!(left.unwrap().is_none() && right.unwrap().is_none());
+    let [left, right] = [left.unwrap(), right.unwrap()];
+    let retry = left.xor(right).expect("exactly one concurrent lease");
+    assert_eq!(retry.payload, first.payload);
+    assert_eq!(retry.attempts, 9);
+    repo.park_rejected_points_claim(first.event_id, first.attempts)
+        .await
+        .unwrap();
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT parked_at IS NULL FROM points_claim_outbox WHERE event_id=$1"
+    )
+    .bind(first.event_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap());
+    repo.park_rejected_points_claim(retry.event_id, retry.attempts)
+        .await
+        .unwrap();
     let states: Vec<(i32, bool, bool)> = sqlx::query_as(
         "SELECT attempts, parked_at IS NOT NULL, delivered_at IS NOT NULL
          FROM points_claim_outbox ORDER BY event_id",
@@ -60,13 +83,16 @@ async fn last_lease_fences_the_task_until_a_late_ack() {
     .unwrap();
     assert_eq!(
         states,
-        [(8, true, false), (0, false, false), (0, false, false)]
+        [(9, true, false), (0, false, false), (0, false, false)]
     );
     for granted in [true, false] {
         repo.complete_points_claim(first.event_id, &json!({"granted":granted}))
             .await
             .unwrap();
     }
+    repo.park_rejected_points_claim(retry.event_id, retry.attempts)
+        .await
+        .unwrap();
     assert!(sqlx::query_scalar::<_, bool>(
         "SELECT parked_at IS NULL AND delivered_at IS NOT NULL AND decision->>'granted'='true'
          FROM points_claim_outbox WHERE event_id=$1",

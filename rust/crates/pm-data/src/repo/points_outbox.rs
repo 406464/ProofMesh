@@ -6,12 +6,12 @@ use sqlx::{Postgres, Row, Transaction};
 
 pub struct PendingPointsClaim {
     pub event_id: i64,
+    pub attempts: i32,
     pub payload: Value,
 }
 
 const LEGACY_WIRE_VERSION: i16 = 2;
 const SPLIT_WIRE_VERSION: i16 = 3;
-const MAX_CLAIM_ATTEMPTS: i32 = 8;
 
 fn framed_component(value: &str) -> String {
     format!("{}:{value}", value.len())
@@ -56,6 +56,11 @@ pub trait PointsRepository: RuntimeSettingsRepository {
         member: &str,
     ) -> Result<Option<Value>, DataError>;
     async fn next_points_claim(&self) -> Result<Option<PendingPointsClaim>, DataError>;
+    async fn park_rejected_points_claim(
+        &self,
+        event_id: i64,
+        attempts: i32,
+    ) -> Result<(), DataError>;
     async fn complete_points_claim(&self, event_id: i64, decision: &Value)
         -> Result<(), DataError>;
     async fn points_settlement_cursor(
@@ -124,14 +129,13 @@ impl PointsRepository for PgRepositories {
 
     /// Lease at most one event per call. Commit before making the HTTP request.
     async fn next_points_claim(&self) -> Result<Option<PendingPointsClaim>, DataError> {
-        // Bound quarantine work even if a backlog of expired leases exists.
+        // Bound quarantine work even if many historical payloads are malformed.
         let mut row = None;
         for _ in 0..16 {
             let mut tx = self.pool.begin_read_write().await?;
             let candidate = sqlx::query(
                 "WITH pending AS (
-                SELECT q.event_id,
-                       q.attempts >= $1 OR jsonb_typeof(q.extra_evidence) <> 'object' AS park
+                SELECT q.event_id, jsonb_typeof(q.extra_evidence) <> 'object' AS park
                 FROM points_claim_outbox q
                 WHERE q.delivered_at IS NULL AND q.parked_at IS NULL AND q.retry_at <= now()
                   -- Never overtake a leased or parked dependency. Only pairs
@@ -150,9 +154,10 @@ impl PointsRepository for PgRepositories {
              )
              UPDATE points_claim_outbox AS queued
              SET parked_at = CASE WHEN pending.park THEN now() END,
-                 attempts = CASE WHEN pending.park THEN attempts ELSE attempts + 1 END,
+                 attempts = CASE WHEN pending.park THEN attempts
+                                 ELSE least(attempts::bigint + 1, 2147483647)::int END,
                  retry_at = CASE WHEN pending.park THEN 'infinity'::timestamptz
-                     ELSE now() + make_interval(secs => LEAST(300, 1 << LEAST(attempts + 1, 9))) END
+                     ELSE now() + make_interval(secs => LEAST(300, 1 << (LEAST(attempts, 8) + 1))) END
              FROM pending WHERE queued.event_id = pending.event_id
              RETURNING queued.*, pending.park,
                  (
@@ -162,7 +167,6 @@ impl PointsRepository for PgRepositories {
                        AND e.parent_version = queued.evidence_parent_version
                  ) AS decomposition_sibling_statements",
             )
-            .bind(MAX_CLAIM_ATTEMPTS)
             .fetch_optional(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -174,11 +178,21 @@ impl PointsRepository for PgRepositories {
             tracing::warn!(
                 event_id = candidate.try_get::<i64, _>("event_id")?,
                 attempts = candidate.try_get::<i32, _>("attempts")?,
-                "points claim parked; reconcile the task before retrying"
+                "points claim parked: invalid local evidence"
             );
         }
         row.map(|row| {
             let event_id = row.try_get::<i64, _>("event_id")?;
+            let attempts = row.try_get::<i32, _>("attempts")?;
+            // Lease count includes crashes, timeouts and outages. It cannot
+            // tell us whether the remote ledger received this claim.
+            if attempts >= 8 && (attempts as u32).is_power_of_two() {
+                tracing::warn!(
+                    event_id,
+                    attempts,
+                    "points claim still awaiting confirmation"
+                );
+            }
             let kind = row.try_get::<String, _>("claim_type")?;
             let task = row.try_get::<String, _>("task_id")?;
             let node = row.try_get::<String, _>("node_id")?;
@@ -213,6 +227,7 @@ impl PointsRepository for PgRepositories {
                 }
                 return Ok(PendingPointsClaim {
                     event_id,
+                    attempts,
                     payload: json!({
                         "claim_type": kind, "idempotency_key": key,
                         "user_id": member, "member_login": member,
@@ -245,9 +260,33 @@ impl PointsRepository for PgRepositories {
                 "difficulty": difficulty,
                 "evidence": evidence
             });
-            Ok(PendingPointsClaim { event_id, payload })
+            Ok(PendingPointsClaim {
+                event_id,
+                attempts,
+                payload,
+            })
         })
         .transpose()
+    }
+
+    async fn park_rejected_points_claim(
+        &self,
+        event_id: i64,
+        attempts: i32,
+    ) -> Result<(), DataError> {
+        // A late rejection must not supersede a newer lease or a receipt.
+        let parked = sqlx::query(
+            "UPDATE points_claim_outbox SET parked_at=now(), retry_at='infinity'::timestamptz
+             WHERE event_id=$1 AND attempts=$2 AND delivered_at IS NULL AND parked_at IS NULL",
+        )
+        .bind(event_id)
+        .bind(attempts)
+        .execute(self.pool.pool())
+        .await?;
+        if parked.rows_affected() == 1 {
+            tracing::warn!(event_id, attempts, "points claim parked: HTTP 422");
+        }
+        Ok(())
     }
 
     async fn complete_points_claim(

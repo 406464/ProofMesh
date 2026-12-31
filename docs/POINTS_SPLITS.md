@@ -26,9 +26,10 @@
 
 ## 异常隔离与恢复
 
-迁移 26123080 和 26123081 随 Host 一起生效。**即使未启用子树策略，旧队列也受尝试次数限制。** 升级前盘点所有未签收且已尝试至少 8 次的记录，先查明失败原因和远端状态。旧版消费者须全部停止。新增索引会扫描历史表，需预留停写窗口。
+迁移 26123080 和 26123081 随 Host 一起生效。旧版消费者须全部停止。新增索引会扫描历史表，需预留停写窗口。
 
-- 每次领取计一次，进程在发包前退出也占一次。第 8 次租约到期仍无有效回执，下次轮询将这笔事件标记为 `parked_at` 并告警。证据不是 JSON 对象时直接隔离。查日志中的 `points claim parked`，按事件号定位，监控下列查询返回的未清记录。
+- 每次领取计一次，进程在发包前退出也占一次。第 8、16、32 次等领取时告警，次数本身永不触发隔离。连接失败、超时、5xx 和未确认的请求保留原键，自动退避重试，间隔上限 300 秒。原有 v2 事件同样适用。
+- 本地证据不是 JSON 对象，或当前租约收到积分服务明确的 HTTP 422 校验拒绝时，设置 `parked_at`。查日志中的 `points claim parked`，按事件号定位，监控下列查询返回的未清记录。保留领取次数，避免过期拒绝覆盖新租约。
 - 隔离保留原始内容、键、顺序和未签收状态。涉及子树、分红或撤回时，同题后续不得越过前序。其他任务和互相独立的旧版事件仍可出队。已到期请求的有效迟到回包可以正常签收并清除隔离。
 
 ```sql
@@ -43,7 +44,7 @@ ORDER BY parked_at, event_id;
 
 ```sql
 UPDATE points_claim_outbox AS q
-SET parked_at=NULL, attempts=0, retry_at=now()
+SET parked_at=NULL, retry_at=now()
 WHERE event_id=$1 AND parked_at=$2 AND delivered_at IS NULL
   AND NOT EXISTS (
       SELECT FROM points_claim_outbox p
