@@ -360,3 +360,80 @@ fn commit_decomposition_request_deserializes_with_defaulted_optional_fields() {
     assert!(serde_json::from_str::<CommitDecompositionRequest>("{}").is_err());
     assert!(serde_json::from_str::<CommitDecompositionRequest>("{broken").is_err());
 }
+
+#[tokio::test]
+async fn decomposition_checks_assembled_utf8_bytes_before_reserving_or_probing() {
+    // The small hole would be eligible for a draft probe on its own.
+    let skeleton = |padding| {
+        let proof = format!(
+            "by\n  have h1 : (4 = 2 + 2) := by sorry\n  have h2 : (∀ α{} : Nat, 1 = 1) := by sorry\n  exact h1.symm",
+            "x".repeat(padding)
+        );
+        let expanded =
+            crate::mcp::skeleton::expand_skeleton(&proof, "normal", &[], "micro_0123456789abcdef")
+                .unwrap();
+        let mut input = sample_decomp_input("submit_skeleton", Some("size"), &"a".repeat(64));
+        input.commit_req.children = expanded.children;
+        input.commit_req.glue_proof = expanded.glue;
+        input
+    };
+    let req = skeleton(0).commit_req;
+    let base = crate::verifier::assembly::assemble_glue_obligation(
+        &DecompositionVerificationContext {
+            leaf: sample_leaf(),
+            shared_children: vec![],
+        },
+        &req.children,
+        &req.glue_proof,
+        "",
+        None,
+    )
+    .unwrap()
+    .signature
+    .len();
+
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let mut api = FakeApi::new(true, Ok(formal_result(true)));
+    Arc::get_mut(&mut api).unwrap().draft = Some(TrustedJobStatus::Exhausted);
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    let oversized = skeleton(65537 - base);
+    let err = bridge
+        .dispatch_mcp_decomposition(oversized)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::BadRequest(ref msg)
+        if msg.contains("SIGNATURE_TOO_LARGE") && msg.contains("signature_bytes=65537")
+        && msg.contains("limit_bytes=65536")),
+        "{err:?}"
+    );
+    assert!(repo.0.lock().unwrap().jobs.is_empty());
+    assert!(api.trusted_enqueues.lock().unwrap().is_empty());
+
+    let result = bridge
+        .dispatch_mcp_decomposition(skeleton(65536 - base))
+        .await
+        .unwrap();
+    assert!(matches!(result, McpDecompositionOutcome::Committed(_)));
+    let sent = api.enqueued_payloads.lock().unwrap();
+    assert_eq!(sent.len(), 2); // Only the small hole fits the draft lane.
+    assert_eq!(sent[0].request.capability, "lean4:l1-draft");
+    assert_eq!(sent[1].request.capability, "lean4:l1");
+    assert_eq!(sent[1].signatures[0].len(), 65536);
+}
+
+#[tokio::test]
+async fn decomposition_rejects_oversized_encoded_body_before_reservation() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = FakeApi::new(true, Ok(formal_result(true)));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let mut input = sample_decomp_input("submit_refinement", Some("size"), &"a".repeat(64));
+    input.commit_req.glue_proof = format!("by\n  -- {}\n  trivial", "\\".repeat(1_320_000));
+    let err = bridge.dispatch_mcp_decomposition(input).await.unwrap_err();
+    assert!(matches!(err, DomainError::BadRequest(msg) if msg.contains("2621440")));
+    assert!(repo.0.lock().unwrap().jobs.is_empty());
+    assert!(api.trusted_enqueues.lock().unwrap().is_empty());
+}

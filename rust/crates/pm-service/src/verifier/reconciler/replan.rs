@@ -66,7 +66,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let id = format!("pmreplan-{base}-{attempt}");
             payload.request.request_id = id.clone();
             payload.request.delivery_id = id;
-            self.api.preflight_replan_payload(payload)?;
+            self.api.preflight_lean_payload(payload)?;
             match self.api.probe_trusted_status(&payload.request).await {
                 Ok(status) if retryable_terminal(&status) => continue,
                 Ok(status) => return Ok(status),
@@ -250,15 +250,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             )));
         }
 
-        // One standalone L1/L1Glue declaration. Mirror the Verifier's
-        // valid_signature_sizes and LeanPayload import bounds.
-        const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
-        if assembled.signature.len() > MAX_SIGNATURE_BYTES {
-            return Err(DomainError::BadRequest(format!(
-                "standalone replan signature is {} bytes, exceeds {MAX_SIGNATURE_BYTES} bytes",
-                assembled.signature.len()
-            )));
-        }
         if assembled.allowed_imports.len() > 256 {
             return Err(DomainError::BadRequest(format!(
                 "replan allowed_imports has {} modules, exceeds 256",

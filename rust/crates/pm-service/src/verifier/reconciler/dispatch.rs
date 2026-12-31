@@ -235,6 +235,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             allow_sorry: is_draft,
             submitter_member_id: Some(input.member_id.clone()),
         };
+        self.api.preflight_lean_payload(&lean_payload)?;
 
         // Reserve the job and draft budget, without renewing the lease, before
         // sending any request to external verifier services.

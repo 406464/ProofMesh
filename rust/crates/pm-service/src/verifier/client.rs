@@ -251,7 +251,29 @@ pub trait ExternalVerifierApi: Send + Sync {
         Ok((status, metrics))
     }
 
-    /// Check the final wire body or local plan before reserving a replan job.
+    /// Mirror pm-verifier-contract::lean::valid_signature_sizes before reservation.
+    /// Drafts, module targets and multi-declaration jobs retain the smaller cap.
+    fn preflight_lean_payload(&self, payload: &VerifierLeanPayload) -> Result<(), DomainError> {
+        let limit_bytes = if super::is_lean_l1_capability(&payload.request.capability)
+            && payload.target_module.is_none()
+            && payload.signatures.len() == 1
+        {
+            64 * 1024
+        } else {
+            16 * 1024
+        };
+        for signature in &payload.signatures {
+            let signature_bytes = signature.len();
+            if signature_bytes > limit_bytes {
+                return Err(DomainError::BadRequest(format!(
+                    "SIGNATURE_TOO_LARGE: signature_bytes={signature_bytes}, limit_bytes={limit_bytes} (UTF-8). Shorten the parent or child propositions, move data to helpers, or split the goal further."
+                )));
+            }
+        }
+        self.preflight_replan_payload(payload)
+    }
+
+    /// Transport-specific body/plan check, originally exposed for replan jobs.
     fn preflight_replan_payload(&self, payload: &VerifierLeanPayload) -> Result<(), DomainError> {
         check_lean_body_size(payload)
     }
