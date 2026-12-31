@@ -45,6 +45,8 @@ fn test_dsn() -> Option<String> {
     }
 }
 
+#[path = "pg_queue_integration/fault_cooldown.rs"]
+mod fault_cooldown;
 #[path = "pg_queue_integration/reclaim.rs"]
 mod reclaim;
 
