@@ -95,10 +95,13 @@ pub async fn list(
     };
     let status = query_value(&pairs, "status");
     match planner.list_replan_proposals(&task_id, status).await {
-        Ok(proposals) => json_response(&json!({
-            "task_id": task_id,
-            "proposals": proposals,
-        })),
+        Ok(proposals) => {
+            let payload = json!({
+                "task_id": task_id,
+                "proposals": proposals,
+            });
+            super::validated_json_response_ignoring_fields(&payload, &[], request.headers())
+        }
         Err(err) => ApiError::from(err).into_response(),
     }
 }

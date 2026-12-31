@@ -12,7 +12,11 @@ impl PgRepositories {
         let mut raw = member_presence(&mut tx, now, online_window_seconds).await?;
         let history =
             contribution::load(&mut tx, &self.live_cache, false, include_raw_sessions).await?;
-        raw.totals = totals(&mut tx, history.active_seconds).await?;
+        raw.totals = if include_raw_sessions {
+            totals(&mut tx, history.active_seconds).await?
+        } else {
+            task_totals(&mut tx, history.active_seconds).await?
+        };
         raw.contributions = history.inputs;
         tx.commit().await?;
         Ok(raw)
@@ -96,6 +100,23 @@ async fn totals(
     })
 }
 
+/// Compact leaderboard projections only consume `tasks_total` and
+/// `tasks_merged`, avoiding a full scan of `verifications` on `/api/leaderboard`.
+async fn task_totals(
+    db: &mut PgConnection,
+    active_seconds_total: f64,
+) -> Result<ClusterTotalsRecord, DataError> {
+    let row = sqlx::query(TASK_TOTALS).fetch_one(db).await?;
+    Ok(ClusterTotalsRecord {
+        tasks_total: row.try_get("tasks_total")?,
+        tasks_merged: row.try_get("tasks_merged")?,
+        verification_runs: 0,
+        verification_runs_passed: 0,
+        verification_ms_total: 0.0,
+        active_seconds_total,
+    })
+}
+
 pub(super) async fn member_presence(
     db: &mut PgConnection,
     now: f64,
@@ -132,6 +153,11 @@ async fn summary_only(db: &mut PgConnection) -> Result<contribution::History, Da
         ..Default::default()
     })
 }
+
+const TASK_TOTALS: &str = "
+SELECT count(*) AS tasks_total,
+       count(*) FILTER (WHERE merged_source IS NOT NULL OR merged_manifest_json IS NOT NULL) AS tasks_merged
+FROM tasks";
 
 const TOTALS: &str = "
 SELECT t.tasks_total,

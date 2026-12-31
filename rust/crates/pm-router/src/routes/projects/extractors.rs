@@ -52,7 +52,8 @@ impl FromRequestParts<AppState> for Reader {
 impl FromRequestParts<AppState> for AdminReader {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let caller = Caller::authenticated(parts, state, ReadRoute::Tasks).await?;
+        let mut caller = Caller::authenticated(parts, state, ReadRoute::Tasks).await?;
+        caller.allow_etag = false;
         if caller.auth.instance_enabled.is_some() || !caller.auth.is_host_admin() {
             return Err(ApiError::forbidden("admin_required"));
         }
@@ -71,7 +72,8 @@ impl Caller {
     ) -> Result<Self, ApiError> {
         let auth = Self::authorize(parts, state, ReadRoute::Tasks).await?;
         github::same_origin_headers(state, &parts.headers)?;
-        let caller = Self::from_auth(parts, state, auth)?;
+        let mut caller = Self::from_auth(parts, state, auth)?;
+        caller.allow_etag = false;
         if caller.auth.member_id.as_deref().is_none_or(str::is_empty) {
             return Err(ApiError::forbidden("named_member_required"));
         }
@@ -120,6 +122,8 @@ impl Caller {
             auth,
             api,
             method: parts.method.clone(),
+            headers: parts.headers.clone(),
+            allow_etag: true,
             traffic: state.traffic.clone(),
         })
     }

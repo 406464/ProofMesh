@@ -51,6 +51,7 @@ pub(super) fn clip_snapshot_text(raw: &str, max_bytes: usize, secrets: &[String]
 }
 
 pub(super) struct ProjectContext {
+    pub scores: Arc<super::leaderboard::ScoreCache>,
     pub tier_snapshot: Arc<TierSnapshot>,
     pub runtime: RuntimeInfo,
     pub secrets: Arc<[String]>,
@@ -66,6 +67,7 @@ pub(super) fn project<R, S: SystemRepository>(
     verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
 ) -> Result<Value, DomainError> {
     let ctx = ProjectContext {
+        scores: Arc::clone(&svc.scores),
         tier_snapshot: svc.tier_snapshot(),
         runtime: svc.runtime()?,
         secrets: Arc::clone(&svc.secrets),
@@ -76,7 +78,7 @@ pub(super) fn project<R, S: SystemRepository>(
 
 pub(super) fn project_with_context(
     ctx: &ProjectContext,
-    raw: ClusterLiveRaw,
+    mut raw: ClusterLiveRaw,
     tasks: Vec<Value>,
     window: Window,
     verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
@@ -126,10 +128,10 @@ pub(super) fn project_with_context(
         (true, true) => Boards::Public,
         (true, false) => Boards::Full,
     };
-    let report = super::contribution::aggregate(
-        &raw.contributions,
+    let report = ctx.scores.report(
+        std::mem::take(&mut raw.contributions),
         &online_members,
-        &tier_snapshot.config,
+        Arc::clone(tier_snapshot),
         boards,
     )?;
     let verifiers = super::verifiers::live_verifiers_summary(

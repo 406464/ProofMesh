@@ -78,12 +78,13 @@ async fn evaluate(
             let provisional = policy.try_get::<bool, _>("profiles")?
                 && sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS(SELECT 1 FROM member_planner_profiles
-                                  WHERE member_id=$1 AND audit_status IN ('provisional','revoked'))",
+                                  WHERE lower(member_id)=lower($1)
+                                    AND audit_status IN ('provisional','revoked'))",
                 )
                 .bind(member)
                 .fetch_one(&mut **tx)
                 .await?;
-            if !provisional && !restricted.iter().any(|id| id == member) {
+            if !provisional && !restricted.iter().any(|id| id.eq_ignore_ascii_case(member)) {
                 return Ok(None);
             }
         }

@@ -300,13 +300,35 @@ pub(super) fn dispatch_node(
     }
     Ok(node)
 }
+fn parse_skeleton_result_json(raw: Option<&str>) -> (serde_json::Value, Option<String>) {
+    let Some(parsed) = raw.and_then(|doc| serde_json::from_str::<serde_json::Value>(doc).ok())
+    else {
+        return (serde_json::Value::Array(Vec::new()), None);
+    };
+    let holes = parsed
+        .get("holes")
+        .filter(|v| v.is_array())
+        .or_else(|| parsed.get("children").filter(|v| v.is_array()))
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+    let author_tier = match parsed.get("author_tier") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Bool(b)) => Some(if *b { "true".into() } else { "false".into() }),
+        Some(other) => Some(other.to_string()),
+    };
+    (holes, author_tier)
+}
+
 impl DecodeRow for SkeletonHoleReceipt {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
+        let raw_json: Option<&str> = row.try_get("result_json")?;
+        let (holes, author_tier) = parse_skeleton_result_json(raw_json);
         Ok(Self {
-            author_tier: row.try_get("author_tier")?,
+            author_tier,
             model_id: row.try_get("model_id")?,
             member_key: row.try_get("member_key")?,
-            holes: row.try_get("holes")?,
+            holes,
         })
     }
 }
@@ -360,5 +382,29 @@ impl DecodeRow for ProverInstanceRecord {
             issuer_hash: row.try_get("issuer_hash")?,
             last_seen_at: row.try_get("last_seen_at")?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_skeleton_result_json;
+    use serde_json::json;
+
+    #[test]
+    fn skeleton_result_json_matches_sql_holes_children_and_tier_fallbacks() {
+        let (holes, tier) = parse_skeleton_result_json(Some(
+            r#"{"holes":[{"node_id":"h1"}],"children":[{"node_id":"c1"}],"author_tier":"S"}"#,
+        ));
+        assert_eq!(holes, json!([{"node_id": "h1"}]));
+        assert_eq!(tier.as_deref(), Some("S"));
+
+        let (fallback, bool_tier) = parse_skeleton_result_json(Some(
+            r#"{"holes":"not-array","children":[{"node_id":"c2"}],"author_tier":true}"#,
+        ));
+        assert_eq!(fallback, json!([{"node_id": "c2"}]));
+        assert_eq!(bool_tier.as_deref(), Some("true"));
+
+        assert_eq!(parse_skeleton_result_json(Some("{bad")), (json!([]), None));
+        assert_eq!(parse_skeleton_result_json(None), (json!([]), None));
     }
 }

@@ -29,11 +29,11 @@ pub(super) async fn github_activity(
     let predicates = [
         (
             "solved",
-            "status='VERIFIED' AND (contributor=$1 OR starts_with(contributor,$1 || ':'))",
+            "status='VERIFIED' AND left(split_part(contributor, ':', 1), 64) = left(split_part($1, ':', 1), 64) AND (contributor=$1 OR starts_with(contributor,$1 || ':'))",
         ),
         (
             "active",
-            "status='LEASED' AND lease_expires_at>$2 AND (claimed_by=$1 OR starts_with(claimed_by,$1 || ':'))",
+            "status='LEASED' AND left(split_part(claimed_by, ':', 1), 64) = left(split_part($1, ':', 1), 64) AND lease_expires_at>$2 AND (claimed_by=$1 OR starts_with(claimed_by,$1 || ':'))",
         ),
     ];
     for (key, predicate) in predicates {

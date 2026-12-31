@@ -215,24 +215,49 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
         Ok(auth) => auth,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    let pairs = match parse_pairs(request.uri()) {
+        Ok(pairs) => pairs,
+        Err(error) => return error.into_response(),
+    };
+    let historical_only = match query_value(&pairs, "scope") {
+        None | Some("season") => false,
+        Some("historical" | "legacy" | "all_time") => true,
+        Some(_) => return ApiError::bad_request("invalid_leaderboard_scope").into_response(),
+    };
+    let member_filter = query_value(&pairs, "member").filter(|value| !value.trim().is_empty());
+    if member_filter.is_some() && !historical_only {
+        return ApiError::bad_request("invalid_leaderboard_scope").into_response();
+    }
     if let Some(response) = state
         .traffic
         .preflight(request.method(), &auth, Query::BOARD)
     {
         return response;
     }
-    let points_board = match state.points() {
-        Some(points) => points.leaderboard().await,
-        None => None,
+    let points_fut = async {
+        if historical_only || member_filter.is_some() {
+            None
+        } else {
+            match state.points() {
+                Some(points) => points.leaderboard().await,
+                None => None,
+            }
+        }
     };
-    let native_board = state
+    let native_fut = state
         .service()
-        .leaderboard(now, state.online_window_seconds())
-        .await;
-    let board = match (points_board, native_board) {
-        (Some(points), Ok(native)) => Ok(pm_service::points::combine_leaderboards(points, &native)),
-        (Some(points), Err(_)) => Ok(points),
-        (None, native) => native,
+        .leaderboard(now, state.online_window_seconds());
+    let (points_board, native_board) = tokio::join!(points_fut, native_fut);
+    let board = match (points_board, native_board, member_filter) {
+        (_, Ok(native), Some(target)) => Ok(pm_service::points::extract_historical_member(
+            &native, target,
+        )),
+        (Some(points), Ok(native), None) => {
+            Ok(pm_service::points::combine_leaderboards(points, &native))
+        }
+        (Some(points), Err(_), None) => Ok(points),
+        (None, native, None) => native,
+        (_, Err(error), Some(_)) => Err(error),
     };
     match board {
         Ok(mut payload) => {

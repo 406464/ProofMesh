@@ -15,7 +15,7 @@ pub(super) const DISPATCH_NODES: &str = "
 WITH shared_children AS (
     SELECT e.task_id, e.parent_id, array_agg(e.child_id ORDER BY e.seq) AS children
     FROM node_edges e
-    JOIN nodes c ON c.task_id = e.task_id AND c.node_id = e.child_id
+    JOIN nodes c ON c.node_id = e.child_id AND (c.task_id || '') = e.task_id
     WHERE e.task_id = ANY($2::text[]) AND c.status != 'PRUNED'
     GROUP BY e.task_id, e.parent_id
 )
@@ -45,7 +45,7 @@ pub(super) const CLAIM_NODES: &str = "
 WITH shared_parents AS (
     SELECT DISTINCT e.task_id, e.parent_id
     FROM node_edges e
-    JOIN nodes c ON c.task_id = e.task_id AND c.node_id = e.child_id
+    JOIN nodes c ON c.node_id = e.child_id AND (c.task_id || '') = e.task_id
     WHERE e.task_id = ANY($2::text[]) AND c.status != 'PRUNED'
 )
 SELECT ranked.*,
@@ -79,17 +79,10 @@ WHERE n.task_id = ANY($1::text[]) AND n.status = 'OPEN' AND c.count_counterexamp
 
 // Retired `_higher_tier_skeleton_holes`: one receipt per (node, lease epoch)
 // — the submit_skeleton receipt of the earliest decomposing session — with
-// the hole list and author tier read out of the receipt JSON.
+// raw result_json parsed once in Rust instead of repeated PL/pgSQL savepoints.
 pub(in crate::repo) const SKELETON_HOLES: &str = "
 SELECT s.task_id,
-       coalesce(
-           CASE WHEN jsonb_typeof(pm_json_extract_jsonb(r.result_json, '$.holes')) = 'array'
-                THEN pm_json_extract_jsonb(r.result_json, '$.holes') END,
-           CASE WHEN jsonb_typeof(pm_json_extract_jsonb(r.result_json, '$.children')) = 'array'
-                THEN pm_json_extract_jsonb(r.result_json, '$.children') END,
-           '[]'::jsonb
-       ) AS holes,
-       pm_json_text(r.result_json, '$.author_tier') AS author_tier,
+       r.result_json,
        s.model_id, s.member_key
 FROM contribution_sessions s
 JOIN submission_receipts r

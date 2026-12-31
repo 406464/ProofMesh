@@ -476,6 +476,87 @@ async fn voluntary_release_keeps_checkpoint_and_reopens_original_parent_only() {
     f.cleanup().await;
 }
 
+async fn assert_retained_search(f: &QueueCasFixture, now: f64, query: &pm_domain::TreePageQuery) {
+    // The retained child is also the middle cursor anchor. Its stored status
+    // can be OPEN or an expired LEASED while the batch still owns it.
+    let paged = pm_domain::TreePageQuery {
+        limit: 1,
+        ..query.clone()
+    };
+    let mut cursor = None;
+    for id in ["a", "b", "c"] {
+        let (page, next) = f
+            .repo
+            .tree_page("t", now, false, &paged, cursor.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].node.node_id, id);
+        assert_eq!(next.is_some(), id != "c");
+        cursor = next;
+    }
+    for (status, text) in [
+        ("OPEN", ""),
+        ("LEASED", ""),
+        ("ALL", "OPEN"),
+        ("ALL", "Ada:1"),
+    ] {
+        let search = pm_domain::TreePageQuery {
+            status: status.into(),
+            q: text.into(),
+            ..query.clone()
+        };
+        let (rows, _) = f
+            .repo
+            .tree_page("t", now, false, &search, None)
+            .await
+            .unwrap();
+        assert!(
+            rows.iter().all(|row| row.node.node_id != "b"),
+            "{status}/{text}"
+        );
+    }
+}
+
+async fn assert_retained_catalogue(f: &QueueCasFixture, now: f64) {
+    let filter = pm_domain::TaskListFilter::default();
+    let catalog = pm_domain::CatalogQuery::parse(&[
+        ("view".into(), "catalog".into()),
+        ("status".into(), "ACTIVE".into()),
+    ])
+    .unwrap();
+    let ((filtered, _, _), total, counts) = f
+        .repo
+        .task_catalogue_filtered_page(now, &filter, &catalog)
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    let ((search, _, _), search_counts) = f
+        .repo
+        .task_catalogue_for_search(now, &filter)
+        .await
+        .unwrap();
+    assert_eq!(counts, search_counts);
+    assert_eq!(counts.unwrap().attention, 0);
+    let attention = pm_domain::CatalogQuery {
+        attention: true,
+        ..catalog
+    };
+    let ((flagged, _, _), matches, _) = f
+        .repo
+        .task_catalogue_filtered_page(now, &filter, &attention)
+        .await
+        .unwrap();
+    assert_eq!(matches, 0);
+    assert!(flagged.is_empty());
+    for tasks in [filtered, search] {
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task_id, "t");
+        assert_eq!(tasks[0].open_nodes, 0);
+        assert_eq!(tasks[0].leased_nodes, 0);
+    }
+}
+
 #[tokio::test]
 async fn retained_nodes_stay_staged_until_the_reclaimer_rolls_back() {
     use pm_data::McpReadRepository;
@@ -545,6 +626,13 @@ async fn retained_nodes_stay_staged_until_the_reclaimer_rolls_back() {
             .unwrap();
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|row| row.node.status == "STAGED"));
+        assert_retained_search(&f, now, &query).await;
+        // A paused, retained child is still staged, not an open routing issue.
+        sqlx::query("UPDATE nodes SET dispatch_paused=1 WHERE node_id='b'")
+            .execute(f.pool.pool())
+            .await
+            .unwrap();
+        assert_retained_catalogue(&f, now).await;
         let summary = f
             .repo
             .task_summaries(now, &Default::default())
@@ -673,7 +761,7 @@ async fn restricted_planner_cannot_use_skeleton_fallback_to_open_all_siblings() 
     sqlx::raw_sql(
         r#"UPDATE tasks SET owner_planner='Ada' WHERE task_id='t';
            INSERT INTO runtime_settings(name,value,version)
-           VALUES ('first_proof_restricted_members','["Ada"]',1)
+           VALUES ('first_proof_restricted_members','["aDA"]',1)
            ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value, version=runtime_settings.version+1"#,
     ).execute(f.pool.pool()).await.unwrap();
     req.operation = "submit_skeleton".into();

@@ -52,12 +52,13 @@ impl<R: TaskRepository> WorkbenchService<R> {
         include_proofs: bool,
     ) -> Result<Value, DomainError> {
         auth.authorize(ReadRoute::Tasks)?;
-        let t = self
-            .repo
-            .get_task(task_id)
-            .await
-            .map_err(DataError::into_domain)?
-            .ok_or_else(|| DomainError::NotFound(task_id.into()))?;
+        let t = if include_proofs {
+            self.repo.get_task(task_id).await
+        } else {
+            self.repo.get_task_summary(task_id).await
+        }
+        .map_err(DataError::into_domain)?
+        .ok_or_else(|| DomainError::NotFound(task_id.into()))?;
         let include_failure_history = tree::can_read_history(auth);
         let raw_nodes = self
             .repo

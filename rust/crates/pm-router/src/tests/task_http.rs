@@ -296,17 +296,27 @@ async fn task_proposals_list_and_review_http_contract() {
     let (status, _, _) = call(app.clone(), request("/api/tasks/T-1/proposals")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Authenticated member list -> 200 with full fields
-    let (status, _, body) = call(
+    // Authenticated member list -> 200 with full fields and weak ETag
+    let (status, headers, body) = call(
         app.clone(),
         request_with_token("/api/tasks/T-1/proposals?status=PENDING", "member"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let etag = headers[header::ETAG].clone();
     let payload = json(&body);
     assert_eq!(payload["task_id"], "T-1");
     assert_eq!(payload["proposals"][0]["proposal_id"], "rp_1");
     assert_eq!(payload["proposals"][0]["glue_proof"], "exact c_keep");
+
+    let mut conditional = request_with_token("/api/tasks/T-1/proposals?status=PENDING", "member");
+    conditional
+        .headers_mut()
+        .insert(header::IF_NONE_MATCH, etag.clone());
+    let (status_304, headers_304, body_304) = call(app.clone(), conditional).await;
+    assert_eq!(status_304, StatusCode::NOT_MODIFIED);
+    assert_eq!(headers_304[header::ETAG], etag);
+    assert!(body_304.is_empty());
 
     // Prover cannot review -> 403
     let (status, _, _) = call(
