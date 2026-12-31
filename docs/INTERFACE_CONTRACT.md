@@ -173,7 +173,9 @@ JSON-RPC `-32003`，绝不放宽权限）。
     - 主动释放、失败释放、强制释放从释放时起算，过期租约从 `lease_expires_at` 起算，无需等待后台回收。到期瞬间即可再领。续租、保留租约、重放释放回执均不会启动或延长冷却。成功证明仍返回 `VERIFIED`，原成功回执可照常重放。
     - 远程终审因 `ENV_FAULT`（对外报 `WORKER_ENV_FAULT`）或 `TRANSPORT` 被动退回 `OPEN` 时，原成员可立即申请重领。系统仍结束旧会话，不预留节点、不自动重投。领取成功后须使用新 `lease_epoch`。无效输入（`invalid_input`）、证明被拒（`PROOF_REJECTED`）及资源超限（`RESOURCE_LIMIT`）仍按原规则冷却。
     - 指定领取遇到冷却时沿用 `isError=true` 的冲突回复，文本含 `RECLAIM_COOLDOWN` 和向上取整的剩余秒数。自动派单跳过冷却节点。若没有领到节点且有符合其他条件的冷却候选，仍返回 `node_id=null`、`claimed=false`、`dispatched=false`，`reason` 含 `RECLAIM_COOLDOWN`，另附最早可重试的 `retry_after_seconds` 正整数。该提示不预留节点。普通空派单、调度暂停和成功领取不附此字段。
-  - `manage_lease`：`action` 为 `renew` / `status` / `list` / `release_after_submit` / `request_preemption` / `execute_preemption`。提前归还须传 `job_id`，详见 §3.2.3。
+  - `manage_lease`：`action` 为 `renew` / `status` / `list` / `release` / `release_after_submit` / `request_preemption` / `execute_preemption`。
+    - 未提交时，`manage_lease(action="release", node_id=..., lease_epoch=...)` 归还本人当前有效的 `LEASED` 节点并保留原断点。建议带上认领返回的正整数 `lease_epoch`，另可传 `agent_id` 和正整数 `version`。省略代次时操作该 Agent 当前租约，断线后应先查 `status`，避免重试时误还新一轮租约。该操作不收证明、备注、用量或 `submission_id`，不生成重放回执。
+    - 正式证明受理后节点保持锁定。提前归还名额用 `release_after_submit` 并传 `job_id`，详见 §3.2.3。
     - 抢占默认关闭。启用 `PROOFMESH_RUST_LEASE_PREEMPTION_ENABLED` 后，实名 Prover 可对其他成员连续持有达到阈值的有效 `LEASED` 节点调用 `request_preemption`。同节点只允许一份活动请求。原持有 Agent 收到含节点 ID 和宽限截止时间的通知，申请者收到 `grace_until`、`claim_until`（Unix 秒）。申请不预留配额。
     - 两次调用都需传 `node_id`，并按 `claim_node` 提供当前 `model_id`、`model_family`、`harness` 和 `harness_version`。每次按当时的成员分级、C/U 骨架限制、全局调度、任务与节点派单状态、子节点、依赖、冷却、配额和实例槽位重新校验。省略模型按 U 处理。不能强制接管或绕过派单限制。
     - 同一成员和 Agent 在闭区间 `[grace_until, claim_until]` 内调用 `execute_preemption`。成功时回包的 `lease_epoch` 是原轮次，后续提交使用 `new_lease_epoch`。新租约与贡献会话采用执行时的模型和工具信息，沿用首次活动时限及可选 `available_minutes`、`max_verify_attempts`。原会话记为 `PREEMPTED`，从转让时开始冷却。
@@ -183,13 +185,14 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `get_verification_job`：按 `job_id` 轮询异步验证作业状态与结果，或按 `submission_id` + 六元组键纯只读回查提交状态（见 §3.2.2）。
   - `decompose_node`：`mode` 为 `skeleton` / `refinement`，仍受 `native_decomposition` 门控。`refinement` 可选传 `keep_child_id`，必须是本次 `child_specs` 新建子节点之一的 `node_id`，不得指向 `shared_child_ids` 或其他节点；成功时在同一事务内按拆分保留租约的资格、并发上限与租约治理，由原提交者为该新子节点取得租约，回包沿用 `kept_claim`（含新 `node_id` 与当前 `lease_epoch`），其他共享节点和他人租约不变。保留失败沿用默认 `rollback`，明确返回错误并回滚整个拆分；`keep_hole` 与 `keep_fallback` 仅属于 `skeleton`，`refinement` 明确拒绝 `keep_hole` 和非 `rollback` 的 `keep_fallback`（`"rollback"` 为默认值，可省略）；`skeleton` 传入 `keep_child_id` 也会被拒绝。`keep_child_id` 参与规范请求摘要。
   - `save_checkpoint`：保存纯文本或结构化断点并可选释放租约。
+    - 需要幂等重试时同时传 `lease_epoch` 与 `submission_id`，否则同时省略。`release=true` 时也遵循此规则。
   - `report_failure`：上报结构化负缓存失败证据并默认释放租约。
   - `search_knowledge`：`scope` 仅保留 `lemmas`（对应 `search_verified_lemmas`，必填 `query`）；原 `signatures` / `imports` / `toolkit` 已退役，请改用 `GET /api/v4/projects/{project}/knowledge`。
 - **共享读写与协作（5，Prover+，按视图/动作强制 RBAC）**：
   - `list_work`：`view` 为 `open_nodes`（Prover+，原 `list_open_nodes`，必填 `task_id`）、`tasks`（仅 Planner+，原 `list_tasks`）、`dispatch_queue`（仅 Planner+，原 `get_dispatch_queue`，支持 `required_tags` 全匹配筛选）。
   - `inspect_task`：`view` 为 `failures`（Prover+，原 `list_failure_history`）、`summary` / `overview` / `merged`（仅 Planner+，对应 `get_task_summary` / `get_task_overview` / `get_merged_proof`）。
   - `task_notes`：`action` 为 `list` / `post`（对应 `list_notes` / `post_note`；`kind="planner_broadcast"` 仍需 Planner+）。
-  - `notices`：`action` 为 `list` / `ack`（对应 `list_global_notices` / `acknowledge_global_notice`）。
+  - `notices`：`action` 为 `list` / `ack`（对应 `list_global_notices` / `acknowledge_global_notice`）。初次连接先读 `_meta["proofmesh/broadcasts"]` 或调用 `notices(action="list", unread=true)`，每读完一条调用 `notices(action="ack", notice_id=该条的id)`，该接收者后续响应就不再重复附带这条公告正文。
   - `replan_node`：`action` 为 `propose` / `list`（Prover+，对应 `propose_replan` / `list_replan_proposals`）或 `execute`（仅 Planner+；省略 `action` 默认按 `execute` 分发以兼容旧 Planner 调用，Prover/Instance 省略 `action` 或传 `execute` 一律返回 `-32003`）。
     - 直接重开和结构化重规划均建议传入 `operation_id` 和 `expected_version`，例如 `{"action":"execute","node_id":"root","operation_id":"plan-1","expected_version":1,"keep_children":["kept"],"glue_proof":"by exact kept"}`。两项均可选，省略两项时每次调用都会尝试执行。
     - `operation_id` 格式为 `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`，按当前 Planner 成员和目标节点区分，未绑定成员的 Host 使用单独的共享作用域。若响应丢失，使用原编号和相同参数重试。服务端复核任务权限后返回首次成功的版本、状态和时间，不会重新送验、扣额、剪枝或释放新租约。同一编号更改分解内容、切换重开与结构化执行或更改、增删预期版本均会返回冲突。

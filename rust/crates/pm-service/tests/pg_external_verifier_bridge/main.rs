@@ -25,6 +25,7 @@ use std::time::Duration;
 mod inline_metrics;
 mod job_progress;
 mod preemption;
+mod pure_release;
 mod quota;
 mod runner;
 mod settlement;

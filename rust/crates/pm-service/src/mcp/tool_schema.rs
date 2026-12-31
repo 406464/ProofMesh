@@ -223,11 +223,12 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "manage_lease" => (
-            "Renew or inspect a node lease (renew/status with node_id), or list active leases (list). For an acknowledged final proof use release_after_submit with job_id when can_release_after_submit is true. This frees capacity and keeps the node locked. When enabled, request_preemption and execute_preemption require node_id and the same Prover agent. Supply current model_id and harness on both calls. Both check claim_node eligibility (omitted model uses U). Execute within [grace_until, claim_until] to start the new lease with the supplied attribution and budgets.",
+            "Renew or inspect a node lease (renew/status with node_id), or list active leases (list). Before submission, release with node_id preserves the current checkpoint. Pass the claimed lease_epoch to guard against stale calls. Optional agent_id and version, no submission_id or content. For an acknowledged final proof use release_after_submit with job_id when can_release_after_submit is true. This frees capacity and keeps the node locked. When enabled, request_preemption and execute_preemption require node_id and the same Prover agent. Supply current model_id and harness on both calls. Both check claim_node eligibility (omitted model uses U). Execute within [grace_until, claim_until] to start the new lease with the supplied attribution and budgets.",
             &["action"],
             json!({
-                "action":{"type":"string","enum":["renew","status","list","release_after_submit","request_preemption","execute_preemption"]},
+                "action":{"type":"string","enum":["renew","status","list","release","release_after_submit","request_preemption","execute_preemption"]},
                 "job_id":nonempty(),
+                "version":epoch(),
                 "node_id":nonempty(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "lease_ttl_seconds":lease_duration(), "member_id":nonempty(),
                 "available_minutes":{"type":"integer","minimum":1,"maximum":10080},
@@ -286,7 +287,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             )
         }
         "save_checkpoint" => (
-            "Save work on a leased node and optionally release it. Any nonblank save, even a note alone, replaces the entire previous checkpoint. Include code you want to keep (checkpoint/code or partial_code and helpers). To release without changing the checkpoint, set release=true and omit all content fields.",
+            "Save work on a leased node and optionally release it. Supply lease_epoch and submission_id together for idempotent retries or omit both, even for release=true. Any nonblank save, even a note alone, replaces the entire previous checkpoint. Include code you want to keep (checkpoint/code or partial_code and helpers). To release without changing the checkpoint, set release=true and omit all content fields, or use manage_lease(action='release', node_id, lease_epoch).",
             &["node_id"],
             json!({
                 "node_id":nonempty(), "agent_id":nonempty(),
