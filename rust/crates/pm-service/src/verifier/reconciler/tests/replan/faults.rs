@@ -93,6 +93,32 @@ async fn replan_signed_infra_faults_preserve_safe_evidence_without_verdicts() {
 }
 
 #[tokio::test]
+async fn inline_replan_exhaustion_is_not_an_environment_or_compiler_verdict() {
+    let (repo, queue, bridge) = replan_fixture();
+    let first = queued(bridge.verify_replan_glue(proposal()).await.unwrap());
+    let id = first["request_id"].as_str().unwrap();
+    queue.finish(
+        id,
+        TrustedJobStatus::ExhaustedWithDetails {
+            attempts: Some(0),
+            reason: Some(crate::verifier::client::ExhaustionReason::QueueWaitTimeout),
+        },
+    );
+    let ReplanGlueVerifyOutcome::Rejected(inline) =
+        bridge.verify_replan_glue(proposal()).await.unwrap()
+    else {
+        panic!("expected a terminal queue fault");
+    };
+    let stored = assert_fault(&repo, "VERIFIER_QUEUE_TIMEOUT", "queue", true);
+    assert_eq!(inline["job_id"], first["job_id"]);
+    assert_eq!(inline["error_code"], stored["error_code"]);
+    assert_eq!(inline["request_id"], id);
+    assert_eq!(inline["attempts"], 0);
+    assert!(inline["attempt"].is_null());
+    assert_eq!(queue.enqueues.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn replan_unsigned_exhaustion_does_not_invent_worker_failures() {
     for (attempts, reason, code) in [
         (0, "queue_wait_timeout", "VERIFIER_QUEUE_TIMEOUT"),
@@ -145,6 +171,34 @@ async fn replan_dispatch_rejection_scope_change_and_expiry_are_distinct() {
         }
         assert_eq!(bridge.reconcile_pending_mcp_jobs(101.0).await, 1);
         assert_fault(&repo, code, stage, true);
+    }
+}
+
+#[tokio::test]
+async fn replan_dispatch_reason_survives_replay_without_reflecting_arbitrary_errors() {
+    for (detail, expected) in [
+        ("invalid_signatures", Some("invalid_signatures")),
+        ("invalid_request", Some("invalid_request")),
+        ("invalid_request) sensitive (", None),
+        ("sensitive", None),
+    ] {
+        let (repo, queue, bridge) = replan_fixture();
+        *queue.enqueue_error.lock().unwrap() = Some(DomainError::BadRequest(format!(
+            "external verifier rejected verification request ({detail})"
+        )));
+        for _ in 0..2 {
+            let error = bridge.verify_replan_glue(proposal()).await.unwrap_err();
+            let DomainError::BadRequest(message) = error else {
+                panic!("expected a definitive rejection");
+            };
+            let fault = assert_fault(&repo, "VERIFIER_DISPATCH_REJECTED", "dispatch", false);
+            assert_eq!(fault["reason"].as_str(), expected);
+            assert!(!message.contains("sensitive"));
+            if let Some(code) = expected {
+                assert!(message.contains(code));
+            }
+        }
+        assert_eq!(queue.enqueues.load(Ordering::Relaxed), 1);
     }
 }
 
