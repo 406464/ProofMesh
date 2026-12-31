@@ -181,7 +181,7 @@ impl<R> ExternalVerifierBridge<R> {
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     /// Protect worker inputs until normal reconciliation retires the job.
     /// A positive status may remove a plan, but GC cannot infer rejection
-    /// from a missing status or from the age of a pending proof.
+    /// from a missing status or from the age of a pending proof or refutation.
     pub async fn sweep_stale_same_host_plans(&self, max_age: Duration) -> usize {
         let ids = match self.repo.pending_proof_job_ids().await {
             Ok(ids) => ids,

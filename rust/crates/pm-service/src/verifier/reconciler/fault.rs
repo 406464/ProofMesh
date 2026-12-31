@@ -20,8 +20,8 @@ fn environment_fault(job: &ExternalVerificationJobRecord, message: &str) -> Stri
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     /// A 404, transport failure or invalid receipt cannot win a race against
-    /// a valid proof. Only the repository can check whether the original
-    /// lease is still eligible, under the same lock as proof settlement.
+    /// a valid proof. A missing refutation also needs a durable window,
+    /// but only a formal proof owns the node's verification lock.
     pub(super) async fn reconcile_unconfirmed_proof(
         &self,
         job: ExternalVerificationJobRecord,
@@ -29,7 +29,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     ) -> Result<PublicVerificationJobRecord, DomainError> {
         let result = environment_fault(
             &job,
-            "proof status unavailable after reconciliation or submission superseded",
+            if job.operation == "verify_refutation" {
+                "refutation status unavailable after reconciliation"
+            } else {
+                "proof status unavailable after reconciliation or submission superseded"
+            },
         );
         let current = self
             .repo

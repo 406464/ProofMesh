@@ -37,7 +37,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
         // A missing status is not a negative receipt. In particular, do not
         // delete a staged same-host plan while a worker can still pick it up.
-        let status = if job.operation == "submit_proof" {
+        let status = if job.operation == "submit_proof" || is_refutation {
             self.api.probe_trusted_status(&request).await
         } else {
             self.api.poll_trusted_status(&request).await
@@ -368,7 +368,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .unwrap_or(job);
                 Ok(updated.to_public())
             }
-            Err(err) if job.operation == "submit_proof" => {
+            Err(err)
+                if job.operation == "submit_proof"
+                    || (is_refutation && matches!(&err, DomainError::NotFound(_))) =>
+            {
                 tracing::warn!(job_id = %job.job_id, error = %err, "proof status unconfirmed");
                 self.reconcile_unconfirmed_proof(
                     job,

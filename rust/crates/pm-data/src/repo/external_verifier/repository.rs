@@ -131,8 +131,8 @@ pub trait ExternalVerifierRepository: Send + Sync {
         job_id: &str,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
-    /// Include unacknowledged reservations, without reading proof payloads or
-    /// limiting the snapshot to one reconciliation batch.
+    /// Protect both formal proofs and refutations, including unacknowledged
+    /// reservations, without reading payloads or limiting the snapshot to one batch.
     async fn pending_proof_job_ids(&self) -> Result<Vec<String>, DataError> {
         Err(DataError::Unavailable(
             "pending proof lookup unavailable".into(),
@@ -163,8 +163,9 @@ pub trait ExternalVerifierRepository: Send + Sync {
         Ok(fallback_now)
     }
 
-    /// Preserve a pending proof on an inconclusive probe while its lease can
-    /// still settle. Only repositories able to fence the lease may retire it.
+    /// Preserve a pending proof or refutation on an inconclusive probe.
+    /// Retirement requires a durable confirmation window and request fencing.
+    /// Only formal proofs also lock the lease until settlement.
     async fn reconcile_unconfirmed_proof(
         &self,
         job: &ExternalVerificationJobRecord,

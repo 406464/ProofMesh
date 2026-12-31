@@ -1,6 +1,8 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 
+mod plans;
+
 const BODY: &str = "by\n  intro h\n  exact Nat.not_succ_le_zero 0 (h 0)";
 
 async fn setup(r: &BridgeRig) -> Value {

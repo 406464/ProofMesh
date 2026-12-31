@@ -150,7 +150,8 @@ impl ExternalVerifierRepository for PgRepositories {
     async fn pending_proof_job_ids(&self) -> Result<Vec<String>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let ids = sqlx::query_scalar(
-            "SELECT job_id FROM external_verification_jobs WHERE pending AND operation = 'submit_proof'",
+            "SELECT job_id FROM external_verification_jobs
+             WHERE pending AND operation IN ('submit_proof', 'verify_refutation')",
         )
         .fetch_all(&mut *tx)
         .await?;
