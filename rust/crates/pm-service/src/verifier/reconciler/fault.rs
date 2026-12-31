@@ -18,6 +18,21 @@ pub(super) fn environment_fault(job: &ExternalVerificationJobRecord, message: &s
     .to_string()
 }
 
+pub(super) fn corrupt_payload_fault(job: &ExternalVerificationJobRecord, message: &str) -> String {
+    json!({
+        "ok": false,
+        "verified": false,
+        "trusted": false,
+        "draft_only": job.operation == "verify_draft",
+        "compiler_checked": false,
+        "execution_class": "CORRUPT_PAYLOAD",
+        "error_code": "CORRUPT_PAYLOAD",
+        "retryable": false,
+        "error": message,
+    })
+    .to_string()
+}
+
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     /// A 404, transport failure or invalid receipt cannot win a race against
     /// a valid proof. Only the repository can check whether the original
@@ -77,18 +92,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         message: &str,
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
-        let result = json!({
-            "ok": false,
-            "verified": false,
-            "trusted": false,
-            "draft_only": job.operation == "verify_draft",
-            "compiler_checked": false,
-            "execution_class": "CORRUPT_PAYLOAD",
-            "error_code": "CORRUPT_PAYLOAD",
-            "retryable": false,
-            "error": message,
-        })
-        .to_string();
+        let result = corrupt_payload_fault(&job, message);
         self.complete_mcp_fault(job, &result, now).await
     }
 }

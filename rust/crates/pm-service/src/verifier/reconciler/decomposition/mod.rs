@@ -2,7 +2,11 @@ mod dispatch;
 mod settlement;
 mod validation;
 
-use super::{auto_close::inline_candidates, ExternalVerifierBridge};
+use super::{
+    auto_close::inline_candidates,
+    fault::{corrupt_payload_fault, environment_fault},
+    ExternalVerifierBridge,
+};
 use crate::metrics::{ImportPath, ImportProfile};
 use crate::verifier::{
     assembly::{
@@ -69,6 +73,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
         let started = Instant::now();
+        // Only settle the observation under this request's existing CAS. If a
+        // retry replaces the plan below, it must supply its own measurements.
+        let finish_fault = async |result: String| {
+            self.complete_mcp_fault(job.clone(), &metrics.attach_json(result), now)
+                .await
+        };
         let plan: InlinePlan = match serde_json::from_str(&job.payload_json) {
             Ok(plan) => plan,
             Err(err) => {
@@ -79,13 +89,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     error = %err,
                     "corrupt stored auto-close selection; completing job as terminal fault"
                 );
-                return self
-                    .complete_corrupt_payload_fault(
-                        job.clone(),
-                        "corrupt stored auto-close selection",
-                        now,
-                    )
-                    .await;
+                return finish_fault(corrupt_payload_fault(
+                    job,
+                    "corrupt stored auto-close selection",
+                ))
+                .await;
             }
         };
         let req = &plan.original;
@@ -105,21 +113,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 && c.leaf.claimed_by.as_deref() == Some(&job.agent_id)
                 && c.leaf.lease_expires_at.is_some_and(|expiry| expiry > now)
         }) else {
-            let result = json!({"ok":false,"execution_class":"LEASE_CONFLICT","error":"decomposition context or lease changed during auto-close"});
-            return Ok(self
-                .repo
-                .complete_external_job(
-                    &job.job_id,
-                    &job.verifier_request_json,
-                    &result.to_string(),
-                    false,
-                    now,
-                )
-                .await
-                .map_err(DataError::into_domain)?
-                .as_ref()
-                .unwrap_or(job)
-                .to_public());
+            return finish_fault(
+                json!({
+                    "ok":false, "execution_class":"LEASE_CONFLICT",
+                    "error":"decomposition context or lease changed during auto-close"
+                })
+                .to_string(),
+            )
+            .await;
         };
         if verified {
             if let Ok((mut rewritten, assembled)) = plan.assemble(&ctx) {
@@ -152,13 +153,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             &req.glue_helpers,
             Some(&req.parent_imports),
         ) else {
-            return self
-                .complete_permanent_mcp_fault(
-                    job.clone(),
-                    "original decomposition no longer assembles",
-                    now,
-                )
-                .await;
+            return finish_fault(environment_fault(
+                job,
+                "original decomposition no longer assembles",
+            ))
+            .await;
         };
         let mut fallback = request.clone();
         fallback.bench_id = crate::verifier::LEAN4_BENCH_ID.into();
@@ -180,13 +179,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         match self.api.enqueue_trusted_lean(&payload).await {
             Ok(_) => {}
             Err(DomainError::BadRequest(_) | DomainError::Conflict(_)) => {
-                return self
-                    .complete_permanent_mcp_fault(
-                        job.clone(),
-                        "verifier rejected original decomposition request",
-                        now,
-                    )
-                    .await;
+                return finish_fault(environment_fault(
+                    job,
+                    "verifier rejected original decomposition request",
+                ))
+                .await;
             }
             Err(err) => return Err(err),
         }
