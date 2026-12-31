@@ -375,3 +375,128 @@ pub(super) async fn check_verifiers_and_admin_overview() {
         );
     }
 }
+
+struct StubSettings;
+
+#[async_trait::async_trait]
+impl SettingsControlService for StubSettings {
+    fn admin_model_tiers(&self) -> Value {
+        json!({"version": "v1", "models": [{"model_id": "gemini-helium", "tier": "B"}]})
+    }
+
+    async fn put_model_tier(
+        &self,
+        _actor: &str,
+        _model_id: String,
+        _tier: String,
+        _aliases: Vec<String>,
+        _version: String,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn delete_model_tier(
+        &self,
+        _actor: &str,
+        _model_id: String,
+        _version: String,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn list_settings(
+        &self,
+    ) -> Result<BTreeMap<String, crate::service::AdminSetting>, DomainError> {
+        Ok(BTreeMap::new())
+    }
+
+    async fn set(
+        &self,
+        _name: &str,
+        _expected: i64,
+        _value: &Value,
+    ) -> Result<crate::service::AdminSetting, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+}
+
+#[tokio::test]
+async fn health_and_admin_model_tiers_emit_etag_answer_304_and_isolate_auth() {
+    let settings = Arc::new(StubSettings);
+    let mut state = full_wired_state(&RouteGroup::ALL);
+    state = state.with_settings_service(settings);
+    let app = build_router(state);
+
+    // 1. GET /api/health: 200 -> 304 for same member; 401 for anonymous; 200 + new ETag on switch.
+    let health_req = request_with_token("/api/health", "member");
+    let (h_status, h_headers, h_body) = call(app.clone(), health_req).await;
+    assert_eq!(h_status, StatusCode::OK);
+    assert_eq!(header_text(&h_headers, "cache-control"), "no-store");
+    assert_eq!(header_text(&h_headers, "vary"), "Authorization, Cookie");
+    assert_eq!(json(&h_body)["member_id"], "Ada");
+    let health_etag = header_text(&h_headers, "etag");
+    assert!(health_etag.starts_with("W/\""));
+
+    let anon_cond = Request::builder()
+        .uri("/api/health")
+        .header(header::IF_NONE_MATCH, health_etag.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let (anon_status, _, _) = call(app.clone(), anon_cond).await;
+    assert_eq!(anon_status, StatusCode::UNAUTHORIZED);
+
+    let member_cond = Request::builder()
+        .uri("/api/health")
+        .header(header::AUTHORIZATION, "Bearer member")
+        .header(header::IF_NONE_MATCH, health_etag.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let (h304_status, h304_headers, h304_body) = call(app.clone(), member_cond).await;
+    assert_eq!(h304_status, StatusCode::NOT_MODIFIED);
+    assert_eq!(header_text(&h304_headers, "cache-control"), "no-store");
+    assert_eq!(header_text(&h304_headers, "vary"), "Authorization, Cookie");
+    assert_eq!(header_text(&h304_headers, "etag"), health_etag);
+    assert!(h304_body.is_empty());
+
+    let admin_cond = Request::builder()
+        .uri("/api/health")
+        .header(header::AUTHORIZATION, "Bearer admin")
+        .header(header::IF_NONE_MATCH, health_etag.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let (sw_status, sw_headers, sw_body) = call(app.clone(), admin_cond).await;
+    assert_eq!(sw_status, StatusCode::OK);
+    assert_eq!(json(&sw_body)["member_id"], "Ops");
+    assert_ne!(header_text(&sw_headers, "etag"), health_etag);
+
+    // 2. GET /api/admin/model-tiers: 403 for non-admin before ETag; 200 -> 304 for admin.
+    let member_tiers = Request::builder()
+        .uri("/api/admin/model-tiers")
+        .header(header::AUTHORIZATION, "Bearer member")
+        .header(header::IF_NONE_MATCH, "*")
+        .body(Body::empty())
+        .unwrap();
+    let (forbid_status, _, _) = call(app.clone(), member_tiers).await;
+    assert_eq!(forbid_status, StatusCode::FORBIDDEN);
+
+    let admin_tiers_req = request_with_token("/api/admin/model-tiers", "admin");
+    let (mt_status, mt_headers, mt_body) = call(app.clone(), admin_tiers_req).await;
+    assert_eq!(mt_status, StatusCode::OK);
+    assert_eq!(header_text(&mt_headers, "cache-control"), "no-store");
+    assert_eq!(header_text(&mt_headers, "vary"), "Authorization, Cookie");
+    assert_eq!(json(&mt_body)["version"], "v1");
+    let tiers_etag = header_text(&mt_headers, "etag");
+    assert!(tiers_etag.starts_with("W/\""));
+
+    let admin_tiers_cond = Request::builder()
+        .uri("/api/admin/model-tiers")
+        .header(header::AUTHORIZATION, "Bearer admin")
+        .header(header::IF_NONE_MATCH, tiers_etag.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let (mt304_status, mt304_headers, mt304_body) = call(app, admin_tiers_cond).await;
+    assert_eq!(mt304_status, StatusCode::NOT_MODIFIED);
+    assert_eq!(header_text(&mt304_headers, "cache-control"), "no-store");
+    assert_eq!(header_text(&mt304_headers, "etag"), tiers_etag);
+    assert!(mt304_body.is_empty());
+}
