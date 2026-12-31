@@ -11,6 +11,8 @@ use pm_domain::{
 use serde_json::json;
 use std::env;
 
+#[path = "pg_points_microservice/isolation.rs"]
+mod isolation;
 #[path = "common/test_schema.rs"]
 mod test_schema;
 
@@ -919,3 +921,6 @@ async fn pg_shared_only_split_never_owns_another_parents_proof() {
 
 #[path = "pg_points_microservice/first_proof.rs"]
 mod first_proof;
+
+#[path = "pg_points_microservice/budget_guard.rs"]
+mod budget_guard;

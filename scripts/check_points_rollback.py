@@ -223,8 +223,8 @@ def drill(admin, url, env, old, candidate, key):
         require(db.execute("SELECT enabled FROM points_subtree_policy").fetchall() == [(False,)],
                 "new policy must stay off")
         require(db.execute(
-            "SELECT count(*) FROM schema_migrations WHERE version IN (26123078,26123079)"
-        ).fetchone() == (2,), "missing migration")
+            "SELECT count(*) FROM schema_migrations WHERE version IN (26123078,26123079,26123080,26123081)"
+        ).fetchone() == (4,), "missing migration")
         upgraded = state(db)
         # EXPLAIN only plans the old conflict target. It never executes the insert.
         try:

@@ -24,6 +24,36 @@
 
 当前只支持整题合并。多分支将 `reduction_bps` 暂记为 10000，单分支记为 0。该值未按真实归约工作量计量。Points #9 的 20% 预留、归约定价及人工裁决规则均需维护者确认，不能用于生产计分。
 
+## 异常隔离与恢复
+
+迁移 26123080 和 26123081 随 Host 一起生效。**即使未启用子树策略，旧队列也受尝试次数限制。** 升级前盘点所有未签收且已尝试至少 8 次的记录，先查明失败原因和远端状态。旧版消费者须全部停止。新增索引会扫描历史表，需预留停写窗口。
+
+- 每次领取计一次，进程在发包前退出也占一次。第 8 次租约到期仍无有效回执，下次轮询将这笔事件标记为 `parked_at` 并告警。证据不是 JSON 对象时直接隔离。查日志中的 `points claim parked`，按事件号定位，监控下列查询返回的未清记录。
+- 隔离保留原始内容、键、顺序和未签收状态。涉及子树、分红或撤回时，同题后续不得越过前序。其他任务和互相独立的旧版事件仍可出队。已到期请求的有效迟到回包可以正常签收并清除隔离。
+
+```sql
+SELECT event_id, task_id, claim_type, attempts, parked_at
+FROM points_claim_outbox WHERE parked_at IS NOT NULL
+ORDER BY parked_at, event_id;
+```
+
+核账时暂停相关消费者，先看同题最早的未签收事件。对照两端原始载荷、幂等键、最终决定和冲销流水。远端已有对应决定时，用完全相同的原请求取回该决定。确认未入账时，修复故障后再用原请求投递。**状态不明、内容不一致或证据损坏时保留隔离，先核账或走人工补偿。** 不删除事件、不改键、不直接填签收时间。
+
+仅在上述核对完成并获准后，对已确认可原样重放的单条记录执行以下参数化操作。`$1` 和 `$2` 分别为核对过的事件号和隔离时间。更新行数须为 1，否则重新核对。恢复消费者后，确认首笔签收、后续按序处理，逐人核对金额和撤回次数。
+
+```sql
+UPDATE points_claim_outbox AS q
+SET parked_at=NULL, attempts=0, retry_at=now()
+WHERE event_id=$1 AND parked_at=$2 AND delivered_at IS NULL
+  AND NOT EXISTS (
+      SELECT FROM points_claim_outbox p
+      WHERE p.task_id=q.task_id AND p.event_id<q.event_id AND p.delivered_at IS NULL
+  )
+RETURNING event_id;
+```
+
+拆分冻结要求唯一未剪枝根。缺根、多根、已登记属主冲突或缺失历史预算会中止相应事务。新登记与已有预算都保留独立登记标记，覆盖首笔投递前没有属主的 Planner 首拆。迁移前若预算、属主与历史事件均已丢失，则无法从现库识别该次冻结。遇到 `PM001` 或预算冲突，依据原始快照及两端账本恢复原难度和归属，确认后重试。禁止按当前节点难度重新定价。
+
 ## 迁移 26123079 的退版门禁
 
 **即使子树结算从未开启、队列已排空且没有任何 v3 事件，迁移后也不能直接换回旧 Host。** [迁移 26123079](../proofmesh/schema/sql/migrations/26123079-points-confirmed-risk.sql) 会无条件把 `points_claim_outbox` 的五列唯一约束替换为包含 `event_phase` 的六列约束。开关只控制事件生成。旧版 `86e1540a` 的五列 `ON CONFLICT` 在新结构上找不到匹配约束，PostgreSQL 报 `42P10`。
@@ -55,6 +85,7 @@ python scripts/check_points_rollback.py --pg-bin "$PG16_BIN" --old-host "$OLD_HO
 ```sh
 cargo test --manifest-path rust/Cargo.toml -p pm-data --test pg_points_microservice
 cargo test --manifest-path rust/Cargo.toml -p pm-data --test pg_replan_budget
+cargo test --manifest-path rust/Cargo.toml -p pm-service --test pg_points_delivery
 cargo test --manifest-path rust/Cargo.toml -p pm-service --lib reward_quotes
 ```
 

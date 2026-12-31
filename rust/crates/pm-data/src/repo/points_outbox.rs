@@ -11,6 +11,7 @@ pub struct PendingPointsClaim {
 
 const LEGACY_WIRE_VERSION: i16 = 2;
 const SPLIT_WIRE_VERSION: i16 = 3;
+const MAX_CLAIM_ATTEMPTS: i32 = 8;
 
 fn framed_component(value: &str) -> String {
     format!("{}:{value}", value.len())
@@ -123,37 +124,59 @@ impl PointsRepository for PgRepositories {
 
     /// Lease at most one event per call. Commit before making the HTTP request.
     async fn next_points_claim(&self) -> Result<Option<PendingPointsClaim>, DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        let row = sqlx::query(
-            "WITH pending AS (
-                SELECT q.event_id FROM points_claim_outbox q
-                WHERE q.delivered_at IS NULL AND q.retry_at <= now()
-                  -- A retry must not let a later claimant spend the same
-                  -- budget first. Legacy claims keep their old scheduling.
-                  AND ((q.claim_type <> 'SPLIT_INVALIDATED' AND NOT (q.extra_evidence ? 'subtree_path'))
-                       OR NOT EXISTS (
-                           SELECT 1 FROM points_claim_outbox prior
-                           WHERE prior.task_id=q.task_id AND prior.event_id<q.event_id
-                             AND prior.delivered_at IS NULL
-                       ))
+        // Bound quarantine work even if a backlog of expired leases exists.
+        let mut row = None;
+        for _ in 0..16 {
+            let mut tx = self.pool.begin_read_write().await?;
+            let candidate = sqlx::query(
+                "WITH pending AS (
+                SELECT q.event_id,
+                       q.attempts >= $1 OR jsonb_typeof(q.extra_evidence) <> 'object' AS park
+                FROM points_claim_outbox q
+                WHERE q.delivered_at IS NULL AND q.parked_at IS NULL AND q.retry_at <= now()
+                  -- Never overtake a leased or parked dependency. Only pairs
+                  -- of independent legacy claims retain unordered delivery.
+                  AND NOT EXISTS (
+                      SELECT 1 FROM points_claim_outbox prior
+                      WHERE prior.task_id=q.task_id AND prior.event_id<q.event_id
+                        AND prior.delivered_at IS NULL
+                        AND (q.claim_type='SPLIT_INVALIDATED' OR q.extra_evidence ? 'subtree_path'
+                             OR prior.claim_type='SPLIT_INVALIDATED' OR prior.extra_evidence ? 'subtree_path'
+                             OR q.wire_key_version=3 OR prior.wire_key_version=3
+                             OR jsonb_typeof(prior.extra_evidence)<>'object')
+                  )
                 ORDER BY q.retry_at, q.event_id
                 FOR UPDATE OF q SKIP LOCKED LIMIT 1
              )
              UPDATE points_claim_outbox AS queued
-             SET attempts = attempts + 1,
-                 retry_at = now() + make_interval(secs => LEAST(300, 1 << LEAST(attempts + 1, 9)))
+             SET parked_at = CASE WHEN pending.park THEN now() END,
+                 attempts = CASE WHEN pending.park THEN attempts ELSE attempts + 1 END,
+                 retry_at = CASE WHEN pending.park THEN 'infinity'::timestamptz
+                     ELSE now() + make_interval(secs => LEAST(300, 1 << LEAST(attempts + 1, 9))) END
              FROM pending WHERE queued.event_id = pending.event_id
-             RETURNING queued.*,
+             RETURNING queued.*, pending.park,
                  (
                      SELECT e.sibling_statements
                      FROM points_decomposition_evidence e
                      WHERE e.parent_node_id = queued.evidence_parent_node_id
                        AND e.parent_version = queued.evidence_parent_version
                  ) AS decomposition_sibling_statements",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        tx.commit().await?;
+            )
+            .bind(MAX_CLAIM_ATTEMPTS)
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            let Some(candidate) = candidate else { break };
+            if !candidate.try_get::<bool, _>("park")? {
+                row = Some(candidate);
+                break;
+            }
+            tracing::warn!(
+                event_id = candidate.try_get::<i64, _>("event_id")?,
+                attempts = candidate.try_get::<i32, _>("attempts")?,
+                "points claim parked; reconcile the task before retrying"
+            );
+        }
         row.map(|row| {
             let event_id = row.try_get::<i64, _>("event_id")?;
             let kind = row.try_get::<String, _>("claim_type")?;
@@ -238,7 +261,7 @@ impl PointsRepository for PgRepositories {
             .filter(|count| *count >= 0);
         sqlx::query(
             "WITH completed AS (
-                UPDATE points_claim_outbox SET delivered_at=now(), decision=$2
+                UPDATE points_claim_outbox SET delivered_at=now(), decision=$2, parked_at=NULL
                 WHERE event_id=$1 AND delivered_at IS NULL
                 RETURNING member_id, claim_type, event_phase, wire_key_version
              )
@@ -351,12 +374,7 @@ impl PgRepositories {
         } else if claim_type == "DECOMP_ACCEPTED" {
             // This records the split identity and sibling statements only.
             // It must not result in an HTTP claim before FULL verification.
-            sqlx::query(FREEZE_SPLIT)
-                .bind(node_id)
-                .bind(member_id)
-                .bind(startup_mode)
-                .execute(&mut **tx)
-                .await?;
+            freeze_split(tx, node_id, Some(member_id), startup_mode).await?;
         } else if claim_type == "PROOF_SOLVED" {
             sqlx::query(ENQUEUE_PROOF)
                 .bind(node_id)
@@ -364,7 +382,8 @@ impl PgRepositories {
                 .bind(settled_at)
                 .bind(startup_mode)
                 .execute(&mut **tx)
-                .await?;
+                .await
+                .map_err(budget_error)?;
         } else {
             return Err(DataError::InvalidInput("unknown Points claim".into()));
         }
@@ -381,7 +400,8 @@ impl PgRepositories {
             sqlx::query(ENQUEUE_MERGED_SPLITS)
                 .bind(task_id)
                 .execute(&mut **tx)
-                .await?;
+                .await
+                .map_err(budget_error)?;
         }
         Ok(())
     }
@@ -478,33 +498,87 @@ ORDER BY l.node_id, l.node_version, CASE WHEN l.depth >= 0 THEN $2 ELSE '' END, 
 ON CONFLICT ON CONSTRAINT points_outbox_event_identity DO NOTHING
 "#;
 
+fn budget_error(error: sqlx::Error) -> DataError {
+    if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("PM001") {
+        return DataError::Conflict(
+            "Points frozen root budget missing; reconcile before retrying".into(),
+        );
+    }
+    DataError::from(error)
+}
+
+// The caller has locked the task. Both planner and member splits require
+// exactly one live root. The aggregate never selects from ambiguous roots:
+// neither write is eligible unless root_count = 1.
 const FREEZE_SPLIT: &str = r#"
-WITH enrolled AS (
-INSERT INTO points_decomposition_evidence(
-    parent_node_id, parent_version, task_id, sibling_statements, split_member_id
+WITH candidate AS MATERIALIZED (
+    SELECT n.task_id, n.node_id, n.version, roots.root_count, roots.difficulty,
+           points_frozen_difficulty(n.task_id) AS frozen
+    FROM nodes n
+    CROSS JOIN LATERAL (
+        SELECT count(*) AS root_count, min(r.difficulty) AS difficulty
+        FROM nodes r WHERE r.task_id=n.task_id AND r.parent_node_id IS NULL
+          AND r.status<>'PRUNED'
+    ) roots
+    WHERE n.node_id=$1 AND n.status='DECOMPOSED'
+      AND COALESCE(n.settlement_mode, (
+          SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
+                                  WHEN '"legacy"' THEN 'legacy' END
+          FROM runtime_settings WHERE name='scoring_mode'
+      ), $3)='microservice'
+), budget AS (
+    INSERT INTO points_root_budgets(task_id, difficulty)
+    SELECT task_id, difficulty FROM candidate WHERE root_count=1 AND frozen IS NULL
+    ON CONFLICT (task_id) DO NOTHING
+    RETURNING task_id
+), enrollment AS (
+    INSERT INTO points_budget_enrollments(task_id)
+    SELECT task_id FROM budget
+    ON CONFLICT (task_id) DO NOTHING
+), enrolled AS (
+    INSERT INTO points_decomposition_evidence(
+        parent_node_id, parent_version, task_id, sibling_statements, split_member_id
+    )
+    SELECT n.node_id, n.version, n.task_id, COALESCE((
+        SELECT jsonb_agg(c.statement ORDER BY c.seq)
+        FROM nodes c WHERE c.parent_node_id=n.node_id AND c.task_id=n.task_id
+        AND c.status<>'PRUNED'
+    ), '[]'::jsonb), $2
+    FROM candidate n WHERE n.root_count=1 AND $2::text IS NOT NULL
+    ON CONFLICT (parent_node_id, parent_version) DO NOTHING
+    RETURNING parent_node_id
 )
-SELECT n.node_id, n.version, n.task_id, COALESCE((
-    SELECT jsonb_agg(c.statement ORDER BY c.seq)
-    FROM nodes c WHERE c.parent_node_id=n.node_id AND c.task_id=n.task_id
-    AND c.status<>'PRUNED'
-), '[]'::jsonb), $2
-FROM nodes n
-WHERE n.node_id=$1 AND n.status='DECOMPOSED'
-AND COALESCE(n.settlement_mode, (
-    SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
-                            WHEN '"legacy"' THEN 'legacy' END
-    FROM runtime_settings WHERE name='scoring_mode'
-), $3)='microservice'
-ON CONFLICT (parent_node_id, parent_version) DO NOTHING
-RETURNING task_id
+SELECT root_count, $2::text IS NULL OR EXISTS (SELECT 1 FROM enrolled) OR EXISTS (
+    SELECT 1 FROM points_decomposition_evidence e
+    WHERE e.task_id=n.task_id AND e.parent_node_id=n.node_id
+      AND e.parent_version=n.version AND e.split_member_id=$2
 )
-INSERT INTO points_root_budgets(task_id, difficulty)
-SELECT e.task_id, (SELECT r.difficulty FROM nodes r
-                   WHERE r.task_id=e.task_id AND r.parent_node_id IS NULL
-                     AND r.status<>'PRUNED')
-FROM enrolled e
-ON CONFLICT (task_id) DO NOTHING
+FROM candidate n
 "#;
+
+async fn freeze_split(
+    tx: &mut Transaction<'_, Postgres>,
+    node_id: &str,
+    member_id: Option<&str>,
+    mode: &str,
+) -> Result<(), DataError> {
+    let result: Option<(i64, bool)> = sqlx::query_as(FREEZE_SPLIT)
+        .bind(node_id)
+        .bind(member_id)
+        .bind(mode)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(budget_error)?;
+    match result {
+        None | Some((1, true)) => Ok(()),
+        Some((1, false)) => Err(DataError::Conflict(
+            "Points split owner conflicts with frozen evidence".into(),
+        )),
+        Some(_) => Err(DataError::Conflict(
+            "Points split requires exactly one live task root".into(),
+        )),
+    }
+}
 
 /// A planner may introduce the first split without a member claim. Freeze
 /// the same cap without inventing an author or a dividend for this action.
@@ -519,27 +593,9 @@ pub(super) async fn freeze_replan_root(
     if !subtree_policy(tx).await.map_err(DataError::into_domain)? {
         return Ok(());
     }
-    sqlx::query(
-        r#"INSERT INTO points_root_budgets(task_id, difficulty)
-           SELECT n.task_id, (SELECT r.difficulty FROM nodes r
-                              WHERE r.task_id=n.task_id AND r.parent_node_id IS NULL
-                                AND r.status<>'PRUNED')
-           FROM nodes n
-           WHERE n.node_id=$1 AND n.status='DECOMPOSED'
-             AND COALESCE(n.settlement_mode, (
-                 SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
-                                         WHEN '"legacy"' THEN 'legacy' END
-                 FROM runtime_settings WHERE name='scoring_mode'
-             ), $2)='microservice'
-           ON CONFLICT (task_id) DO NOTHING"#,
-    )
-    .bind(node_id)
-    .bind(mode)
-    .execute(&mut **tx)
-    .await
-    .map_err(DataError::from)
-    .map_err(DataError::into_domain)?;
-    Ok(())
+    freeze_split(tx, node_id, None, mode)
+        .await
+        .map_err(DataError::into_domain)
 }
 
 /// The caller holds the ordered subtree and task locks. Invalidate the old
@@ -557,7 +613,7 @@ pub(super) async fn invalidate_replanned_splits(
     .bind(scope)
     .execute(tx)
     .await
-    .map_err(DataError::from)
+    .map_err(budget_error)
     .map_err(DataError::into_domain)?;
     Ok(())
 }
@@ -587,8 +643,9 @@ INSERT INTO points_claim_outbox(
     settled_at, extra_evidence
 )
 SELECT 'PROOF_SOLVED', n.task_id, n.node_id, n.version, $2, n.difficulty, $3,
-    COALESCE((SELECT jsonb_build_object('root_budget_difficulty', b.difficulty)
-              FROM points_root_budgets b WHERE b.task_id=n.task_id), '{}'::jsonb) ||
+    jsonb_strip_nulls(jsonb_build_object(
+        'root_budget_difficulty', points_frozen_difficulty(n.task_id)
+    )) ||
     jsonb_build_object(
         'parent_author', (SELECT contributor FROM nodes WHERE node_id=n.parent_node_id),
         'subtree_path', (SELECT jsonb_agg(jsonb_build_object(
@@ -606,7 +663,9 @@ ON CONFLICT ON CONSTRAINT points_outbox_event_identity DO NOTHING
 // The ownership tree alone determines child_count. A pure shared-edge
 // split has no owned child or proof leaf and earns no separate dividend.
 const ENQUEUE_MERGED_SPLITS: &str = r#"
-WITH RECURSIVE live AS (
+WITH RECURSIVE budget AS MATERIALIZED (
+    SELECT points_frozen_difficulty($1) AS difficulty
+), live AS (
     SELECT node_id, parent_node_id, status, difficulty, version,
            nullif(btrim(split_part(contributor, ':', 1)), '') AS member,
            count(*) OVER (PARTITION BY parent_node_id) AS siblings
@@ -643,7 +702,7 @@ SELECT 'DECOMP_ACCEPTED', $1, n.node_id, n.version, e.split_member_id, n.difficu
                'difficulty', n.difficulty, 'child_count', c.children)
        ), n.node_id, n.version, 3
 FROM tree n
-JOIN points_root_budgets b ON b.task_id=$1
+JOIN budget b ON b.difficulty IS NOT NULL
 JOIN points_decomposition_evidence e ON e.task_id=$1
     AND e.parent_node_id=n.node_id AND e.parent_version=n.version
 JOIN solved s ON s.ancestor=n.node_id

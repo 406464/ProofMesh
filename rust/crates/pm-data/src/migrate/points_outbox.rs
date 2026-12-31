@@ -70,6 +70,21 @@ pub(super) async fn verify(tx: &mut Transaction<'_, sqlx::Postgres>) -> Result<(
             "26123005: points_claim_outbox has incomplete columns".into(),
         ));
     }
+    let isolation_ok: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM schema_migrations WHERE version=26123080)
+             OR EXISTS (SELECT FROM information_schema.columns
+                        WHERE table_schema=current_schema() AND table_name='points_claim_outbox'
+                          AND column_name='parked_at' AND is_nullable='YES'
+                          AND data_type='timestamp with time zone')",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(execute_error)?;
+    if !isolation_ok {
+        return Err(MigrationError::Drift(
+            "26123080: invalid points_claim_outbox.parked_at".into(),
+        ));
+    }
     let constraints_ok: bool = sqlx::query_scalar(
         "SELECT
             EXISTS (

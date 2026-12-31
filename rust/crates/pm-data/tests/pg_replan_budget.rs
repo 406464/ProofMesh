@@ -172,7 +172,7 @@ async fn first_planner_split_preserves_the_root_budget_without_adding_a_payee() 
     .execute(pool.pool())
     .await
     .unwrap();
-    repo.commit_verified_proof(&CommitVerifiedProofRequest {
+    let direct_proof = CommitVerifiedProofRequest {
         node_id: "pilot".into(),
         agent_id: "bob:1".into(),
         member_key: "bob".into(),
@@ -181,9 +181,23 @@ async fn first_planner_split_preserves_the_root_budget_without_adding_a_payee() 
         proof_body: "by trivial".into(),
         now: 3.,
         ..Default::default()
-    })
-    .await
-    .unwrap();
+    };
+    // A planner may reset before the first event. Loss of the budget must
+    // not turn this proof back into an unbudgeted direct proof.
+    sqlx::query("DELETE FROM points_root_budgets WHERE task_id='pilot'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.commit_verified_proof(&direct_proof).await,
+        Err(DataError::Conflict(message)) if message.contains("frozen root budget missing")
+    ));
+    assert!(repo.next_points_claim().await.unwrap().is_none());
+    sqlx::query("INSERT INTO points_root_budgets(task_id,difficulty) VALUES ('pilot','normal')")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    repo.commit_verified_proof(&direct_proof).await.unwrap();
     let direct = repo.next_points_claim().await.unwrap().unwrap();
     assert_eq!(direct.payload["difficulty"], "hard");
     assert_eq!(
@@ -366,6 +380,38 @@ async fn recovery_cannot_publish_oversized_stored_or_rendered_source() {
             .unwrap();
         }
     }
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
+}
+
+#[tokio::test]
+async fn planner_rejects_ambiguous_budget_root_before_committing_the_new_version() {
+    let Some((pool, dsn, schema)) = fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone()).with_points_startup_mode("microservice");
+    sqlx::raw_sql(
+        "UPDATE points_subtree_policy SET enabled=true;
+         INSERT INTO nodes(task_id,node_id,statement,imports,status,difficulty)
+             VALUES ('t','other','True','[]','OPEN','hard');",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let err = apply(&repo, &plan("a", "x")).await.unwrap_err();
+    assert!(
+        matches!(err, DomainError::Conflict(ref m) if m == "Points split requires exactly one live task root"),
+        "{err:?}"
+    );
+    let clean: bool = sqlx::query_scalar(
+        "SELECT (SELECT version=1 AND replan_count=0 FROM nodes WHERE node_id='a')
+            AND NOT EXISTS (SELECT 1 FROM points_root_budgets)
+            AND NOT EXISTS (SELECT 1 FROM points_claim_outbox)",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(clean);
     pool.close().await;
     test_schema::drop(&dsn, &schema).await;
 }
