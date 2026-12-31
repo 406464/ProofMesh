@@ -24,6 +24,24 @@
 
 当前只支持整题合并。多分支将 `reduction_bps` 暂记为 10000，单分支记为 0。该值未按真实归约工作量计量。Points #9 的 20% 预留、归约定价及人工裁决规则均需维护者确认，不能用于生产计分。
 
+## 迁移 26123079 的退版门禁
+
+**即使子树结算从未开启、队列已排空且没有任何 v3 事件，迁移后也不能直接换回旧 Host。** [迁移 26123079](../proofmesh/schema/sql/migrations/26123079-points-confirmed-risk.sql) 会无条件把 `points_claim_outbox` 的五列唯一约束替换为包含 `event_phase` 的六列约束。开关只控制事件生成。旧版 `86e1540a` 的五列 `ON CONFLICT` 在新结构上找不到匹配约束，PostgreSQL 报 `42P10`。
+
+退版前保持停写、停止消费者，使用**拟退回版本**的 `pm-host --check-migrations` 检查目标库与目标 schema。该命令先核对完整迁移账本。旧版遇到升级库会以 `schema ledger does not match this release` 退出，状态码为 2。任何非零结果都要中止切换。裸启动只核对该版本认识的迁移，旧版即使返回 `/api/health` 200 也可能无法写队列。
+
+按 [停服与恢复操作单](host-rollback.md) 先保留升级后的现场，核对升级后写入与外部签收，再把迁移前同一时间点的配套快照恢复到**独立空库**。对恢复库重新执行旧版预检并核对清单。仅在预检返回 0、旧版可以启动、隔离重放无重复且新请求能入队并签收后，才可申请恢复服务。不得删除迁移记录、改约束、单端切换开关或用升级后才生成的发布备份替代旧快照。
+
+### 重现实验
+
+使用独立的旧版和候选版源码及 Cargo 构建目录，各执行 `cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host`。旧版使用 `86e1540a`。准备 Python 3.11+、psycopg 3 和包含 `initdb`、`pg_ctl`、`postgres` 的 PostgreSQL 16 工具目录。以可创建临时目录的普通用户运行以下命令。
+
+```sh
+python scripts/check_points_rollback.py --pg-bin "$PG16_BIN" --old-host "$OLD_HOST" --candidate-host "$NEW_HOST"
+```
+
+脚本只在本机回环地址新建临时集群，不接收已有数据库地址。通过真实 Host 的 MCP 接口建题、认领、拆分及重放，使用模拟验证后端和本机积分应答桩。停掉旧进程后用 PostgreSQL 数据库模板保存本轮快照，另用升级副本验证裸启动健康检查的局限，再用迁移前快照新建恢复库。升级库上的旧预检必须拒绝且所有业务表与序列内容不变。恢复库重放旧拆分和提交新拆分后，应保留原事件编号及签收时间、共 2 笔已签收的 v2 事件、0 笔待投递。该实验不覆盖真实积分账本、Lean 核验或生产备份恢复。
+
 ## 隔离试验及回退
 
 - 只在全新隔离库、独立积分账本执行，核对 Host 迁移 26123078、26123079 和支持按版本结算及区分撤回原因的积分服务迁移，先停所有写入和消费者。两边开关默认关闭。在各自测试库分别执行 `UPDATE points_subtree_policy SET enabled=true WHERE singleton` 和 `UPDATE pm_points.policy_settings SET subtree_enabled=true WHERE singleton`，确认各修改一行。核对两端开关后只启动同版生产者与兼容的积分服务。
