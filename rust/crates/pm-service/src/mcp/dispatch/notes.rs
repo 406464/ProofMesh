@@ -80,26 +80,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         // `SELECT_TASK_NOTES` orders `ORDER BY note_id ASC`, so `.last()` carries the cursor.
         let latest_note_id = notes.last().map(|n| n.note_id).unwrap_or(after_note_id);
         let rows: Vec<Value> = notes
-            .into_iter()
-            .map(|note| {
-                let content = crate::workbench::spotlight_note_content(
-                    &note.content,
-                    &note.authority,
-                    &note.kind,
-                    &delimiter,
-                );
-                json!({
-                    "note_id": note.note_id,
-                    "task_id": note.task_id,
-                    "node_id": note.node_id,
-                    "author_member": note.author_member,
-                    "author_role": note.author_role,
-                    "kind": note.kind,
-                    "authority": note.authority,
-                    "content": content,
-                    "created_at": note.created_at,
-                })
-            })
+            .iter()
+            .map(|note| super::super::spotlight::note_payload(note, &delimiter))
             .collect();
         Ok(json!({
             "task_id": task_id,
