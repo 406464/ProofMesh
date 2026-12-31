@@ -64,11 +64,9 @@ fn v4_deliveries_share_frozen_statement_contract() {
             json!({}),
             json!({"frozen_statement": " ", "statement": "True"}),
         ] {
-            assert!(
-                assemble("w-1", kind, &missing, &delivery.to_string())
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(assemble("w-1", kind, &missing, &delivery.to_string())
+                .unwrap()
+                .is_none());
         }
     }
 }
