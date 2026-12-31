@@ -406,7 +406,7 @@ impl SettingsControlService for StubSettings {
 
     async fn list_settings(
         &self,
-    ) -> Result<BTreeMap<String, crate::service::AdminSetting>, DomainError> {
+    ) -> Result<BTreeMap<String, pm_domain::AdminSetting>, DomainError> {
         Ok(BTreeMap::new())
     }
 
@@ -415,16 +415,16 @@ impl SettingsControlService for StubSettings {
         _name: &str,
         _expected: i64,
         _value: &Value,
-    ) -> Result<crate::service::AdminSetting, DomainError> {
+    ) -> Result<pm_domain::AdminSetting, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
 }
 
 #[tokio::test]
 async fn health_and_admin_model_tiers_emit_etag_answer_304_and_isolate_auth() {
-    let settings = Arc::new(StubSettings);
+    let settings: Arc<dyn SettingsControlService> = Arc::new(StubSettings);
     let mut state = full_wired_state(&RouteGroup::ALL);
-    state = state.with_settings_service(settings);
+    state = state.with_settings_service(Some(settings));
     let app = build_router(state);
 
     // 1. GET /api/health: 200 -> 304 for same member; 401 for anonymous; 200 + new ETag on switch.
