@@ -225,11 +225,12 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "manage_lease" => (
-            "Renew or inspect a node lease (renew/status with node_id), or list active leases (list). For an acknowledged final proof use release_after_submit with job_id when can_release_after_submit is true. This frees capacity and keeps the node locked. When enabled, request_preemption and execute_preemption require node_id and the same Prover agent. Supply current model_id and harness on both calls. Both check claim_node eligibility (omitted model uses U). Execute within [grace_until, claim_until] to start the new lease with the supplied attribution and budgets.",
+            "Renew or inspect a node lease (renew/status with node_id), or list active leases (list). Before submission, release with node_id preserves the current checkpoint. Pass the claimed lease_epoch to guard against stale calls. Optional agent_id and version, no submission_id or content. For an acknowledged final proof use release_after_submit with job_id when can_release_after_submit is true. This frees capacity and keeps the node locked. When enabled, request_preemption and execute_preemption require node_id and the same Prover agent. Supply current model_id and harness on both calls. Both check claim_node eligibility (omitted model uses U). Execute within [grace_until, claim_until] to start the new lease with the supplied attribution and budgets.",
             &["action"],
             json!({
-                "action":{"type":"string","enum":["renew","status","list","release_after_submit","request_preemption","execute_preemption"]},
+                "action":{"type":"string","enum":["renew","status","list","release","release_after_submit","request_preemption","execute_preemption"]},
                 "job_id":nonempty(),
+                "version":epoch(),
                 "node_id":nonempty(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "lease_ttl_seconds":lease_duration(), "member_id":nonempty(),
                 "available_minutes":{"type":"integer","minimum":1,"maximum":10080},
@@ -252,7 +253,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "get_verification_job" => (
-            "Read verification status. Pass job_id alone to read a job by ID (pending jobs may be polled and settled), or pass operation, node_id, lease_epoch and submission_id (optional agent_id matching the original submission, never with job_id) for a strictly read-only query by original submission key without resending the proof. operation is the internal stored operation name, not the tool/mode label: submit_proof(mode='final' or omitted/default) -> submit_proof; submit_proof(mode='draft') -> verify_draft; decompose_node(mode='refinement') -> submit_refinement; decompose_node(mode='skeleton') -> submit_skeleton. Lookup status is one of not_found, queued, running, succeeded, failed; succeeded returns child_node_ids created by that request and job_id when a job row exists. queued only means Host has not recorded an external request ID yet (external execution may already have started; aborted reservations can later read not_found). Judge outcome by top-level status and child_node_ids; result is only the matching receipt or job evidence payload.",
+            "Read verification status. Pass job_id alone to read a job by ID (pending jobs may be polled and settled). This returns status QUEUED/DONE, pending, elapsed_ms since Host enqueue, and phase queued/running/succeeded/failed. Only a live remote_state=leased indicates running (including confirmation stages). A null remote_state while pending means no observation. Result metrics queue_wait_ms, compile_ms, peak_rss_mb, memory_limit_mb and memory_signal (MEMORY_LIMIT/OOM_NEAR_LIMIT) may be null. Alternatively pass operation, node_id, lease_epoch and submission_id (optional agent_id matching the original submission, never with job_id) for a strictly read-only query by original submission key without resending the proof. operation is the internal stored operation name, not the tool/mode label: submit_proof(mode='final' or omitted/default) -> submit_proof; submit_proof(mode='draft') -> verify_draft; decompose_node(mode='refinement') -> submit_refinement; decompose_node(mode='skeleton') -> submit_skeleton. Submission-key lookup status is one of not_found, queued, running, succeeded, failed; succeeded returns child_node_ids created by that request and job_id when a job row exists. queued only means Host has not recorded an external request ID yet (external execution may already have started; aborted reservations can later read not_found). Judge outcome by top-level status and child_node_ids; result is only the matching receipt or job evidence payload.",
             &[],
             json!({
                 "job_id":nonempty(),
@@ -292,7 +293,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             )
         }
         "save_checkpoint" => (
-            "Save work on a leased node and optionally release it. Any nonblank save, even a note alone, replaces the entire previous checkpoint. Include code you want to keep (checkpoint/code or partial_code and helpers). To release without changing the checkpoint, set release=true and omit all content fields.",
+            "Save work on a leased node and optionally release it. Supply lease_epoch and submission_id together for idempotent retries or omit both, even for release=true. Any nonblank save, even a note alone, replaces the entire previous checkpoint. Include code you want to keep (checkpoint/code or partial_code and helpers). To release without changing the checkpoint, set release=true and omit all content fields, or use manage_lease(action='release', node_id, lease_epoch).",
             &["node_id"],
             json!({
                 "node_id":nonempty(), "agent_id":nonempty(),

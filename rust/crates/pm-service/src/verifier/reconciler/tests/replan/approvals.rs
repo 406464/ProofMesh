@@ -170,3 +170,31 @@ async fn replan_approval_requires_a_valid_status_in_the_current_scope() {
     assert_ne!(changed, id);
     assert_eq!(queue.jobs.lock().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn replan_inline_and_job_replays_separate_lean_diagnostics() {
+    for input in [approval(), execute(100.0)] {
+        let repo = MemRepo::default();
+        repo.0.lock().unwrap().leaf = Some(sample_leaf());
+        let queue = Arc::new(Queue::default());
+        let bridge =
+            ExternalVerifierBridge::new(repo, queue.clone()).with_glue_inline_wait(Duration::ZERO);
+        let id = pending(bridge.verify_replan_glue(input.clone()).await.unwrap());
+        let mut result = formal_result(false);
+        let TrustedJobStatus::Completed { receipt_json, .. } = &mut result else {
+            unreachable!()
+        };
+        let error = "Proof.lean:2600:4: error: unsolved goals";
+        receipt_json["detail"] = json!(format!("warning: unused\n{error}"));
+        queue.finish(&id, result);
+        let ReplanGlueVerifyOutcome::Rejected(value) =
+            bridge.verify_replan_glue(input).await.unwrap()
+        else {
+            panic!("expected glue rejection");
+        };
+        assert_eq!(value["errors"], json!([error]));
+        assert_eq!(value["diagnostic"], error);
+        assert_eq!(value["lean_error_digest"], error);
+        assert_eq!(value["warning_count"], 1);
+    }
+}

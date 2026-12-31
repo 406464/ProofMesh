@@ -77,7 +77,7 @@ async fn decomposition_rejects_broken_glue_with_diagnostics_without_committing()
             receipt_json: json!({
                 "outcome": "failed",
                 "trusted": true,
-                "detail": "Target.lean:5:2: error: type mismatch"
+                "detail": "Target.lean:1:0: warning: unused\nTarget.lean:5:2: error: type mismatch"
             }),
         }),
     );
@@ -95,7 +95,11 @@ async fn decomposition_rejects_broken_glue_with_diagnostics_without_committing()
         .as_str()
         .unwrap()
         .contains("type mismatch"));
-    assert_eq!(payload["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        payload["errors"],
+        json!(["Target.lean:5:2: error: type mismatch"])
+    );
+    assert_eq!(payload["warning_count"], 1);
     // Node must remain LEASED and uncommitted.
     assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
     assert_eq!(

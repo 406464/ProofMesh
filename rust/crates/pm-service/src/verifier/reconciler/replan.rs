@@ -364,16 +364,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         verifier_req.request_id
                     )));
                 }
-                let detail = receipt_json
-                    .get("detail")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let errors = if detail.is_empty() {
-                    json!(["glue verification failed"])
-                } else {
-                    json!([detail])
-                };
+                let fields = super::diagnostics::Diagnostics::from_detail(
+                    false,
+                    receipt_json.get("detail").and_then(|v| v.as_str()),
+                );
                 Ok(ReplanGlueVerifyOutcome::Rejected(json!({
                     "ok": false,
                     "verified": false,
@@ -385,8 +379,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "error_code": "COMPILE_ERROR",
                     "retryable": false,
                     "error": "glue verification failed",
-                    "errors": errors,
-                    "diagnostic": detail,
+                    "errors": fields.errors,
+                    "warning_count": fields.warning_count,
+                    "diagnostic": fields.diagnostic,
+                    "lean_error_digest": fields.digest,
                     "verifiable_fact": "Lean rejected the replan glue proof",
                 })))
             }

@@ -57,6 +57,7 @@ async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
                 "request": draft_req,
                 "attempts": 1,
                 "signed": null,
+                "metrics": {"compile_ms": 170, "queue_wait_ms": 21},
                 "draft_result": {
                     "outcome": "failed",
                     "failure_class": "proof_rejected",
@@ -135,8 +136,14 @@ async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
             state: "queued".into()
         }
     );
+    let (verdict, metrics) = client
+        .observe_trusted_status(&draft_req, false)
+        .await
+        .unwrap();
+    assert_eq!(metrics.compile_ms, Some(170));
+    assert_eq!(metrics.queue_wait_ms, Some(21));
     assert_eq!(
-        client.poll_trusted_status(&draft_req).await.unwrap(),
+        verdict,
         TrustedJobStatus::DraftCompleted {
             outcome: "failed".into(),
             failure_class: Some("proof_rejected".into()),

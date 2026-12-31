@@ -2,6 +2,7 @@
 //! external unified `ProofMesh-Verifier` (`pm-verifier-server`).
 
 mod http;
+mod metrics;
 mod plans;
 mod receipts;
 mod runner;
@@ -235,6 +236,21 @@ pub trait ExternalVerifierApi: Send + Sync {
         self.poll_trusted_status(request).await
     }
 
+    /// Fetch one status with observational metrics kept separate from the verdict.
+    async fn observe_trusted_status(
+        &self,
+        request: &VerifierRequestEnvelope,
+        preserve_plan_on_missing: bool,
+    ) -> Result<(TrustedJobStatus, pm_domain::VerificationMetrics), DomainError> {
+        let status = if preserve_plan_on_missing {
+            self.probe_trusted_status(request).await?
+        } else {
+            self.poll_trusted_status(request).await?
+        };
+        let metrics = metrics::observations(&status, &Value::Null);
+        Ok((status, metrics))
+    }
+
     /// Mirror pm-verifier-contract::lean::valid_signature_sizes before reservation.
     /// Drafts, module targets and multi-declaration jobs retain the smaller cap.
     fn preflight_lean_payload(&self, payload: &VerifierLeanPayload) -> Result<(), DomainError> {
@@ -358,7 +374,7 @@ pub(crate) fn extract_peak_rss_mb_from_map(map: &serde_json::Map<String, Value>)
             map.get("peak_rss_kb")
                 .and_then(Value::as_u64)
                 .filter(|&kb| kb > 0)
-                .map(|kb| ((kb as f64 / 1024.0) * 100.0).round() / 100.0)
+                .map(|kb| kb as f64 / 1024.0)
         })
 }
 

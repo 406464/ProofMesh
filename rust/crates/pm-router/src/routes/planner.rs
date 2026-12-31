@@ -25,13 +25,15 @@ use crate::AppState;
 
 const MAX_PLANNER_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-fn require_planner_service(state: &AppState) -> Result<&dyn PlannerControlService, ApiError> {
+pub(super) fn require_planner_service(
+    state: &AppState,
+) -> Result<&dyn PlannerControlService, ApiError> {
     state
         .planner()
         .ok_or_else(|| ApiError::service_unavailable("planner_service_not_wired"))
 }
 
-fn check_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
+pub(super) fn check_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     let media_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -45,7 +47,10 @@ fn check_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn reject_unknown_keys(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), ApiError> {
+pub(super) fn reject_unknown_keys(
+    map: &Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), ApiError> {
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(ApiError::bad_request(format!("unexpected argument: {key}")));
@@ -61,7 +66,10 @@ fn required_string(map: &Map<String, Value>, key: &str) -> Result<String, ApiErr
         .ok_or_else(|| ApiError::bad_request(format!("{key} must be a string")))
 }
 
-fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, ApiError> {
+pub(super) fn optional_string(
+    map: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, ApiError> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
