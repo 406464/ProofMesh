@@ -48,7 +48,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "initialize" => {
                 initialize::reply(session, rpc_id, &params, session.reward_mode().await)
             }
-            "ping" => rpc_ok(rpc_id, json!({})),
+            "ping" => {
+                if let (Some(member), Some(pat)) = (&session.auth.member_id, &session.auth.pat_id) {
+                    self.config.presence.record_pat_ping(member, pat, now);
+                }
+                rpc_ok(rpc_id, json!({}))
+            }
             "tools/list" => {
                 self.touch_mcp_presence(session, "tools/list", None, now)
                     .await;
