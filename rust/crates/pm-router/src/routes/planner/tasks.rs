@@ -76,10 +76,9 @@ pub(super) async fn handle_create_task_inner(state: AppState, request: Request) 
         Ok(auth) => auth,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    let actor = match auth.to_planner_actor() {
-        Ok(actor) => actor,
-        Err(err) => return ApiError::from(err).into_response(),
-    };
+    if let Err(err) = auth.to_planner_actor() {
+        return ApiError::from(err).into_response();
+    }
 
     let map = match read_buffered_object(request).await {
         Ok(map) => map,
@@ -94,7 +93,7 @@ pub(super) async fn handle_create_task_inner(state: AppState, request: Request) 
         Err(err) => return err.into_response(),
     };
 
-    match planner.create_task(&actor, input).await {
+    match planner.create_authenticated_task(&auth, input).await {
         Ok(created) => {
             // Mirror `proofmesh/service.py::create_task` which returns `get_task_overview(task_id)`.
             let payload = match state

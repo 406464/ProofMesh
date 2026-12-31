@@ -329,6 +329,7 @@ fn member_auth(member: &str, role: &str) -> AuthContext {
         instance_enabled: None,
         agent_id: None,
         via_pat: false,
+        task_credential: None,
     }
 }
 
@@ -341,6 +342,7 @@ fn host_token_auth() -> AuthContext {
         instance_enabled: None,
         agent_id: None,
         via_pat: false,
+        task_credential: None,
     }
 }
 

@@ -43,6 +43,8 @@ pub struct AuthContext {
     pub instance_enabled: Option<bool>,
     pub agent_id: Option<String>,
     pub via_pat: bool,
+    /// Database-bound Planner/Admin identities only. No bearer value.
+    pub task_credential: Option<pm_domain::TaskCredential>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

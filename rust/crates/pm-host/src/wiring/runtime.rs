@@ -341,6 +341,7 @@ async fn build_with_github(
 
             let mut planner_tools =
                 RepositoryPlannerTools::new(repositories.clone(), &config.backend)
+                    .with_planner_startup(config.planner_can_create_tasks)
                     .with_admission_policy(config.task_admission)
                     .with_workbench(registry.workbench.clone())
                     .with_leaderboard_context(

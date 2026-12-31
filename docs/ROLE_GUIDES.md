@@ -23,7 +23,7 @@
 `pm-host` 不在进程内执行 Lean 编译：配置来自环境变量（完整清单见[Host 配置参考](HOST_CONFIG_REFERENCE.md)），CLI 仅支持 `--migrate`、`--check-migrations` 等运维子命令。
 
 - **只验控制面与研究台流程（零 Lean 依赖）**：直接用原生工具 `local-up`（[本地一键跑通](LOCAL_QUICKSTART.md)），一条命令在临时 PostgreSQL 16 schema 上完成迁移、启动 `pm-host` 并跑通闭环。
-- **选择建题样例**。下方第 4 步的算术题仅用于 `mock` 控制面演练。切换到真实 Lean 验证器后，具名 Planner 请改用 `module_name="Conjectures.Demo.Solo"`、`frozen_statement="∀ a b : Nat, a * b = b * a"` 和 `imports=["Init"]`。建题时系统会检查命题是否良构，并拒绝自动探针可直接证明的题。
+- **选择建题样例**。下方第 4 步的算术题仅用于 `mock` 控制面演练。切换到真实 Lean 验证器后，具名 Planner 请改用 `module_name="Conjectures.Demo.Solo"`、`frozen_statement="∀ a b : Nat, a * b = b * a"` 和 `imports=["Init"]`。良构性与自动证明策略默认关闭。各项设为 `observe` 时仅记录，设为 `enforce` 时才依据该项结果决定是否允许建题。非空共享前奏始终需要良构检查。
 - **手工启动本地单机控制面**（需实际 Lean 编译时请另行启动独立 `ProofMesh-Verifier` 并配置 `PM_VERIFY_*`；纯控制面演练可设 `PROOFMESH_RUST_BACKEND=mock`）：
 
 ```text

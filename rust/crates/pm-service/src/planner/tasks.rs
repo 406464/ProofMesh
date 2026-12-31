@@ -46,6 +46,36 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
     where
         R: RuntimeSettingsRepository,
     {
+        self.create_task_inner(actor, None, input).await
+    }
+
+    pub async fn create_authenticated_task(
+        &self,
+        auth: &crate::auth::AuthContext,
+        input: CreateTaskInput,
+    ) -> Result<TaskPolicyMetadata, DomainError>
+    where
+        R: RuntimeSettingsRepository,
+    {
+        let actor = auth.to_planner_actor()?;
+        if auth.via_pat && auth.task_credential.is_none() {
+            return Err(DomainError::Forbidden(
+                "missing task creation authority".into(),
+            ));
+        }
+        self.create_task_inner(&actor, auth.task_credential.as_ref(), input)
+            .await
+    }
+
+    async fn create_task_inner(
+        &self,
+        actor: &PlannerActor,
+        credential: Option<&TaskCredential>,
+        input: CreateTaskInput,
+    ) -> Result<TaskPolicyMetadata, DomainError>
+    where
+        R: RuntimeSettingsRepository,
+    {
         if !matches!(actor.role.as_str(), "planner" | "admin") {
             return Err(DomainError::Forbidden("planner role required".into()));
         }
@@ -161,7 +191,17 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 ));
             }
         }
-        let created = self.repo.create_root_task(&params).await?;
+        let created = self
+            .repo
+            .create_root_task_authorized(
+                &params,
+                TaskCreateAuthority {
+                    actor,
+                    credential,
+                    planner_startup: self.planner_can_create_tasks,
+                },
+            )
+            .await?;
         checks.observe(
             self.external_verifier.clone(),
             params,

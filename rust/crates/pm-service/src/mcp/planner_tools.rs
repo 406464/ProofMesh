@@ -51,6 +51,7 @@ pub struct RepositoryPlannerTools<R> {
     leaderboard: crate::live::LeaderboardContext,
     verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
     admission: crate::planner::AdmissionPolicy,
+    planner_startup: Option<bool>,
     external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
 
@@ -63,6 +64,7 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
             leaderboard: crate::live::LeaderboardContext::default(),
             verifier_pool: None,
             admission: Default::default(),
+            planner_startup: None,
             external_verifier: None,
         }
     }
@@ -85,11 +87,6 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
         verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
     ) -> Self {
         self.verifier_pool = verifier_pool;
-        self
-    }
-
-    pub fn with_admission_policy(mut self, policy: crate::planner::AdmissionPolicy) -> Self {
-        self.admission = policy;
         self
     }
 
@@ -474,9 +471,12 @@ where
                 Ok(json!(
                     crate::planner::PlannerWriteService::new(self.repo.clone())
                         .with_admission_policy(self.admission)
-                        .with_planner_can_create_tasks(session.planner_can_create_tasks)
+                        .with_planner_can_create_tasks(
+                            self.planner_startup
+                                .unwrap_or(session.planner_can_create_tasks)
+                        )
                         .with_external_verifier_opt(self.external_verifier.clone())
-                        .create_task(&actor(session), input)
+                        .create_authenticated_task(&session.auth, input)
                         .await?
                 ))
             }

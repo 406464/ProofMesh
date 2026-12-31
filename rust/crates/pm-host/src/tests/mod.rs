@@ -8,6 +8,7 @@ mod model_tiers_pg;
 mod multi_merge_pg;
 mod presence_pg;
 mod proof_tree_pages;
+mod task_creation_pg;
 mod task_http;
 mod tier_reload_pg;
 mod verifiers_admin_pg;
@@ -149,6 +150,7 @@ fn prover_auth() -> AuthContext {
         instance_enabled: None,
         agent_id: None,
         via_pat: false,
+        task_credential: None,
     }
 }
 

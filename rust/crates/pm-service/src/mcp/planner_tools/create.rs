@@ -1,5 +1,17 @@
 use super::*;
 
+impl<R> RepositoryPlannerTools<R> {
+    pub fn with_planner_startup(mut self, allowed: bool) -> Self {
+        self.planner_startup = Some(allowed);
+        self
+    }
+
+    pub fn with_admission_policy(mut self, policy: crate::planner::AdmissionPolicy) -> Self {
+        self.admission = policy;
+        self
+    }
+}
+
 pub(super) fn input(args: &Value, backend: &str) -> Result<CreateTaskInput, DomainError> {
     if [
         "parent_task_id",
