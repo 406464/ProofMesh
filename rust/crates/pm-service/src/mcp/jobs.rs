@@ -216,12 +216,15 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Val
             let error_code = if ok {
                 Value::Null
             } else {
-                // Replan stores more specific Host/queue failures than the
-                // legacy execution classes can express. Keep old rows readable.
+                // Preserve specific Host failures that the legacy execution
+                // class mapping would otherwise misreport as a compile error.
                 let code = map
                     .get("error_code")
                     .and_then(Value::as_str)
-                    .filter(|_| pm_domain::is_replan_verification_job(&job.operation))
+                    .filter(|code| {
+                        pm_domain::is_replan_verification_job(&job.operation)
+                            || (job.operation == "verify_refutation" && *code == "CORRUPT_PAYLOAD")
+                    })
                     .unwrap_or_else(|| {
                         crate::verifier::verification_error_code(
                             map.get("execution_class").and_then(Value::as_str),

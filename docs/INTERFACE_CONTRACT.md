@@ -312,6 +312,7 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
 
 持有活动租约的 Prover 可调用 `submit_proof(mode="refutation", node_id=..., lease_epoch=..., submission_id=..., proof_body=...)`。
 HTTP 客户端向 `POST /api/verification-jobs` 传 `operation="verify_refutation"` 并省略 `mode`。
+MCP 不会从 HTTP 的 `operation` 推断反证模式。若带有 `operation="verify_refutation"` 却未指定 `mode="refutation"`，MCP 在入队前拒绝请求。
 两者仅另接受同一提交者的 `agent_id`。反证必须显式指定租约代次和提交键，正文只能是完整的 `by` 证明。
 例如冻结目标为 `∀ n : Nat, n + 1 ≤ 2 * n` 时，可提交以下 JSON 中的证明体。
 
@@ -337,6 +338,7 @@ Host 将原声明的全部绑定变量放在否定内部，上游依赖作为外
 普通状态响应、提交键查回和 HTTP 查询都不附带源码。反证受信通过后，获准读取该作业的调用者可以显式调用
 `get_verification_job(job_id=..., include_refutation_source=true)`。实例凭据需同时匹配成员和实例，普通成员和管理员沿用原作业访问权限。
 该调用不轮询验证器，也不从当前节点重新拼装。未通过、未完成、摘要不符或原件不可用时不会返回源码。
+若结算时发现冻结载荷损坏或原件摘要不匹配，按作业编号和按提交键查询均返回 `error_code="CORRUPT_PAYLOAD"`。
 控制台或脚本可以这样从解析后的工具返回值 `job` 复核原件，保留换行与 UTF-8 字节。
 
 ```python

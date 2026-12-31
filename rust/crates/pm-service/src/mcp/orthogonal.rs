@@ -106,6 +106,14 @@ pub(super) fn resolve<'a>(
                     ));
                 }
             };
+            // An HTTP refutation must not silently take the default final path.
+            if target != "verify_refutation"
+                && args.get("operation").and_then(Value::as_str) == Some("verify_refutation")
+            {
+                return Err(DomainError::BadRequest(
+                    "use mode='refutation' for MCP submit_proof".into(),
+                ));
+            }
             Ok(ResolvedTool {
                 target,
                 args: strip_key(args, "mode"),

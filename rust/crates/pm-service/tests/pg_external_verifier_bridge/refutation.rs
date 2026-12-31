@@ -268,7 +268,8 @@ async fn refutation_rejects_a_mismatched_request_id_before_polling() {
 #[tokio::test]
 async fn refutation_rejects_source_mismatch_before_settling_even_with_a_trusted_pass() {
     let Some(r) = rig().await else { return };
-    let job = submit(&r, setup(&r).await).await;
+    let args = setup(&r).await;
+    let job = submit(&r, args.clone()).await;
     sqlx::query(
         "UPDATE external_verification_jobs SET payload_json = jsonb_set(
                   payload_json::jsonb, '{lean_source}', to_jsonb('different'::text))::text
@@ -282,9 +283,23 @@ async fn refutation_rejects_source_mismatch_before_settling_even_with_a_trusted_
     let done = poll(&r, &job).await;
     assert_eq!(done["result"]["ok"], false);
     assert!(done["result"]["refutation"].is_null());
+    let ada = prover_session("Ada", "1");
+    let service = r.mcp_service();
+    let key = json!({
+        "operation": "verify_refutation", "agent_id": "Ada:1", "node_id": "n",
+        "lease_epoch": args["lease_epoch"], "submission_id": args["submission_id"],
+    });
+    for lookup in [json!({"job_id": job["job_id"]}), key] {
+        let read = assert_tool_ok_json(
+            &mcp_call_tool(&service, &ada, "get_verification_job", lookup, T0 + 4.).await,
+        );
+        assert_eq!(read["result"]["error_code"], "CORRUPT_PAYLOAD");
+        assert_eq!(read["result"]["compiler_checked"], false);
+        assert!(read.get("refutation_source").is_none());
+    }
+    assert_eq!(done["result"]["error_code"], "CORRUPT_PAYLOAD");
     assert!(
-        assert_tool_error_text(&evidence(&r, &prover_session("Ada", "1"), &job).await)
-            .contains("no verified refutation")
+        assert_tool_error_text(&evidence(&r, &ada, &job).await).contains("no verified refutation")
     );
     r.finish().await;
 }
@@ -305,6 +320,23 @@ async fn refutation_http_shares_the_mcp_key_and_requires_the_full_frozen_context
         Err(DomainError::ServiceUnavailable(_))
     ));
     let service = r.mcp_service();
+    // An HTTP refutation sent to MCP must never fall back to a final proof
+    // or a draft, even when the MCP discriminator is omitted or null.
+    for mode in [
+        None,
+        Some(Value::Null),
+        Some(json!("final")),
+        Some(json!("draft")),
+    ] {
+        let mut wrong = http.clone();
+        if let Some(mode) = mode {
+            wrong["mode"] = mode;
+        }
+        let reply = mcp_call_tool(&service, &ada, "submit_proof", wrong, T0 + 1.).await;
+        assert_eq!(r.api.enqueue_count(), 0);
+        assert!(assert_tool_error_text(&reply).contains("mode"));
+    }
+    assert_eq!(r.verify_attempts_used("n").await, 0);
     sqlx::query(r#"UPDATE nodes SET depends_on = '["missing"]' WHERE node_id = 'n'"#)
         .execute(r.pool.pool())
         .await
