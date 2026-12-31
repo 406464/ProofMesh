@@ -114,11 +114,26 @@ async fn refutation_is_strict_replayable_private_evidence_without_proof_credit()
         .await
         .is_err());
     assert_eq!(r.api.poll_calls.load(Ordering::SeqCst), 0);
-    r.api.set_completed("passed", true, None);
+    *r.api.poll_result.lock().unwrap() = TrustedJobStatus::Completed {
+        outcome: "passed".into(),
+        trusted: true,
+        verified: true,
+        failure_class: None,
+        receipt_json: json!({
+            "worker_id": "w-test-1", "queue_wait_ms": 21, "compile_ms": 45,
+            "peak_rss_kb": 4096, "memory_limit_mb": 1024,
+        }),
+    };
     let (done, concurrent) = tokio::join!(poll(&r, &job), poll(&r, &job));
     assert_eq!(done, concurrent);
     assert_eq!(done["pending"], false);
+    assert_eq!(done["phase"], "succeeded");
+    assert!(done["elapsed_ms"].is_u64());
     let result = &done["result"];
+    assert_eq!(result["queue_wait_ms"], 21);
+    assert_eq!(result["compile_ms"], 45);
+    assert_eq!(result["peak_rss_mb"], 4.0);
+    assert_eq!(result["memory_limit_mb"], 1024.0);
     assert_eq!(result["verified"], false);
     assert_eq!(result["trusted"], true);
     assert_eq!(result["ok"], true);

@@ -32,9 +32,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     pub(super) async fn read_refutation_evidence(
         &self,
         job: &PublicVerificationJobRecord,
+        now: f64,
     ) -> Result<Value, NativeToolError> {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let mut response = verification_job_payload(job);
+        let mut response = verification_job_payload(job, now);
         let result = &response["result"];
         let unavailable =
             || DomainError::Conflict("no verified refutation source available for this job".into());

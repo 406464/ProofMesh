@@ -308,6 +308,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "renew_lease" => self.handle_renew_lease(session, args, clock).await,
             "get_lease_status" => self.handle_get_lease_status(session, args, now).await,
             "list_open_nodes" => self.handle_list_open_nodes(session, args, now).await,
+            "release_lease" => self.handle_release_lease(session, args, clock).await,
             "release_after_submit" => self.handle_release_after_submit(session, args, now).await,
             "list_active_leases" => self.handle_list_active_leases(session, args, now).await,
             "save_checkpoint" => self.handle_save_checkpoint(session, args, clock).await,

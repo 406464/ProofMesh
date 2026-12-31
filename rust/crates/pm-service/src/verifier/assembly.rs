@@ -287,6 +287,39 @@ pub(super) fn normalize_statement(raw: &str, label: &str) -> Result<String, Doma
     Ok(trimmed.to_owned())
 }
 
+// Keep the authoritative statement lookup identical for v4 leaf and glue deliveries.
+// In particular, a present but empty frozen_statement does not fall back to statement.
+fn authoritative_v4_statement(work_spec: &Value) -> Option<&str> {
+    work_spec
+        .get("frozen_statement")
+        .or_else(|| work_spec.get("statement"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+// The optional delivery echo is checked against the normalized authoritative statement.
+fn check_v4_statement(
+    authoritative_raw: &str,
+    fields: &serde_json::Map<String, Value>,
+) -> Result<String, DomainError> {
+    let authoritative_stmt = normalize_statement(authoritative_raw, "work spec statement")?;
+    if let Some(claimed_raw) = fields
+        .get("frozen_statement")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let claimed = normalize_statement(claimed_raw, "delivery frozen_statement")?;
+        if claimed != authoritative_stmt {
+            return Err(DomainError::BadRequest(
+                "delivery frozen_statement does not match work spec".into(),
+            ));
+        }
+    }
+    Ok(authoritative_stmt)
+}
+
 /// Downgrades global `@[simp]` to `@[local simp]` inside isolated sub-lemma
 /// blocks, matching `proofmesh/guard.py::normalize_sublemma_hygiene`.
 pub fn normalize_sublemma_hygiene(code: &str) -> String {

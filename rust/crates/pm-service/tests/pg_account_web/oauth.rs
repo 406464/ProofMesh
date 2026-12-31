@@ -89,3 +89,53 @@ async fn pkce_expiry_and_current_membership() {
     assert_eq!(flow.session(&token, 703.).await.unwrap(), None);
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn stale_callback_leaves_latest_login_valid_and_relogin_keeps_one_member() {
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
+    let flow = flow_for(repo, 42, "octo", vec![]);
+    let challenge = |url: &str| {
+        Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .find_map(|(k, v)| (k == "code_challenge").then(|| v.into_owned()))
+            .unwrap()
+    };
+    let next = "/projects";
+    let (first, first_url) = flow.start("/", 1000.).await.unwrap();
+    let (latest, latest_url) = flow.start(next, 1001.).await.unwrap();
+    let first_code = challenge(&first_url);
+    let latest_code = challenge(&latest_url);
+    assert!(first != latest);
+    assert!(first_code != latest_code);
+
+    // An older tab returns after the newer login has replaced the browser cookie.
+    assert!(matches!(
+        flow.finish(&first, &latest, &first_code, 1002.).await,
+        Err(DomainError::Forbidden(_))
+    ));
+    assert_eq!(member_count(&pool).await, 0);
+
+    // The latest attempt is still valid at age 599 seconds.
+    let (token, path) = flow
+        .finish(&latest, &latest, &latest_code, 1600.)
+        .await
+        .unwrap();
+    assert_eq!(path, next);
+    assert_eq!(
+        flow.session(&token, 1601.).await.unwrap(),
+        Some(("octo".into(), true))
+    );
+    let member = fetch_member(&pool, 42).await.unwrap();
+    let fresh_token = complete_login(&flow, 1601.).await;
+    assert!(token != fresh_token);
+    assert_eq!(
+        flow.session(&fresh_token, 1603.).await.unwrap(),
+        Some(("octo".into(), true))
+    );
+    assert_eq!(member_count(&pool).await, 1);
+    assert_eq!(fetch_member(&pool, 42).await.unwrap(), member);
+    cleanup.finish().await;
+}

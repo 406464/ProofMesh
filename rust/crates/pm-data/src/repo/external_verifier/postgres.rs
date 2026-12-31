@@ -253,6 +253,28 @@ impl ExternalVerifierRepository for PgRepositories {
             job_id,
             submission_id,
             verifier_worker_id,
+            &pm_domain::VerificationMetrics::default(),
+            now,
+        )
+        .await
+    }
+
+    async fn commit_verified_proof_with_metrics(
+        &self,
+        commit_req: &CommitVerifiedProofRequest,
+        job_id: &str,
+        submission_id: &str,
+        verifier_worker_id: Option<&str>,
+        metrics: &pm_domain::VerificationMetrics,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        settle::commit_verified_proof_and_complete_job(
+            self,
+            commit_req,
+            job_id,
+            submission_id,
+            verifier_worker_id,
+            metrics,
             now,
         )
         .await
@@ -272,6 +294,28 @@ impl ExternalVerifierRepository for PgRepositories {
             job_id,
             expected_request_json,
             verifier_worker_id,
+            &pm_domain::VerificationMetrics::default(),
+            now,
+        )
+        .await
+    }
+
+    async fn commit_decomposition_with_metrics(
+        &self,
+        commit_req: &CommitDecompositionRequest,
+        job_id: &str,
+        expected_request_json: &str,
+        verifier_worker_id: Option<&str>,
+        metrics: &pm_domain::VerificationMetrics,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        settle::commit_decomposition_and_complete_job(
+            self,
+            commit_req,
+            job_id,
+            expected_request_json,
+            verifier_worker_id,
+            metrics,
             now,
         )
         .await

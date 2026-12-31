@@ -6,12 +6,14 @@ mod leases;
 mod overview;
 mod submissions;
 mod verification;
+mod verification_metrics;
 
 pub use collaboration::*;
 pub use leases::*;
 pub use overview::*;
 pub use submissions::*;
 pub use verification::*;
+pub use verification_metrics::*;
 
 #[cfg(test)]
 mod tests {

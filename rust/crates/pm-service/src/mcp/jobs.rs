@@ -203,7 +203,7 @@ pub(super) fn annotate_empty_checkpoint(payload: &mut Value) {
     }
 }
 
-pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Value {
+pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord, now: f64) -> Value {
     let mut parsed_result = job
         .result_json
         .as_deref()
@@ -254,13 +254,35 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Val
                 .unwrap_or_else(|| json!({}));
             map.insert("error_code".into(), error_code);
             map.insert("retryable".into(), Value::Bool(retryable));
+            for name in [
+                "queue_wait_ms",
+                "compile_ms",
+                "memory_signal",
+                "memory_limit_mb",
+            ] {
+                map.entry(name).or_insert(Value::Null);
+            }
             map.insert("peak_rss_mb".into(), peak_rss);
             map.insert("resource_limits".into(), resource_limits);
         }
     }
+    let phase = if job.pending {
+        match job.remote_state.as_deref() {
+            Some("leased") => "running",
+            _ => "queued",
+        }
+    } else if parsed_result.as_ref().is_some_and(|r| r["ok"] == true) {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    let end_ms = job.settled_at_ms.unwrap_or((now * 1000.) as u64);
     json!({
         "job_id": job.job_id,
         "status": job.status,
+        "phase": phase,
+        "remote_state": job.remote_state,
+        "elapsed_ms": job.created_at_ms.map(|start| end_ms.saturating_sub(start)),
         "pending": job.pending,
         "operation": job.operation,
         "node_id": job.node_id,
@@ -495,7 +517,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
         authorize_verification_job(session, &stored)?;
         if include_refutation_source {
-            return self.read_refutation_evidence(&stored).await;
+            return self.read_refutation_evidence(&stored, clock.now()).await;
         }
         let job = if stored.pending {
             if let Some(verifier) = &self.config.external_verifier {
@@ -510,7 +532,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             stored
         };
         let payload = self
-            .with_proof_quota(session, verification_job_payload(&job))
+            .with_proof_quota(session, verification_job_payload(&job, clock.now()))
             .await?;
         Ok(self
             .with_verification_job_reward(session, &job, payload)
@@ -725,7 +747,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             (job, None)
         };
         authorize_verification_job(session, &job)?;
-        let mut reply = verification_job_payload(&job);
+        let mut reply = verification_job_payload(&job, clock.now());
         if let Some(hint) = import_hint {
             reply["import_hint"] = hint;
         }

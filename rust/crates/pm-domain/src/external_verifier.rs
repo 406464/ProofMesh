@@ -238,6 +238,9 @@ impl ExternalVerificationJobRecord {
             explicit_submission: self.explicit_submission,
             result_json: self.result_json.clone(),
             exception_type: None,
+            created_at_ms: Some((self.created_at * 1000.) as u64),
+            settled_at_ms: (!self.pending).then_some((self.updated_at * 1000.) as u64),
+            remote_state: None,
         }
     }
 }

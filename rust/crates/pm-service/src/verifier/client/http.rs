@@ -172,8 +172,11 @@ impl ExternalVerifierApi for HttpExternalVerifier {
 
     fn preflight_replan_payload(&self, payload: &VerifierLeanPayload) -> Result<(), DomainError> {
         let cfg = self.trusted()?;
-        if let Some(local) = &cfg.same_host_plans {
-            return plans::encode_same_host_lean_plan(local, payload).map(drop);
+        // Drafts always use enqueue-lean, even when formal jobs use local plans.
+        if payload.request.capability != "lean4:l1-draft" {
+            if let Some(local) = &cfg.same_host_plans {
+                return plans::encode_same_host_lean_plan(local, payload).map(drop);
+            }
         }
         check_lean_body_size(&lean_enqueue_body(cfg, payload)?)
     }
@@ -243,23 +246,25 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         &self,
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
-        let result = self.probe_trusted_status(request).await;
-        if matches!(result, Err(DomainError::NotFound(_))) {
-            if let Some(local_plans) = &self.trusted()?.same_host_plans {
-                remove_same_host_plan(same_host_plan_path(
-                    &local_plans.plans_dir,
-                    &request.request_id,
-                ))
-                .await;
-            }
-        }
-        result
+        self.observe_trusted_status(request, false)
+            .await
+            .map(|(s, _)| s)
     }
 
     async fn probe_trusted_status(
         &self,
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
+        self.observe_trusted_status(request, true)
+            .await
+            .map(|(s, _)| s)
+    }
+
+    async fn observe_trusted_status(
+        &self,
+        request: &VerifierRequestEnvelope,
+        preserve_plan_on_missing: bool,
+    ) -> Result<(TrustedJobStatus, pm_domain::VerificationMetrics), DomainError> {
         let cfg = self.trusted()?;
         let (status, reply) = self
             .post_json(
@@ -271,6 +276,15 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         match status {
             200 => {}
             404 => {
+                if !preserve_plan_on_missing {
+                    if let Some(local_plans) = &cfg.same_host_plans {
+                        remove_same_host_plan(same_host_plan_path(
+                            &local_plans.plans_dir,
+                            &request.request_id,
+                        ))
+                        .await;
+                    }
+                }
                 return Err(DomainError::NotFound(
                     "external verifier request not found".into(),
                 ));
@@ -302,7 +316,8 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                 .await;
             }
         }
-        Ok(parsed)
+        let metrics = super::metrics::observations(&parsed, &reply);
+        Ok((parsed, metrics))
     }
 
     async fn sweep_stale_same_host_plans(

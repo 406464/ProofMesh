@@ -56,6 +56,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         job: ExternalVerificationJobRecord,
         request: &VerifierRequestEnvelope,
         receipt: &Value,
+        metrics: &pm_domain::VerificationMetrics,
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
         #[derive(serde::Deserialize)]
@@ -74,7 +75,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .await;
         }
         // `ok` concerns this operation only. `verified` always refers to P.
-        let result = json!({
+        let mut result = json!({
             "ok": true, "verified": false, "trusted": true, "draft_only": false,
             "compiler_checked": true, "retryable": false, "outcome": "passed",
             "verifiable_fact": "Lean checked the negated frozen statement under the recorded hypotheses",
@@ -85,6 +86,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 "manual_review_required": true,
             }
         });
+        metrics.attach(&mut result);
         let settled = self
             .repo
             .complete_refutation_job(&job, &scope, result, now)

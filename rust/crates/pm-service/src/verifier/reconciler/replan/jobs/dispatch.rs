@@ -64,7 +64,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let request_id = format!("pmreplan-{digest}-{attempt}");
             payload.request.request_id = request_id.clone();
             payload.request.delivery_id = request_id;
-            self.api.preflight_replan_payload(&payload)?;
+            self.api.preflight_lean_payload(&payload)?;
             let request_json = json!(payload.request).to_string();
             let reserved = self
                 .repo

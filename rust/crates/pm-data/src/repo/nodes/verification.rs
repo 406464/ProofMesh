@@ -84,7 +84,7 @@ pub(super) async fn get_verification_job(
     let row = sqlx::query(
         "SELECT job_id, operation, status, pending, node_id, node_version, lease_epoch,
                 submission_id, authenticated_member, instance_session, explicit_submission,
-                result_json
+                result_json, created_at, updated_at
          FROM external_verification_jobs
          WHERE job_id = $1",
     )
@@ -107,6 +107,10 @@ pub(super) async fn get_verification_job(
             explicit_submission: row.try_get("explicit_submission")?,
             result_json: row.try_get("result_json")?,
             exception_type: None,
+            created_at_ms: Some((row.try_get::<f64, _>("created_at")? * 1000.) as u64),
+            settled_at_ms: (!row.try_get::<bool, _>("pending")?)
+                .then_some((row.try_get::<f64, _>("updated_at")? * 1000.) as u64),
+            remote_state: None,
         })
     })
     .transpose()

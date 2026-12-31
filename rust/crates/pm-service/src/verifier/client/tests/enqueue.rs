@@ -57,6 +57,7 @@ async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
                 "request": draft_req,
                 "attempts": 1,
                 "signed": null,
+                "metrics": {"compile_ms": 170, "queue_wait_ms": 21},
                 "draft_result": {
                     "outcome": "failed",
                     "failure_class": "proof_rejected",
@@ -135,8 +136,14 @@ async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
             state: "queued".into()
         }
     );
+    let (verdict, metrics) = client
+        .observe_trusted_status(&draft_req, false)
+        .await
+        .unwrap();
+    assert_eq!(metrics.compile_ms, Some(170));
+    assert_eq!(metrics.queue_wait_ms, Some(21));
     assert_eq!(
-        client.poll_trusted_status(&draft_req).await.unwrap(),
+        verdict,
         TrustedJobStatus::DraftCompleted {
             outcome: "failed".into(),
             failure_class: Some("proof_rejected".into()),
@@ -225,7 +232,7 @@ fn required_modules_are_bound_to_allowed_canonical_header_and_trusted_lane() {
 }
 
 #[test]
-fn replan_preflight_measures_configured_wire_body_and_local_plan() {
+fn lean_preflight_measures_configured_wire_body_and_local_plan() {
     let dir = std::env::temp_dir().join(format!("pm-replan-preflight-{}", std::process::id()));
     let local = SameHostPlanConfig {
         plans_dir: dir.clone(),
@@ -286,13 +293,17 @@ fn replan_preflight_measures_configured_wire_body_and_local_plan() {
         if remaining % 2 == 1 {
             payload.source.push('x');
         }
-        client.preflight_replan_payload(&payload).unwrap();
+        client.preflight_lean_payload(&payload).unwrap();
         payload.source.push('x');
-        let err = client.preflight_replan_payload(&payload).unwrap_err();
+        let err = client.preflight_lean_payload(&payload).unwrap_err();
         assert!(
             matches!(err, DomainError::BadRequest(msg) if msg.contains(&(limit + 1).to_string())
             && msg.contains(&limit.to_string()) && !msg.contains("pm-replan-preflight"))
         );
+        if same_host {
+            payload.request.capability = "lean4:l1-draft".into();
+            client.preflight_lean_payload(&payload).unwrap();
+        }
     }
     assert!(!dir.exists());
 }

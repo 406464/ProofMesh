@@ -70,6 +70,7 @@ pub const INTERNAL_PROVER_TOOLS: &[&str] = &[
     "submit_refinement",
     "save_checkpoint",
     "report_failure",
+    "release_lease",
     "release_after_submit",
     "renew_lease",
     "request_preemption",

@@ -257,3 +257,25 @@ async fn trusted_reservation_waits_for_ack_and_recovers_if_ack_was_lost() {
     assert!(!recovered.pending);
     assert_eq!(repo.0.lock().unwrap().committed_nodes.len(), 1);
 }
+
+#[tokio::test]
+async fn leaf_signature_limits_follow_the_verifier_lane_before_reservation() {
+    for (op, limit) in [("submit_proof", 65536), ("verify_draft", 16384)] {
+        let repo = MemRepo::default();
+        let api = FakeApi::new(true, Ok(formal_result(true)));
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+        let input = sample_dispatch(op, Some("size"), &"a".repeat(64));
+        let mut leaf = sample_leaf();
+        leaf.statement = "x".repeat(limit + 1 - "theorem goal : ".len());
+        repo.0.lock().unwrap().leaf = Some(leaf);
+        let err = bridge.dispatch_mcp_proof(input).await.unwrap_err();
+        assert!(
+            matches!(err, DomainError::BadRequest(ref msg)
+            if msg.contains(&format!("signature_bytes={}", limit + 1))
+            && msg.contains(&format!("limit_bytes={limit}"))),
+            "{err:?}"
+        );
+        assert!(repo.0.lock().unwrap().jobs.is_empty());
+        assert!(api.trusted_enqueues.lock().unwrap().is_empty());
+    }
+}
