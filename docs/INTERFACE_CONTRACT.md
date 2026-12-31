@@ -101,6 +101,8 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 
 ### 2.6 动态子路由（按 `registration.rs` 精确挂载）
 - `GET /api/verification-jobs/{job_id}`（`vj_[0-9a-f]{32}`）
+  - 草稿或正式证明已结束，且超时结果和保存的完整诊断 `probe exceeded its time budget` 一致时，HTTP 与 MCP `get_verification_job` 的 `result.error_code` 为 `VERIFIER_EXECUTION_TIMEOUT`。`result.error` 提供中文说明，`result.legacy_error_code` 保留 `TRANSPORT_TIMEOUT`。
+  - 此时尚未判定证明是否正确。`result.execution_class` 保留结算使用的 `TRANSPORT`，不能据此认定网络故障。只有耗时或通用超时信息时，仍沿用原来的返回值。请按 `result.retryable` 判断能否重试，重放同一显式提交键不会重新入队。
 - `POST /api/me/tokens/{token_id}/revoke`
 - `GET /api/admin/nodes/{node_id}`、`POST /api/admin/nodes/{node_id}/contributor`
 - `POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`
@@ -340,9 +342,10 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
 - `pending`：`queued` / `running` 为 `true`，其余状态为 `false`。
 - `job_id`：该六元组有对应 `external_verification_jobs` 行时返回其 `job_id`；仅有回执或无记录时为 `null`（“有作业编号时返回编号”）。
 - `child_node_ids`：仅 `succeeded` 返回数组，其余状态为 `null`。有回执时取自 `submission_receipts.result_json.children[*].node_id`；无回执但作业 `ok=true` 时取自 `result_json.decomposition.children[*].node_id`；**只含本次新建的子节点，不含 `shared_child_ids`**（非拆分操作成功时为 `[]`）。
-- `result`：对应回执或作业的证据载荷（原始 JSON 解析值），**只是证据参考；客户端判断成败与恢复子节点必须以顶层 `status` / `pending` / `child_node_ids` 为准，不要依赖 `result.ok`**。其结构按证据来源固定：
+- `result` 提供回执或作业的证据。**客户端判断成败与恢复子节点必须以顶层 `status` / `pending` / `child_node_ids` 为准，不能依赖 `result.ok`**。
   - **存在回执时（`succeeded` 命中回执）**：`result` **始终**为 `submission_receipts.result_json` 的解析值——拆分为 `CommitDecompositionOutcome`（含 `status="DECOMPOSED"`、`node_id`、`children`、`shared_child_ids`、`replayed` 等），证明提交为 `CommitVerifiedProofOutcome`（含 `status="VERIFIED"`、`node_id`、`task_ready_for_merge`、`replayed` 等），**不含 `ok` 字段**（也不包在 `decomposition` 键下）。只要回执存在，即使同时有作业行（无论作业仍 `pending` 还是 `result_json` 为滞后/冲突的失败 JSON），`result` 也绝不混入作业 `result_json`，因此 **receipt-only 与 receipt+job 的成功 `result` 形状完全一致**（仅回执 JSON 文本本身损坏无法解析的极端兜底为 `null`）。
   - **无回执时**：`succeeded`（作业 `!pending` 且 `result_json.ok == true`）与 `failed` 返回作业 `result_json` 的解析值（含 `ok` 布尔字段；`failed` 时含 `execution_class` / `error` / `diagnostic` / `errors` / `retryable` 等终态证据；`result_json` 缺失/损坏时 `result` 为 `null` 但 `status` 仍为 `failed`）；`queued` / `running` / `not_found` 均为 `null`。
+  - 仅当草稿或正式证明符合 §2.6 中的验证执行超时条件时，失败结果的返回副本补充 `error_code`、`legacy_error_code` 和 `error`。数据库原文和成功回执均不变。
   - 注意 `result.retryable=true`（如 `ENV_FAULT` / `TRANSPORT`）表示基础设施类故障，但对**当前显式 `submission_id`** 已是终态失败（显式同键重放不会自动重新入队），须排除故障后换用新 `submission_id` 重试。
 
 **成功回执优先与不覆盖保证**：`submission_receipts` 与图变更在同一事务写入且 `ON CONFLICT DO NOTHING` 永不覆盖，因此该六元组下只要存在成功回执即判 `succeeded`（即使外部作业行滞后仍为 `pending` 或其 `result_json` 非成功），且 `status`、`child_node_ids` 与 `result` 三者均以回执为准（`result` 即回执 JSON，不使用作业 `result_json`）。查询按原 `lease_epoch` 精确匹配历史行，**不读取 `nodes` 当前 `lease_epoch` 或 `status` 来推断提交成败**：后续新提交（同节点同轮次的不同 `submission_id`，或租约轮次推进后的新 `lease_epoch`，乃至在新轮次复用同一 `submission_id`）都不会覆盖前一次提交的查询结果。

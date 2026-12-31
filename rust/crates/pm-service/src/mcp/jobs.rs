@@ -252,6 +252,7 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Val
             map.insert("peak_rss_mb".into(), peak_rss);
             map.insert("resource_limits".into(), resource_limits);
         }
+        project_probe_timeout(&job.operation, &job.status, job.pending, map);
     }
     json!({
         "job_id": job.job_id,
@@ -736,6 +737,58 @@ fn child_node_ids_from_list(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Presentation only. The verifier's probe budget and transport failures share
+/// a settlement class. Neither that class nor elapsed time identifies the cause.
+fn project_probe_timeout(
+    operation: &str,
+    status: &str,
+    pending: bool,
+    result: &mut serde_json::Map<String, Value>,
+) {
+    let field = |name: &str| result.get(name).unwrap_or(&Value::Null);
+    let exact_budget_marker = |value: &Value| {
+        value.as_str().is_some_and(|text| {
+            // At the diagnostic cap a non-whitespace suffix may have been lost.
+            text.chars().count() < 4096 && text.trim() == "probe exceeded its time budget"
+        })
+    };
+    if pending
+        || status != "DONE"
+        || !matches!(operation, "submit_proof" | "verify_draft")
+        || field("ok") != false
+        || field("verified") != false
+        || field("outcome") != "infra_fault"
+        || field("failure_class") != "timeout"
+        || field("compiler_checked") != false
+        || field("execution_class") != "TRANSPORT"
+        || !exact_budget_marker(field("diagnostic"))
+        || result
+            .get("diagnostic_truncated")
+            .is_some_and(|v| v != false)
+        || result.get("verifiable_fact").is_some_and(|v| v != "")
+        || result
+            .get("warning_count")
+            .is_some_and(|v| v.as_u64() != Some(0))
+    {
+        return;
+    }
+    // Older rows echoed the diagnostic as one error. Newer rows may keep
+    // non-compiler diagnostics out of the error list.
+    if let Some(errors) = result.get("errors") {
+        match errors.as_array().map(Vec::as_slice) {
+            Some([]) => {}
+            Some([only]) if exact_budget_marker(only) => {}
+            _ => return,
+        }
+    }
+    result.insert("legacy_error_code".into(), json!("TRANSPORT_TIMEOUT"));
+    result.insert("error_code".into(), json!("VERIFIER_EXECUTION_TIMEOUT"));
+    result.insert(
+        "error".into(),
+        json!("Lean 验证执行超时，尚未判定证明是否正确。"),
+    );
+}
+
 /// Pure evidence mapping for the read-only submission-key lookup (`#870`).
 ///
 /// - A committed `submission_receipts` row is transactional proof that this exact
@@ -796,7 +849,11 @@ pub(super) fn project_submission_status(
                 };
                 ("succeeded", Some(ids), job_result.unwrap_or(Value::Null))
             } else {
-                ("failed", None, job_result.unwrap_or(Value::Null))
+                let mut result = job_result.unwrap_or(Value::Null);
+                if let Some(map) = result.as_object_mut() {
+                    project_probe_timeout(&job.operation, &job.status, job.pending, map);
+                }
+                ("failed", None, result)
             }
         }
         Some(job) if job.verifier_request_id.starts_with("pending-") => {
