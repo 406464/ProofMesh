@@ -126,7 +126,7 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
     *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::DraftCompleted {
         outcome: "failed".into(),
         failure_class: Some("proof_rejected".into()),
-        detail: Some("/tmp/proof.lean:8:4: error: type mismatch\n  expected Nat".into()),
+        detail: Some("Target.lean:1:0: warning: unused\n/tmp/proof.lean:8:4: error: type mismatch\n  expected Nat".into()),
         worker_id: Some("draft-112233445566".into()),
         peak_rss_mb: None,
     });
@@ -146,6 +146,7 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
     let rejected_parsed: Value =
         serde_json::from_str(rejected_done.result_json.as_deref().unwrap()).unwrap();
     assert_eq!(rejected_parsed["ok"], false);
+    assert_eq!(rejected_parsed["warning_count"], 1);
     assert_eq!(rejected_parsed["execution_class"], "PROOF_REJECTED");
     assert_eq!(
         rejected_parsed["errors"],

@@ -196,7 +196,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .await;
             }
         };
-        let (diagnostic, digest, mut errors, _) = build_diagnostic_fields(
+        let (fields, _) = build_diagnostic_fields(
             passed,
             true,
             &job.operation,
@@ -206,7 +206,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             "job_id": job.job_id, "node_id": job.node_id, "operation": job.operation,
             "target_version": job.node_version, "verification_only": true,
             "ok": passed, "verified": passed, "trusted": true, "compiler_checked": true,
-            "retryable": false, "diagnostic": diagnostic, "lean_error_digest": digest,
+            "retryable": false, "diagnostic": fields.diagnostic, "lean_error_digest": fields.digest,
+            "warning_count": fields.warning_count,
             "verifier_worker_id": receipt.get("worker_id").and_then(Value::as_str),
         });
         if passed {
@@ -214,14 +215,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             result["verifiable_fact"] = json!("Lean compiled the replan glue proof");
             result["next_action"] = json!("retry the original replan operation");
         } else {
-            if errors.is_empty() {
-                errors.push("glue verification failed".into());
-            }
             result["outcome"] = json!("failed");
             result["execution_class"] = json!("PROOF_REJECTED");
             result["error_code"] = json!("COMPILE_ERROR");
             result["error"] = json!("glue verification failed");
-            result["errors"] = json!(errors);
+            result["errors"] = json!(fields.errors);
             result["verifiable_fact"] = json!("Lean rejected the replan glue proof");
         }
         let settled = self
