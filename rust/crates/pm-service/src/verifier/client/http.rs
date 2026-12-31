@@ -172,8 +172,11 @@ impl ExternalVerifierApi for HttpExternalVerifier {
 
     fn preflight_replan_payload(&self, payload: &VerifierLeanPayload) -> Result<(), DomainError> {
         let cfg = self.trusted()?;
-        if let Some(local) = &cfg.same_host_plans {
-            return plans::encode_same_host_lean_plan(local, payload).map(drop);
+        // Drafts always use enqueue-lean, even when formal jobs use local plans.
+        if payload.request.capability != "lean4:l1-draft" {
+            if let Some(local) = &cfg.same_host_plans {
+                return plans::encode_same_host_lean_plan(local, payload).map(drop);
+            }
         }
         check_lean_body_size(&lean_enqueue_body(cfg, payload)?)
     }
