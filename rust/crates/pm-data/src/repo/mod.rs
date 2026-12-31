@@ -49,12 +49,17 @@ pub struct PgRepositories {
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
+        let read_connections = pool
+            .read_pool()
+            .unwrap_or_else(|| pool.pool())
+            .options()
+            .get_max_connections();
         Self {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
             lease_reclaim_cooldown_secs: 0,
             points_startup_mode: None,
-            live_cache: Default::default(),
+            live_cache: std::sync::Arc::new(live_cache::LiveCache::new(read_connections)),
             runner_preflight: None,
         }
     }

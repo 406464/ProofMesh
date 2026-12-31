@@ -8,6 +8,7 @@ impl PgRepositories {
         online_window_seconds: f64,
         include_raw_sessions: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
+        let _permit = self.live_cache.projection_permit().await;
         let mut tx = self.pool.begin_read_only().await?;
         let mut raw = member_presence(&mut tx, now, online_window_seconds).await?;
         let history =
@@ -30,6 +31,7 @@ impl PgRepositories {
         task_details: bool,
         include_raw_sessions: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
+        let _permit = self.live_cache.projection_permit().await;
         let mut tx = self.pool.begin_read_only().await?;
         let mut value = snapshot(
             &mut tx,
