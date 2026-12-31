@@ -186,9 +186,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         };
         let max_active_leases_per_member =
             self.config.active_lease_limit(session, &member_key).await;
-        let lease = self
-            .repo
-            .claim_next_node(&ClaimNextNodeRequest {
+        let lease = {
+            let scope = self.config.planner_lease_scope(session);
+            let request = ClaimNextNodeRequest {
                 task_ids: query.task_ids,
                 exclude_task_ids: query.exclude_task_ids,
                 required_tags: query.required_tags,
@@ -206,8 +206,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                 now,
                 max_active_leases_per_member,
-            })
-            .await;
+            };
+            self.repo
+                .claim_next_node_scoped(&request, scope.as_ref())
+                .await
+        };
         Ok(match lease {
             Ok(Some(lease)) => {
                 let mut reply = json!(lease);

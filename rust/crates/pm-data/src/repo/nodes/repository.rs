@@ -47,6 +47,19 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
         eligible: &SkeletonEligibility<'_>,
     ) -> Result<ClaimedNodeLease, DataError>;
 
+    async fn claim_next_node_scoped(
+        &self,
+        req: &ClaimNextNodeRequest,
+        scope: Option<&PlannerLeaseScope>,
+    ) -> Result<Option<ClaimedNodeLease>, DataError> {
+        if scope.is_some() {
+            return Err(DataError::Unavailable(
+                "planner lease scope unavailable".into(),
+            ));
+        }
+        self.claim_next_node(req).await
+    }
+
     async fn claim_next_node(
         &self,
         req: &ClaimNextNodeRequest,

@@ -21,13 +21,22 @@ const CLAIM_CANDIDATE_BATCH_SIZE: usize = 128;
 pub(in crate::repo::nodes) async fn claim_next_node(
     repo: &PgRepositories,
     req: &ClaimNextNodeRequest,
+    scope: Option<&PlannerLeaseScope>,
 ) -> Result<Option<ClaimedNodeLease>, DataError> {
     let started = Instant::now();
     let mut exclude_task_ids = req.exclude_task_ids.clone();
 
     loop {
         let mut tx = repo.pool.begin_read_write().await?;
-        if crate::repo::account::member_removed(&mut tx, &req.member_key).await? {
+        // A Planner audit can commit while the preview is in flight. Recheck
+        // the role before using its quota, including on each task-lock retry.
+        // A downgraded Prover must start a new claim under its own policy.
+        if let Some(scope) = scope {
+            if scope.member_id != req.member_key {
+                return Err(DataError::Forbidden("planner member mismatch".into()));
+            }
+            super::scope::lock_planner(&mut tx, scope).await?;
+        } else if crate::repo::account::member_removed(&mut tx, &req.member_key).await? {
             return Err(DataError::Conflict("member removed".into()));
         }
         let policy = current_schedule_policy(&mut tx, req.now).await?;

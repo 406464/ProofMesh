@@ -47,11 +47,19 @@ impl NodeWriteRepository for PgRepositories {
         claim::claim_node(self, req, eligible, None).await
     }
 
+    async fn claim_next_node_scoped(
+        &self,
+        req: &ClaimNextNodeRequest,
+        scope: Option<&PlannerLeaseScope>,
+    ) -> Result<Option<ClaimedNodeLease>, DataError> {
+        claim::claim_next_node(self, req, scope).await
+    }
+
     async fn claim_next_node(
         &self,
         req: &ClaimNextNodeRequest,
     ) -> Result<Option<ClaimedNodeLease>, DataError> {
-        claim::claim_next_node(self, req).await
+        claim::claim_next_node(self, req, None).await
     }
 
     async fn current_schedule_mode(&self, now: f64) -> Result<String, DataError> {
