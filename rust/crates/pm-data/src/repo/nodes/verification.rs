@@ -14,13 +14,14 @@ use std::time::Instant;
 
 const COMMIT_VERIFIED_LEAF_NODE: &str = "
 UPDATE nodes
-SET status = 'VERIFIED',
+SET status = 'VERIFIED', verifying_job_id = NULL,
     imports = $1,
     verified_body = $2,
     verified_helpers = $3,
     glue_proof = NULL,
     glue_helpers = '',
     claimed_by = NULL,
+    lease_started_at = NULL,
     lease_expires_at = NULL,
     initial_activity_deadline_at = NULL,
     session_deadline_at = NULL,
@@ -220,7 +221,8 @@ pub(super) async fn commit_in_transaction(
     req: &CommitVerifiedProofRequest,
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
-    let outcome = execute_commit_verified_proof_in_tx(repo, req, &mut tx, || req.now).await?;
+    let (outcome, _) =
+        execute_commit_verified_proof_in_tx(repo, req, &mut tx, None, || req.now, true).await?;
     tx.commit().await?;
     Ok(outcome)
 }
@@ -234,11 +236,13 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
     repo: &PgRepositories,
     req: &CommitVerifiedProofRequest,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    accepted_job: Option<&str>,
     settlement_time: impl FnOnce() -> f64,
-) -> Result<CommitVerifiedProofOutcome, DataError> {
+    enqueue_points: bool,
+) -> Result<(CommitVerifiedProofOutcome, f64), DataError> {
     let started = Instant::now();
     let row = sqlx::query(
-        "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at
+        "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at, verifying_job_id
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
     .bind(&req.node_id)
@@ -268,17 +272,24 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
     } else {
         Ok(None)
     };
-    let now = settlement_time();
+    let now = crate::lease_clock::lease_now(&mut *tx, settlement_time()).await?;
     if let Some(cached_json) = cached? {
         let mut replayed: CommitVerifiedProofOutcome = serde_json::from_str(&cached_json)
             .map_err(|e| DataError::Decode(format!("corrupt proof receipt: {e}")))?;
         replayed.replayed = true;
-        return Ok(replayed);
+        return Ok((replayed, now));
     }
 
-    if status != "LEASED"
+    // Only the server settlement path can supply the exact acknowledged
+    // reservation. Time still fences every ordinary proof and glue commit.
+    let authorized = match accepted_job {
+        Some(id) => {
+            status == "VERIFYING" && row.try_get::<Option<&str>, _>("verifying_job_id")? == Some(id)
+        }
+        None => status == "LEASED" && lease_expires_at.is_some_and(|exp| exp > now),
+    };
+    if !authorized
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
-        || !lease_expires_at.is_some_and(|exp| exp > now)
         || current_epoch != req.lease_epoch
         || version != req.expected_version
     {
@@ -326,6 +337,11 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             .bind(&task_id)
             .fetch_one(&mut **tx)
             .await?;
+
+    if enqueue_points {
+        repo.enqueue_points_claim(tx, "PROOF_SOLVED", &req.node_id, &req.member_key, now)
+            .await?;
+    }
 
     // Supersede any pending replan proposals targeting the now-VERIFIED node
     // (`nodes -> tasks -> replan_proposals` lock order).
@@ -395,7 +411,7 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             .lease_epoch(Some(outcome.lease_epoch))
             .submission_id(req.submission_id.as_deref())
             .member_id(Some(req.member_key.as_str()))
-            .transition(Some("LEASED"), Some("VERIFIED"))
+            .transition(Some(&status), Some("VERIFIED"))
             .detail_kv("merge_version", json!(outcome.merge_version))
             .detail_kv("task_ready_for_merge", json!(outcome.task_ready_for_merge))
             .detail_kv("replayed", json!(false));
@@ -404,5 +420,5 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             checkpoint_json = %ev.to_json_line()
         );
     }
-    Ok(outcome)
+    Ok((outcome, now))
 }

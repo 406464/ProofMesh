@@ -5,13 +5,15 @@
 
 use crate::LiveResponse;
 use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pm_service::auth::ReadRoute;
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value, query_value_first};
+use crate::middleware::ClientRequestId;
 use crate::routes::{conditional_body, json_bytes, json_response};
-use crate::traffic::Query;
+use crate::traffic::{Principal, Query};
 use crate::AppState;
 
 /// `GET /api/cluster/live?public=1`
@@ -59,9 +61,16 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
             leaderboards: includes("leaderboards"),
         }
     };
-    if let Some(response) = state
-        .traffic
-        .preflight(request.method(), &auth, Query::LIVE)
+    let principal = Principal::for_request(
+        &auth,
+        request.extensions(),
+        request.headers(),
+        state.trust_proxy_hops,
+    );
+    if let Some(response) =
+        state
+            .traffic
+            .preflight(request.method(), principal.clone(), Query::LIVE)
     {
         return response;
     }
@@ -77,14 +86,39 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
         )
         .await
     {
-        Ok(snapshot) => state.traffic.apply(
-            request.method(),
-            &auth,
-            Query::LIVE,
-            snapshot_response(&snapshot, request.headers()),
-        ),
+        Ok(snapshot) => {
+            let mut response = snapshot_response(&snapshot, request.headers());
+            // Verifier-only readers also get a redacted view, but it stays private.
+            if public_query && public && !auth.authenticated() {
+                cache_anonymous_live(&request, &mut response);
+            }
+            state
+                .traffic
+                .apply(request.method(), principal, Query::LIVE, response)
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
+}
+
+fn cache_anonymous_live(request: &Request, response: &mut Response) {
+    // Raw credentials can fall back to anonymous access. Never share those
+    // requests, error responses, or a correlation ID supplied by a caller.
+    if request.headers().contains_key(header::AUTHORIZATION)
+        || request.headers().contains_key(header::COOKIE)
+        || request.extensions().get::<ClientRequestId>().is_some()
+        || response.headers().contains_key(header::SET_COOKIE)
+        || !matches!(response.status(), StatusCode::OK | StatusCode::NOT_MODIFIED)
+    {
+        return;
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3, stale-while-revalidate=10"),
+    );
+    response.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Authorization, Cookie, X-Request-Id"),
+    );
 }
 
 /// `GET /api/models/tiers`
@@ -181,23 +215,60 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
         Ok(auth) => auth,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    let pairs = match parse_pairs(request.uri()) {
+        Ok(pairs) => pairs,
+        Err(error) => return error.into_response(),
+    };
+    let historical_only = match query_value(&pairs, "scope") {
+        None | Some("season") => false,
+        Some("historical" | "legacy" | "all_time") => true,
+        Some(_) => return ApiError::bad_request("invalid_leaderboard_scope").into_response(),
+    };
+    let member_filter = query_value(&pairs, "member").filter(|value| !value.trim().is_empty());
+    if member_filter.is_some() && !historical_only {
+        return ApiError::bad_request("invalid_leaderboard_scope").into_response();
+    }
     if let Some(response) = state
         .traffic
         .preflight(request.method(), &auth, Query::BOARD)
     {
         return response;
     }
-    match state
+    let points_fut = async {
+        if historical_only || member_filter.is_some() {
+            None
+        } else {
+            match state.points() {
+                Some(points) => points.leaderboard().await,
+                None => None,
+            }
+        }
+    };
+    let native_fut = state
         .service()
-        .leaderboard(now, state.online_window_seconds())
-        .await
-    {
-        Ok(payload) => state.traffic.apply(
-            request.method(),
-            &auth,
-            Query::BOARD,
-            super::validated_json_response(&payload, request.headers()),
-        ),
+        .leaderboard(now, state.online_window_seconds());
+    let (points_board, native_board) = tokio::join!(points_fut, native_fut);
+    let board = match (points_board, native_board, member_filter) {
+        (_, Ok(native), Some(target)) => Ok(pm_service::points::extract_historical_member(
+            &native, target,
+        )),
+        (Some(points), Ok(native), None) => {
+            Ok(pm_service::points::combine_leaderboards(points, &native))
+        }
+        (Some(points), Err(_), None) => Ok(points),
+        (None, native, None) => native,
+        (_, Err(error), Some(_)) => Err(error),
+    };
+    match board {
+        Ok(mut payload) => {
+            state.service().redact_value(&mut payload);
+            state.traffic.apply(
+                request.method(),
+                &auth,
+                Query::BOARD,
+                super::validated_json_response(&payload, request.headers()),
+            )
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
 }

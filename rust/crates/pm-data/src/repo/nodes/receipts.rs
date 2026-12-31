@@ -188,6 +188,19 @@ ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id
 pub(super) const CAS_CLAIM_NODE: &str = "
 UPDATE nodes
 SET status = 'LEASED',
+    lease_member_key = $11,
+    lease_released_at = NULL,
+    lease_started_at = $12,
+    lease_cooldown_member_key = $13,
+    lease_cooldown_started_at = CASE WHEN $13::text IS NOT NULL THEN $12 ELSE NULL END,
+    settlement_mode = CASE WHEN $15::boolean THEN COALESCE((
+        SELECT CASE btrim(value)
+                   WHEN '\"microservice\"' THEN 'microservice'
+                   WHEN '\"legacy\"' THEN 'legacy'
+                   ELSE NULL
+               END
+        FROM runtime_settings WHERE name = 'scoring_mode'
+    ), $14) ELSE 'legacy' END,
     claimed_by = $1,
     model_id = $2,
     model_family = $3,
@@ -203,6 +216,7 @@ SET status = 'LEASED',
 WHERE node_id = $8
   AND version = $9
   AND lease_epoch = $10
+  AND (status = 'LEASED' OR (status = 'OPEN' AND $13 IS NULL))
 RETURNING node_id, task_id, version, lease_epoch, status, claimed_by,
           lease_expires_at, initial_activity_deadline_at, session_deadline_at,
           max_verify_attempts, verify_attempts_used, statement, imports,

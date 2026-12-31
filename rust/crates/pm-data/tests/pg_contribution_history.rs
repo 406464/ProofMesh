@@ -71,7 +71,7 @@ async fn check_views(repo: &PgRepositories, window: f64) -> ClusterLiveRaw {
 }
 
 #[tokio::test]
-async fn history_includes_old_and_active_sessions_and_tracks_corrections() {
+async fn contribution_history_includes_old_and_active_sessions_and_tracks_corrections() {
     run_case(check_corrections).await;
 }
 
@@ -86,7 +86,7 @@ async fn check_corrections(pool: PgPoolHandle) {
            started_at,last_activity_at,ended_at,active_seconds,reported_input_tokens,
            reported_output_tokens,reported_total_tokens,outcome,saved_checkpoint)
          SELECT i,'t','n','m'||i||':1','m'||i,0,i,
-           CASE WHEN i NOT IN (1,16) THEN 20 + i%3 END,i*0.5,i,2,i+2,
+           CASE WHEN i=15 THEN 99 WHEN i NOT IN (1,16) THEN 20 + i%3 END,i*0.5,i,2,i+2,
            CASE WHEN i=16 THEN 'ACTIVE' WHEN i=15 THEN 'FAILED_FALSE'
                 WHEN i%2=0 THEN 'DECOMPOSED' ELSE 'VERIFIED' END,1
          FROM generate_series(16,1,-1) i",
@@ -99,9 +99,16 @@ async fn check_corrections(pool: PgPoolHandle) {
     assert_eq!(before.usage.proof_tokens, 168);
     assert_eq!(before.totals.active_seconds_total, 68.);
     assert_eq!(before.contributions.sessions[0].member_key, "m1");
-    assert_eq!(before.recent_completions.len(), 10);
-    assert_eq!(before.recent_completions[0].ended_at, None);
-    assert_eq!(before.recent_completions[1].member_key, "m14");
+    // Exclude the undated verification (1) and newer failure (15). Ties at
+    // each timestamp, including the tenth slot, go to the higher session ID.
+    assert_eq!(
+        before
+            .recent_completions
+            .iter()
+            .map(|r| r.member_key.as_str())
+            .collect::<Vec<_>>(),
+        ["m14", "m11", "m8", "m5", "m2", "m13", "m10", "m7", "m4", "m12"]
+    );
 
     // No new high-water ID. Revise an old contributor, reopen a completion,
     // finish the active session, delete a winner and advance the node version.
@@ -150,12 +157,16 @@ async fn session_reads(pool: &PgPoolHandle) -> i64 {
 
 #[tokio::test]
 async fn dashboard_scans_history_once_beyond_task_summaries_and_presence() {
-    run_case(check_scan_budget).await;
+    run_case(|pool| check_scan_budget(pool, false)).await;
 }
 
-async fn check_scan_budget(pool: PgPoolHandle) {
-    setup(&pool).await;
-    let repo = PgRepositories::new(pool.clone());
+#[tokio::test]
+async fn dashboard_allows_stream_fallback_for_an_older_writer() {
+    run_case(|pool| check_scan_budget(pool, true)).await;
+}
+
+async fn setup_large_history(pool: &PgPoolHandle) {
+    setup(pool).await;
     sqlx::query(
         "INSERT INTO contribution_sessions(task_id,node_id,agent_id,member_key,started_at,
            last_activity_at,ended_at,active_seconds,reported_total_tokens,outcome)
@@ -170,6 +181,63 @@ async fn check_scan_budget(pool: PgPoolHandle) {
         .execute(pool.pool())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn contribution_recent_completions_use_partial_index() {
+    run_case(check_recent_completions_index).await;
+}
+
+async fn check_recent_completions_index(pool: PgPoolHandle) {
+    setup_large_history(&pool).await;
+    // The schema was migrated by run_case. Replay the embedded DDL directly
+    // so the migration ledger cannot mask a missing IF NOT EXISTS.
+    let bundle = pm_data::load_schema_bundle().unwrap();
+    let migration = bundle
+        .migrations
+        .iter()
+        .find(|m| m.version == 26122904)
+        .unwrap();
+    sqlx::raw_sql(&migration.sql)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    let query = include_str!("../src/repo/recent_completions.sql");
+    let plan: serde_json::Value =
+        sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {query}"))
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    let limit = &plan[0]["Plan"];
+    assert_eq!(limit["Node Type"], "Limit", "{plan}");
+    let scan = &limit["Plans"][0];
+    assert_eq!(scan["Index Name"], "contrib_recent_completions", "{plan}");
+    assert_eq!(scan["Actual Rows"], 10, "{plan}");
+}
+
+async fn check_scan_budget(pool: PgPoolHandle, pin_xmin: bool) {
+    use sqlx::Connection;
+    let mut writer;
+    let pin = if pin_xmin {
+        writer = pool.dedicated_connection().await.unwrap();
+        let mut tx = writer.begin().await.unwrap();
+        sqlx::query("SELECT pg_current_xact_id()")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        Some(tx)
+    } else {
+        None
+    };
+    setup_large_history(&pool).await;
+    let repo = PgRepositories::new(pool.clone());
+    // Keep this diagnostic scan outside the measured tuple visits.
+    let max_row_xmin: i64 =
+        sqlx::query_scalar("SELECT max(xmin::text::bigint) FROM contribution_sessions")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
     // Subtract the other two consumers on the same dataset and query plans.
     // Compare logical heap tuple visits, not elapsed time or disk reads.
     let start = session_reads(&pool).await;
@@ -178,6 +246,12 @@ async fn check_scan_budget(pool: PgPoolHandle) {
         .unwrap();
     repo.online_projection(100., 10.).await.unwrap();
     let baseline = session_reads(&pool).await;
+    let (snap_before, snap_before_xmin): (String, i64) = sqlx::query_as(
+        "SELECT pg_current_snapshot()::text, pg_snapshot_xmin(pg_current_snapshot())::text::bigint",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
     let timer = Instant::now();
     let view = repo
         .live_projection_with_details(100., 10., false, false)
@@ -197,4 +271,66 @@ async fn check_scan_budget(pool: PgPoolHandle) {
     // `live_projection_with_details` uses `summaries_for_live` (0 session reads)
     // plus one single scan of `contribution_sessions` for history.
     assert_eq!(total, 100_000);
+
+    // Release the old XID to guarantee a snapshot change after the cold load.
+    if let Some(tx) = pin {
+        assert!(snap_before_xmin <= max_row_xmin);
+        tx.rollback().await.unwrap();
+    }
+    // Compare snapshots across the cold load and warm lookup.
+    let before_warm = session_reads(&pool).await;
+    let warm_timer = Instant::now();
+    let warm = repo
+        .live_projection_compact(100., 10., false, false)
+        .await
+        .unwrap();
+    let warm_elapsed = warm_timer.elapsed();
+    let warm_reads = session_reads(&pool).await - before_warm;
+    let snap_after: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    eprintln!("warm compact hit {warm_elapsed:?}, session tuple visits {warm_reads}");
+    if pin_xmin {
+        assert_ne!(snap_before, snap_after);
+    }
+    if snap_before == snap_after {
+        assert_eq!(warm_reads, 0, "warm unchanged compact hit must read 0 rows");
+    } else if snap_before_xmin > max_row_xmin {
+        assert!(
+            warm_reads <= 100_000,
+            "warm compact delta must scan at most once (got {warm_reads})"
+        );
+    } else {
+        // An older writer can pin xmin across schemas. DELTA_SCAN can then
+        // exceed MAX_DELTA_ROWS and stream history plus 10 recent completions.
+        assert!(
+            warm_reads <= 200_010,
+            "warm stream fallback read {warm_reads} rows"
+        );
+    }
+    assert_eq!(warm.usage, view.usage);
+    assert_eq!(warm.totals, view.totals);
+    assert_eq!(warm.recent_completions, view.recent_completions);
+    assert!(warm.contributions.sessions.is_empty());
+    assert!(warm.contributions.session_rollup.is_some());
+
+    // Update 3 historical rows: compact delta path must reflect the exact new
+    // active_seconds and tokens while staying on the incremental path.
+    sqlx::query(
+        "UPDATE contribution_sessions
+         SET active_seconds = active_seconds + 10, reported_total_tokens = reported_total_tokens + 100
+         WHERE session_id IN (1, 50000, 100000)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let delta_timer = Instant::now();
+    let after_delta = repo
+        .live_projection_compact(100., 10., false, false)
+        .await
+        .unwrap();
+    eprintln!("3-row delta compact refresh {:?}", delta_timer.elapsed());
+    assert_eq!(after_delta.usage.proof_tokens, 500_000_300);
+    assert_eq!(after_delta.totals.active_seconds_total, 3_000_030.);
 }

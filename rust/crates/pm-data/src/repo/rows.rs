@@ -18,7 +18,7 @@ pub(super) fn token_count(row: &PgRow, column: &str) -> Result<u128, DataError> 
         .parse::<u128>()
         .map_err(|_| DataError::Decode(format!("invalid token count in {column}")))
 }
-fn strings(row: &PgRow, column: &str) -> Result<Vec<String>, DataError> {
+pub(super) fn strings(row: &PgRow, column: &str) -> Result<Vec<String>, DataError> {
     serde_json::from_str(row.try_get(column)?)
         .map_err(|e| DataError::Decode(format!("{column}: {e}")))
 }
@@ -187,6 +187,8 @@ impl DecodeRow for TaskRecord {
 impl DecodeRow for NodeDetailRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
+            statement: row.try_get("statement")?,
+            depends_on: strings(row, "depends_on")?,
             task_id: row.try_get("task_id")?,
             node_id: row.try_get("node_id")?,
             version: row.try_get("version")?,
@@ -204,27 +206,34 @@ impl DecodeRow for NodeSummaryRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
             has_active_shared_children: row.try_get("has_active_shared_children")?,
-            task_id: row.try_get("task_id")?,
-            node_id: row.try_get("node_id")?,
-            parent_node_id: row.try_get("parent_node_id")?,
-            statement: row.try_get("statement")?,
             imports: strings(row, "imports")?,
             depends_on: strings(row, "depends_on")?,
-            version: row.try_get("version")?,
-            status: row.try_get("status")?,
-            dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
-            difficulty: row.try_get("difficulty")?,
-            min_tier: row.try_get("min_tier")?,
-            preferred_tier: row.try_get("preferred_tier")?,
-            claimed_by: row.try_get("claimed_by")?,
-            model_id: row.try_get("model_id")?,
-            model_family: row.try_get("model_family")?,
-            harness: row.try_get("harness")?,
-            lease_expires_at: row.try_get("lease_expires_at")?,
-            lease_epoch: row.try_get("lease_epoch")?,
-            seq: row.try_get("seq")?,
+            ..node_preview(row)?
         })
     }
+}
+
+pub(super) fn node_preview(row: &PgRow) -> Result<NodeSummaryRecord, DataError> {
+    Ok(NodeSummaryRecord {
+        task_id: row.try_get("task_id")?,
+        node_id: row.try_get("node_id")?,
+        parent_node_id: row.try_get("parent_node_id")?,
+        statement: row.try_get("statement")?,
+        version: row.try_get("version")?,
+        status: row.try_get("status")?,
+        dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
+        difficulty: row.try_get("difficulty")?,
+        min_tier: row.try_get("min_tier")?,
+        preferred_tier: row.try_get("preferred_tier")?,
+        claimed_by: row.try_get("claimed_by")?,
+        model_id: row.try_get("model_id")?,
+        model_family: row.try_get("model_family")?,
+        harness: row.try_get("harness")?,
+        lease_expires_at: row.try_get("lease_expires_at")?,
+        lease_epoch: row.try_get("lease_epoch")?,
+        seq: row.try_get("seq")?,
+        ..Default::default()
+    })
 }
 impl DecodeRow for DispatchTaskRow {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
@@ -267,13 +276,35 @@ pub(super) fn dispatch_node(
     }
     Ok(node)
 }
+fn parse_skeleton_result_json(raw: Option<&str>) -> (serde_json::Value, Option<String>) {
+    let Some(parsed) = raw.and_then(|doc| serde_json::from_str::<serde_json::Value>(doc).ok())
+    else {
+        return (serde_json::Value::Array(Vec::new()), None);
+    };
+    let holes = parsed
+        .get("holes")
+        .filter(|v| v.is_array())
+        .or_else(|| parsed.get("children").filter(|v| v.is_array()))
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+    let author_tier = match parsed.get("author_tier") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Bool(b)) => Some(if *b { "true".into() } else { "false".into() }),
+        Some(other) => Some(other.to_string()),
+    };
+    (holes, author_tier)
+}
+
 impl DecodeRow for SkeletonHoleReceipt {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
+        let raw_json: Option<&str> = row.try_get("result_json")?;
+        let (holes, author_tier) = parse_skeleton_result_json(raw_json);
         Ok(Self {
-            author_tier: row.try_get("author_tier")?,
+            author_tier,
             model_id: row.try_get("model_id")?,
             member_key: row.try_get("member_key")?,
-            holes: row.try_get("holes")?,
+            holes,
         })
     }
 }
@@ -327,5 +358,29 @@ impl DecodeRow for ProverInstanceRecord {
             issuer_hash: row.try_get("issuer_hash")?,
             last_seen_at: row.try_get("last_seen_at")?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_skeleton_result_json;
+    use serde_json::json;
+
+    #[test]
+    fn skeleton_result_json_matches_sql_holes_children_and_tier_fallbacks() {
+        let (holes, tier) = parse_skeleton_result_json(Some(
+            r#"{"holes":[{"node_id":"h1"}],"children":[{"node_id":"c1"}],"author_tier":"S"}"#,
+        ));
+        assert_eq!(holes, json!([{"node_id": "h1"}]));
+        assert_eq!(tier.as_deref(), Some("S"));
+
+        let (fallback, bool_tier) = parse_skeleton_result_json(Some(
+            r#"{"holes":"not-array","children":[{"node_id":"c2"}],"author_tier":true}"#,
+        ));
+        assert_eq!(fallback, json!([{"node_id": "c2"}]));
+        assert_eq!(bool_tier.as_deref(), Some("true"));
+
+        assert_eq!(parse_skeleton_result_json(Some("{bad")), (json!([]), None));
+        assert_eq!(parse_skeleton_result_json(None), (json!([]), None));
     }
 }

@@ -1,11 +1,32 @@
 use super::*;
-use axum::http::{Method, Uri};
+use axum::extract::Request;
+use axum::http::{header, HeaderValue, Method, Uri, Version};
+use axum::response::{IntoResponse, Response};
+
+mod retired_worker;
 
 const RETIRED_ADAPTER_ROUTE_MESSAGE: &str = "This route has retired from pm-host. Use the standalone ProofMesh-Adapter-Goldbach service instead.";
 
-/// Keep 404 for clients that use it to stop legacy setup. Match only retired
-/// method/path pairs. Do not inspect credentials, query parameters or bodies.
-async fn missing_route(method: Method, uri: Uri) -> ApiError {
+async fn missing_route(request: Request) -> Response {
+    let mut response = missing_route_error(request.method().clone(), request.uri()).into_response();
+    if request.version() == Version::HTTP_11
+        && request.method() == Method::POST
+        && matches!(
+            request.uri().path(),
+            "/api/verifiers/heartbeat" | "/api/verifiers/jobs/claim"
+        )
+        && !retired_worker::finish_request(request.into_body()).await
+    {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
+/// Keep the existing 404 contract. The decision never depends on credentials,
+/// query parameters or the contents of the discarded request.
+fn missing_route_error(method: Method, uri: &Uri) -> ApiError {
     let message = match (method, uri.path()) {
         (Method::GET | Method::POST, "/api/github/join")
         | (Method::POST, "/api/invites/redeem") => {
@@ -130,6 +151,10 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/web/bootstrap",
                 read_route!(routes::runtime::web_bootstrap),
+            )
+            .route(
+                "/api/rewards/incentive-policy",
+                read_route!(routes::runtime::incentive_policy),
             );
     }
     if routes.contains(&RouteGroup::ClusterLive) {
@@ -185,6 +210,18 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/tasks/{task_id}",
                 read_route_with_path!(routes::tasks::overview),
+            )
+            .route(
+                "/api/tasks/{task_id}/tree",
+                read_route_with_path!(routes::tasks::tree),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes",
+                read_route_with_path!(routes::tasks::nodes),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/path",
+                axum::routing::get(routes::tasks::node_path),
             )
             .route(
                 "/api/tasks/{task_id}/nodes/{node_id}",
@@ -316,11 +353,21 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/admin/overview",
                 read_route!(routes::account::admin_overview),
             )
+            .route("/api/admin/settings", any(routes::account::admin_settings))
             .route(
-                "/api/admin/model-tiers/reload",
-                axum::routing::post(routes::account::admin_model_tiers_reload),
+                "/api/admin/model-tiers",
+                read_route!(routes::model_tiers::admin_model_tiers),
             )
-            .route("/api/admin/settings", any(routes::account::admin_settings));
+            .route(
+                "/api/admin/model-tiers/{model_id}",
+                any(routes::model_tiers::admin_model_tier),
+            );
+    }
+    if state.points().and_then(|rt| rt.pmev_token()).is_some() {
+        app = app.route(
+            "/internal/verifiers/settle-window",
+            post_route!(routes::settlement::settle_window),
+        );
     }
     if state.verifier_quarantine_token().is_some() {
         app = app.route(

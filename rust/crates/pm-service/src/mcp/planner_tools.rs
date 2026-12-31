@@ -328,13 +328,16 @@ where
                         ));
                     }
                     let node = all_nodes
-                        .into_iter()
+                        .iter()
                         .find(|node| node.node_id == target_node_id)
                         .ok_or_else(|| DomainError::NotFound(target_node_id.into()))?;
-                    return Ok(json!({
-                        "task": task,
-                        "node": node,
-                    }));
+                    let mut summary = json!({"task": task, "node": node});
+                    if let Some(hint) =
+                        crate::verifier::import_hints::node_hint(&task, node, &all_nodes)
+                    {
+                        summary["import_hint"] = json!(hint);
+                    }
+                    return Ok(summary);
                 }
                 let mut counts = std::collections::BTreeMap::<String, usize>::new();
                 let mut active_parents = std::collections::BTreeSet::<String>::new();
@@ -420,7 +423,39 @@ where
                 crate::planner::task_credits(&self.repo, task_id).await
             }
             "get_leaderboard" => {
-                crate::live::leaderboard_with_context(&self.repo, &self.leaderboard, now).await
+                let historical_only = match optional_string(args, "scope")?.as_deref() {
+                    None | Some("") | Some("season") => false,
+                    Some("historical" | "legacy" | "all_time") => true,
+                    Some(_) => {
+                        return Err(DomainError::BadRequest("invalid_leaderboard_scope".into()))
+                    }
+                };
+                let points_board = if historical_only {
+                    None
+                } else {
+                    match &session.points {
+                        Some(points) => points.leaderboard().await,
+                        None => None,
+                    }
+                };
+                let native =
+                    crate::live::leaderboard_with_context(&self.repo, &self.leaderboard, now).await;
+                match (points_board, native) {
+                    (Some(points), Ok(native)) => {
+                        let mut payload = crate::points::combine_leaderboards(points, &native);
+                        self.leaderboard.redact_value(&mut payload);
+                        Ok(payload)
+                    }
+                    (Some(mut points), Err(_)) => {
+                        self.leaderboard.redact_value(&mut points);
+                        Ok(points)
+                    }
+                    (None, Ok(mut native)) => {
+                        self.leaderboard.redact_value(&mut native);
+                        Ok(native)
+                    }
+                    (None, Err(error)) => Err(error),
+                }
             }
             "get_dispatch_queue" => {
                 let query = claim_query(args)?;
@@ -622,14 +657,8 @@ where
                         || has_non_empty_str("glue_helpers")
                         || has_non_empty_list("keep_children")
                         || has_non_empty_list("shared_child_ids"));
+                let (operation_id, expected_version) = parse_replan_options(args)?;
                 if has_decomp_payload {
-                    if args.get("operation_id").is_some() || args.get("expected_version").is_some()
-                    {
-                        return Err(DomainError::BadRequest(
-                            "operation_id and expected_version only apply to bare replan resets"
-                                .into(),
-                        ));
-                    }
                     let keep_children = optional_str_list(args, "keep_children")?;
                     let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
                     let children = parse_optional_child_specs(args)?;
@@ -637,7 +666,7 @@ where
                     let glue_helpers = optional_string(args, "glue_helpers")?.unwrap_or_default();
                     Ok(crate::planner::PlannerWriteService::new(self.repo.clone())
                         .with_external_verifier_opt(self.external_verifier.clone())
-                        .execute_replan_decomposition(
+                        .execute_replan_decomposition_with_options(
                             &actor(session),
                             node_id,
                             keep_children,
@@ -645,12 +674,13 @@ where
                             children,
                             glue_proof,
                             glue_helpers,
+                            operation_id,
+                            expected_version,
                             now,
                         )
                         .await?)
                 } else {
                     let req = parse_reset_replan_request(node_id, args, now)?;
-                    let (operation_id, expected_version) = parse_reset_options(args)?;
                     Ok(json!(
                         self.repo
                             .replan_node_with_options(
@@ -754,8 +784,8 @@ mod claim_query_tests {
     }
 }
 
-fn parse_reset_options(args: &Value) -> Result<(Option<&str>, Option<i32>), DomainError> {
-    // Explicit null must not silently downgrade a guarded reset to a legacy one.
+fn parse_replan_options(args: &Value) -> Result<(Option<&str>, Option<i32>), DomainError> {
+    // Explicit null must not silently downgrade a guarded replan to a legacy one.
     let operation_id = args
         .get("operation_id")
         .map(|_| required(args, "operation_id"))
@@ -910,10 +940,10 @@ mod tests {
     }
 
     #[test]
-    fn reset_options_reject_malformed_guards_without_falling_back_to_legacy() {
-        assert_eq!(parse_reset_options(&json!({})).unwrap(), (None, None));
+    fn replan_options_reject_malformed_guards_without_falling_back_to_legacy() {
+        assert_eq!(parse_replan_options(&json!({})).unwrap(), (None, None));
         assert_eq!(
-            parse_reset_options(&json!({"operation_id":"r-1","expected_version":1})).unwrap(),
+            parse_replan_options(&json!({"operation_id":"r-1","expected_version":1})).unwrap(),
             (Some("r-1"), Some(1))
         );
         for invalid in [
@@ -927,7 +957,7 @@ mod tests {
             json!({"expected_version":2147483648_i64}),
         ] {
             assert!(matches!(
-                parse_reset_options(&invalid),
+                parse_replan_options(&invalid),
                 Err(DomainError::BadRequest(_))
             ));
         }

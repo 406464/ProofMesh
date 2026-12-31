@@ -117,6 +117,18 @@ impl RefutationScope {
 }
 
 impl DecompositionVerificationContext {
+    /// A glue obligation mentions the retained children, but the graph write
+    /// also discards proofs. Bind those separately without changing the Lean job key.
+    pub fn replan_write_digest(context: String, affected: Option<&str>) -> String {
+        match affected {
+            Some(snapshot) => format!(
+                "{:x}",
+                Sha256::digest(format!("pm-replan-prune-v1:{context}:{snapshot}"))
+            ),
+            None => context,
+        }
+    }
+
     /// Bind a glue verdict to the exact graph inputs and import policy. A lease
     /// renewal or a draft budget update does not change the Lean obligation.
     pub fn replan_context_digest(&self) -> Result<String, crate::DomainError> {
@@ -246,7 +258,8 @@ pub struct SubmissionStatusSnapshot {
 }
 
 /// Parameters required to atomically reserve a new `external_verification_jobs`
-/// dispatch row and update node lease activity / verification attempt budgets.
+/// dispatch row and any draft attempt. Lease activity is credited only after
+/// the verifier acknowledges the request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateExternalVerificationJobRequest {
     pub job_id: String,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::lease_clock::lease_now;
 
 pub(super) async fn prover_snapshot_raw(
     repo: &PgRepositories,
@@ -22,8 +23,8 @@ pub(super) async fn prover_snapshot_raw(
     }
     let prefix = format!("{member_id}:");
     let lease_rows = sqlx::query(
-        "SELECT claimed_by, node_id FROM nodes \
-             WHERE status = 'LEASED' AND lease_expires_at > $1 \
+        "SELECT claimed_by, node_id, job_id IS NOT NULL AS verifying, released FROM proof_quota \
+             WHERE quota_until > $1 \
                AND (claimed_by = $2 OR strpos(claimed_by, $3) = 1)",
     )
     .bind(now)
@@ -31,15 +32,25 @@ pub(super) async fn prover_snapshot_raw(
     .bind(&prefix)
     .fetch_all(&mut *tx)
     .await?;
-    let active_leases = lease_rows
-        .iter()
-        .map(|r| {
-            Ok(ProverLeaseEntry {
-                claimed_by: r.try_get("claimed_by")?,
-                node_id: r.try_get("node_id")?,
-            })
-        })
-        .collect::<Result<Vec<_>, DataError>>()?;
+    let mut active_leases = Vec::new();
+    let mut verifying = Vec::new();
+    for row in lease_rows {
+        let entry = ProverLeaseEntry {
+            claimed_by: row.try_get("claimed_by")?,
+            node_id: row.try_get("node_id")?,
+        };
+        let occupied = !row.try_get::<bool, _>("released")?;
+        if row.try_get("verifying")? {
+            verifying.push(ProverVerificationEntry {
+                claimed_by: entry.claimed_by.clone(),
+                node_id: entry.node_id.clone(),
+                quota_occupied: occupied,
+            });
+        }
+        if occupied {
+            active_leases.push(entry);
+        }
+    }
     let mut solved_last_hour = BTreeMap::new();
     if activity {
         let solved_rows = sqlx::query(
@@ -64,6 +75,7 @@ pub(super) async fn prover_snapshot_raw(
     Ok(ProverSnapshotRaw {
         instances,
         active_leases,
+        verifying,
         solved_last_hour,
     })
 }
@@ -164,23 +176,24 @@ pub(super) async fn prover_attach(
     if !row.enabled {
         return Err(DataError::Conflict("slot is not enabled".into()));
     }
+    let checked_at = lease_now(&mut tx, now).await?;
     if row.session_hash.is_some()
         && row
             .last_seen_at
-            .is_some_and(|seen| seen > now - PROVER_HEARTBEAT_TTL_SECS)
+            .is_some_and(|seen| seen > checked_at - PROVER_HEARTBEAT_TTL_SECS)
     {
         return Err(DataError::Conflict(
             "slot already has a connected Prover".into(),
         ));
     }
-    release_prover_agent_tx(&mut tx, &row.agent_id, now).await?;
+    release_prover_agent_tx(&mut tx, &row.agent_id, checked_at).await?;
     sqlx::query(
         "UPDATE prover_instances SET session_hash = $1, issuer_hash = $2, last_seen_at = $3 \
              WHERE LOWER(member_id) = LOWER($4) AND slot = $5",
     )
     .bind(new_session_hash)
     .bind(issuer_hash)
-    .bind(now)
+    .bind(checked_at)
     .bind(member_id)
     .bind(slot)
     .execute(&mut *tx)
@@ -193,15 +206,15 @@ pub(super) async fn prover_session_hash(
     member_id: &str,
     agent_id: &str,
 ) -> Result<Option<Option<String>>, DataError> {
-    let mut tx = repo.pool.begin_read_only().await?;
+    let pool = repo.pool.read_pool().unwrap_or_else(|| repo.pool.pool());
     let row = sqlx::query(
-        "SELECT session_hash FROM prover_instances WHERE LOWER(member_id) = LOWER($1) AND agent_id = $2",
+        "SELECT session_hash FROM prover_instances \
+         WHERE LOWER(member_id) = LOWER($1) AND agent_id = $2",
     )
     .bind(member_id)
     .bind(agent_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(pool)
     .await?;
-    tx.commit().await?;
     match row {
         None => Ok(None),
         Some(r) => Ok(Some(r.try_get("session_hash")?)),
@@ -249,34 +262,41 @@ pub(super) async fn prover_pulse(
     now: f64,
 ) -> Result<ProverPulseResult, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
+    // Sample after the slot lock: a pulse queued behind another writer
+    // must neither revive an expired session nor move last_seen_at backwards.
     let row = sqlx::query(
-        "UPDATE prover_instances SET last_seen_at = $1 \
-             WHERE session_hash = $2 AND last_seen_at > $3 \
-             RETURNING enabled, agent_id",
+        "SELECT enabled, agent_id, last_seen_at FROM prover_instances
+         WHERE session_hash = $1 FOR UPDATE",
     )
-    .bind(now)
     .bind(session_hash)
-    .bind(now - PROVER_HEARTBEAT_TTL_SECS)
     .fetch_optional(&mut *tx)
-    .await?;
-    let Some(row) = row else {
+    .await?
+    .ok_or_else(|| DataError::NotFound("Prover session expired".into()))?;
+    let checked_at = lease_now(&mut tx, now).await?;
+    let last_seen: Option<f64> = row.try_get("last_seen_at")?;
+    if !last_seen.is_some_and(|seen| seen > checked_at - PROVER_HEARTBEAT_TTL_SECS) {
         return Err(DataError::NotFound("Prover session expired".into()));
-    };
+    }
+    sqlx::query("UPDATE prover_instances SET last_seen_at = $1 WHERE session_hash = $2")
+        .bind(checked_at)
+        .bind(session_hash)
+        .execute(&mut *tx)
+        .await?;
     let enabled = row.try_get::<i32, _>("enabled")? != 0;
     let agent_id: String = row.try_get("agent_id")?;
     let held: Option<String> = sqlx::query(
-        "SELECT node_id FROM nodes \
-             WHERE status = 'LEASED' AND claimed_by = $1 AND lease_expires_at > $2 LIMIT 1",
+        "SELECT node_id FROM proof_quota \
+             WHERE NOT released AND claimed_by = $1 AND quota_until > $2 LIMIT 1",
     )
     .bind(&agent_id)
-    .bind(now)
+    .bind(checked_at)
     .fetch_optional(&mut *tx)
     .await?
     .map(|r| r.try_get("node_id"))
     .transpose()?;
     let stop = disconnect || (!enabled && held.is_none());
     if stop {
-        release_prover_agent_tx(&mut tx, &agent_id, now).await?;
+        release_prover_agent_tx(&mut tx, &agent_id, checked_at).await?;
         sqlx::query(
             "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL \
                  WHERE session_hash = $1",

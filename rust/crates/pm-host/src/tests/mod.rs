@@ -1,9 +1,14 @@
 mod admin_node_pg;
+mod catalog_leaderboard;
 mod count_counterexample_pg;
 mod github_account_pg;
+mod lease_clock_pg;
 mod live_singleflight;
+mod model_tiers_pg;
 mod multi_merge_pg;
 mod presence_pg;
+mod proof_tree_pages;
+mod task_http;
 mod tier_reload_pg;
 mod verifiers_admin_pg;
 
@@ -91,6 +96,7 @@ fn unwired_config() -> HostConfig {
         metacognition: false,
         client_artifacts_hosted: false,
         installer_origin: None,
+        installer_channel: None,
         build_commit: None,
         deployed_at: None,
         github_login: false,
@@ -108,12 +114,24 @@ fn unwired_config() -> HostConfig {
         backend: "lean".to_string(),
         reclaim_interval: Duration::from_secs(5),
         background_tasks: false,
+        background_lock_file: None,
         mcp_lease_ttl: Duration::from_secs(1800),
+        lease_reclaim_cooldown_secs: 300,
+        lease_preemption_enabled: false,
+        lease_preemption_hold_threshold_secs: 3600,
+        lease_preemption_grace_secs: 1800,
+        lease_preemption_claim_window_secs: 1800,
         dispatch_guard_ttl: Some(Duration::from_secs(
             pm_domain::projects::DEFAULT_DISPATCH_GUARD_TTL_SECS,
         )),
         max_active_leases_per_member: None,
+        max_active_leases_per_planner: None,
+        release_after_submit: false,
         planner_can_create_tasks: true,
+        scoring_mode: Default::default(),
+        points_service_url: None,
+        points_service_token: None,
+        pmev_settlement_token: None,
         external_verifier: None,
         delivery_verifiers: Vec::new(),
         verifier_quarantine_token: None,
@@ -135,7 +153,7 @@ fn prover_auth() -> AuthContext {
 
 async fn run_with_pg_pool<F, Fut>(prefix: &str, f: F)
 where
-    F: FnOnce(pm_data::PgPoolHandle) -> Fut + 'static,
+    F: FnOnce(pm_data::PgPoolHandle, pm_data::PgPoolConfig) -> Fut + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
 {
     use pm_data::{PgPoolConfig, PgPoolHandle};
@@ -171,7 +189,7 @@ where
             )
             .await
             .unwrap();
-            f(pool.clone()).await;
+            f(pool.clone(), fixture_config).await;
             pool.close().await;
         }))
         .await;
@@ -200,7 +218,7 @@ fn pg_registry_service(
 
 #[tokio::test]
 async fn health_reports_verifier_extras() {
-    run_with_pg_pool("pm_host_health", |pool| async move {
+    run_with_pg_pool("pm_host_health", |pool, _| async move {
         let service = pg_registry_service(
             pool,
             Duration::from_secs(2),

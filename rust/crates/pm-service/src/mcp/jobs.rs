@@ -1,3 +1,5 @@
+mod refutation;
+
 use super::*;
 use pm_domain::{SubmissionExternalJobSnapshot, SubmissionReceiptKey};
 
@@ -214,13 +216,17 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Val
             let error_code = if ok {
                 Value::Null
             } else {
-                let code = match map.get("execution_class").and_then(Value::as_str) {
-                    Some("ENV_FAULT") => "WORKER_ENV_FAULT",
-                    Some("RESOURCE_LIMIT") => "RESOURCE_LIMIT",
-                    Some("TRANSPORT") => "TRANSPORT_TIMEOUT",
-                    Some("LEASE_CONFLICT") => "LEASE_CONFLICT",
-                    _ => "COMPILE_ERROR",
-                };
+                // Replan stores more specific Host/queue failures than the
+                // legacy execution classes can express. Keep old rows readable.
+                let code = map
+                    .get("error_code")
+                    .and_then(Value::as_str)
+                    .filter(|_| pm_domain::is_replan_verification_job(&job.operation))
+                    .unwrap_or_else(|| {
+                        crate::verifier::verification_error_code(
+                            map.get("execution_class").and_then(Value::as_str),
+                        )
+                    });
                 Value::String(code.into())
             };
             let retryable = match map.get("retryable") {
@@ -302,6 +308,7 @@ pub struct ProofDeliveryCommand {
     pub proof_body: String,
     pub helpers: String,
     pub imports: Option<Vec<String>>,
+    pub auto_narrow_init: bool,
     pub agent_id: Option<String>,
     pub lease_epoch: Option<i32>,
     pub submission_id: Option<String>,
@@ -318,24 +325,7 @@ pub(super) fn decode_proof_delivery_command(
     args: &Value,
 ) -> Result<ProofDeliveryCommand, NativeToolError> {
     if operation == ProofDeliveryOperation::VerifyRefutation {
-        // Only the Host can supply the statement, dependencies and import policy.
-        let allowed = [
-            "node_id",
-            "agent_id",
-            "lease_epoch",
-            "submission_id",
-            "proof_body",
-        ];
-        if args.as_object().is_none_or(|obj| {
-            obj.iter().any(|(key, value)| {
-                !allowed.contains(&key.as_str())
-                    && !(key == "operation" && value.as_str() == Some(operation.as_str()))
-            })
-        }) {
-            return Err(DomainError::BadRequest(
-                "refutation accepts only node_id, agent_id, lease_epoch, submission_id and proof_body".into()
-            ).into());
-        }
+        refutation::check_arguments(args)?;
     }
     let node_id = required_str(args, "node_id")?.to_string();
     let proof_body = required_str(args, "proof_body")?.to_string();
@@ -345,6 +335,13 @@ pub(super) fn decode_proof_delivery_command(
     } else {
         None
     };
+    let auto_narrow_init = optional_bool(args, "auto_narrow_init")?.unwrap_or(false);
+    if auto_narrow_init && (operation != ProofDeliveryOperation::VerifyDraft || imports.is_some()) {
+        return Err(DomainError::BadRequest(
+            "auto_narrow_init requires a draft with imports omitted".into(),
+        )
+        .into());
+    }
     let agent_id = match args.get("agent_id") {
         None => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -362,6 +359,7 @@ pub(super) fn decode_proof_delivery_command(
         proof_body,
         helpers,
         imports,
+        auto_narrow_init,
         agent_id,
         lease_epoch,
         submission_id,
@@ -415,6 +413,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         args: &Value,
         now: f64,
     ) -> Result<Value, DomainError> {
+        let clock = DispatchClock::new(now);
         if session.is_verifier_role() {
             return Err(DomainError::Forbidden(
                 "verifier role restricted to worker endpoints".into(),
@@ -437,6 +436,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "input_tokens",
             "output_tokens",
             "imports",
+            "auto_narrow_init",
         ];
         if obj.keys().any(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
             return Err(DomainError::BadRequest(
@@ -448,7 +448,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         )?;
         let command =
             decode_proof_delivery_command(operation, args).map_err(native_error_to_domain)?;
-        self.deliver_proof(session, command, now)
+        self.deliver_proof(session, command, clock)
             .await
             .map_err(native_error_to_domain)
     }
@@ -462,12 +462,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         job_id: &str,
         now: f64,
     ) -> Result<Value, DomainError> {
+        let clock = DispatchClock::new(now);
         if session.is_verifier_role() {
             return Err(DomainError::Forbidden(
                 "verifier role restricted to worker endpoints".into(),
             ));
         }
-        self.read_verification_job(session, job_id, now, false)
+        self.read_verification_job(session, job_id, clock, false)
             .await
             .map_err(native_error_to_domain)
     }
@@ -478,15 +479,14 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         job_id: &str,
-        now: f64,
+        clock: DispatchClock,
         include_refutation_source: bool,
     ) -> Result<Value, NativeToolError> {
         // Authorize against the stored DB row FIRST before triggering any
         // outbound external verifier poll or state settlement.
-        let started = std::time::Instant::now();
         let stored = self
             .repo
-            .get_verification_job(job_id, now)
+            .get_verification_job(job_id, clock.now())
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
@@ -496,53 +496,69 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
         let job = if stored.pending {
             if let Some(verifier) = &self.config.external_verifier {
-                let now = now + started.elapsed().as_secs_f64();
-                verifier.poll_mcp_job(job_id, now).await?.unwrap_or(stored)
+                verifier
+                    .poll_mcp_job(job_id, clock.now())
+                    .await?
+                    .unwrap_or(stored)
             } else {
                 stored
             }
         } else {
             stored
         };
-        Ok(verification_job_payload(&job))
+        let payload = self
+            .with_proof_quota(session, verification_job_payload(&job))
+            .await?;
+        Ok(self
+            .with_verification_job_reward(session, &job, payload)
+            .await)
     }
 
-    /// Called only after job authorization. Never poll the verifier or reconstruct
-    /// from live nodes: the original statement and its dependencies can change.
-    async fn read_refutation_evidence(
+    async fn with_verification_job_reward(
         &self,
+        session: &McpSession,
         job: &PublicVerificationJobRecord,
-    ) -> Result<Value, NativeToolError> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-        let mut response = verification_job_payload(job);
-        let result = &response["result"];
-        let unavailable =
-            || DomainError::Conflict("no verified refutation source available for this job".into());
-        if job.operation != "verify_refutation"
-            || job.pending
-            || job.status != "DONE"
-            || result["ok"] != true
-            || result["trusted"] != true
-        {
-            return Err(unavailable().into());
+        payload: Value,
+    ) -> Value {
+        if job.operation != "submit_proof" {
+            return payload;
         }
-        let digest = result["refutation"]["content_sha256"]
-            .as_str()
-            .ok_or_else(unavailable)?;
-        let source = self
-            .repo
-            .get_refutation_source(job)
-            .await
-            .map_err(DataError::into_domain)?
-            .filter(|s| crate::verifier::assembly::matches_frozen_source(s, digest))
-            .ok_or_else(unavailable)?;
-        // Preserve the signed bytes without injecting raw peer-supplied comments
-        // into a reviewing agent's text context.
-        response["refutation_source"] = json!({
-            "lean_utf8_base64": STANDARD.encode(source.as_bytes()),
-            "untrusted": true,
-        });
-        Ok(response)
+        let verified = payload.pointer("/result/ok").and_then(Value::as_bool) == Some(true);
+        self.with_proof_reward(
+            session,
+            (
+                &job.node_id,
+                job.node_version,
+                job.authenticated_member.as_deref(),
+            ),
+            job.pending,
+            verified,
+            payload,
+        )
+        .await
+    }
+
+    async fn with_proof_reward(
+        &self,
+        session: &McpSession,
+        (node_id, node_version, member): (&str, i32, Option<&str>),
+        pending: bool,
+        verified: bool,
+        mut payload: Value,
+    ) -> Value {
+        if !(pending || verified) || !session.reward_mode().await {
+            return payload;
+        }
+        if pending {
+            payload["reward_settlement"] = json!(
+                "Verification is pending. Check get_verification_job for the outcome and any points award."
+            );
+        } else if let (Some(points), Some(member)) = (session.points.as_deref(), member) {
+            if let Some(reward) = points.proof_reward(node_id, node_version, member).await {
+                payload["reward_settlement"] = reward;
+            }
+        }
+        payload
     }
 
     pub(super) async fn job_access(
@@ -609,7 +625,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         cmd: ProofDeliveryCommand,
-        now: f64,
+        clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
         check_scoped_fragment(&cmd.proof_body, "proof_body", false)?;
         check_scoped_fragment(&cmd.helpers, "helpers", true)?;
@@ -642,6 +658,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         if let Some(ref imports) = validated_imports {
             payload["imports"] = json!(imports);
         }
+        if cmd.auto_narrow_init {
+            payload["auto_narrow_init"] = json!(true);
+        }
         if cmd.operation == ProofDeliveryOperation::SubmitProof {
             let (inp, outp, tot) =
                 validate_token_usage(cmd.tokens_used, cmd.input_tokens, cmd.output_tokens)?;
@@ -649,27 +668,30 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
 
         let request_digest = submission_payload_digest(&payload);
-        let job = if let Some(verifier) = &self.config.external_verifier {
+        let (job, import_hint) = if let Some(verifier) = &self.config.external_verifier {
             verifier
-                .dispatch_mcp_proof(crate::verifier::McpProofDispatchInput {
-                    operation: cmd.operation.as_str().to_string(),
-                    node_id: cmd.node_id,
-                    proof_body: cmd.proof_body,
-                    helpers: cmd.helpers,
-                    imports: validated_imports,
-                    agent_id,
-                    member_id,
-                    authenticated_member: session.auth.member_id.clone(),
-                    instance_session: session.instance_session.clone(),
-                    primary_role: session.auth.primary_role.clone(),
-                    lease_epoch: cmd.lease_epoch,
-                    submission_id: cmd.submission_id,
-                    explicit_submission,
-                    request_digest,
-                    payload_json: payload.to_string(),
-                    lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                    now,
-                })
+                .dispatch_mcp_proof_with_hints(
+                    crate::verifier::McpProofDispatchInput {
+                        operation: cmd.operation.as_str().to_string(),
+                        node_id: cmd.node_id,
+                        proof_body: cmd.proof_body,
+                        helpers: cmd.helpers,
+                        imports: validated_imports,
+                        agent_id,
+                        member_id,
+                        authenticated_member: session.auth.member_id.clone(),
+                        instance_session: session.instance_session.clone(),
+                        primary_role: session.auth.primary_role.clone(),
+                        lease_epoch: cmd.lease_epoch,
+                        submission_id: cmd.submission_id,
+                        explicit_submission,
+                        request_digest,
+                        payload_json: payload.to_string(),
+                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                        now: clock.now(),
+                    },
+                    cmd.auto_narrow_init,
+                )
                 .await?
         } else if refutation {
             return Err(DomainError::ServiceUnavailable(
@@ -677,7 +699,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             )
             .into());
         } else {
-            self.repo
+            let job = self
+                .repo
                 .enqueue_verification_job(&EnqueueVerificationJobRequest {
                     operation: cmd.operation.as_str().to_string(),
                     node_id: cmd.node_id,
@@ -692,13 +715,21 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     request_digest,
                     request_json: payload.to_string(),
                     lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                    now,
+                    now: clock.now(),
                 })
                 .await
-                .map_err(DataError::into_domain)?
+                .map_err(DataError::into_domain)?;
+            (job, None)
         };
         authorize_verification_job(session, &job)?;
-        Ok(verification_job_payload(&job))
+        let mut reply = verification_job_payload(&job);
+        if let Some(hint) = import_hint {
+            reply["import_hint"] = hint;
+        }
+        let payload = self.with_proof_quota(session, reply).await?;
+        Ok(self
+            .with_verification_job_reward(session, &job, payload)
+            .await)
     }
 }
 
@@ -881,7 +912,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             snapshot.receipt_result_json.as_deref(),
         );
         let job_id = snapshot.job.as_ref().map(|job| job.job_id.as_str());
-        Ok(json!({
+        let payload = json!({
             "status": status,
             "pending": matches!(status, "queued" | "running"),
             "operation": operation,
@@ -892,7 +923,28 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "job_id": job_id,
             "child_node_ids": child_node_ids,
             "result": result,
-        }))
+        });
+        let payload = self.with_proof_quota(session, payload).await?;
+        if let Some(job) = snapshot
+            .job
+            .as_ref()
+            .filter(|_| operation == "submit_proof")
+        {
+            return Ok(self
+                .with_proof_reward(
+                    session,
+                    (
+                        &job.node_id,
+                        job.node_version,
+                        job.authenticated_member.as_deref(),
+                    ),
+                    matches!(status, "queued" | "running"),
+                    status == "succeeded",
+                    payload,
+                )
+                .await);
+        }
+        Ok(payload)
     }
 }
 

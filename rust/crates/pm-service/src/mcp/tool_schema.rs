@@ -154,10 +154,27 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     json!({"name":name,"description":description,"inputSchema":schema})
 }
 
+pub(super) fn definition_for_mode(name: &str, session: &McpSession, reward_mode: bool) -> Value {
+    let mut tool = definition(name, session);
+    if reward_mode {
+        let reward = match name {
+            "list_work" | "inspect_task" => " Reward quotes identify HIGH_BOUNTY nodes. The 3-hour lock deadline is reward_quote.expires_at. Compare it with reward_quote_as_of (Unix seconds) to calculate remaining time when provided.",
+            "claim_node" => " A successful claim can confirm a 3-hour personal reward quote. Use reward_quote.expires_at and reward_quote_as_of (Unix seconds) to calculate remaining time.",
+            "submit_proof" => " Reward settlement follows successful verification of a final proof only. Prioritize HIGH_BOUNTY nodes when choosing future work.",
+            _ => "",
+        };
+        if !reward.is_empty() {
+            let desc = tool["description"].as_str().unwrap_or_default();
+            tool["description"] = json!(format!("{desc}{reward}"));
+        }
+    }
+    tool
+}
+
 /// O(1) cached 16-hex SHA-256 fingerprint of the `tools/list` schema visible
-/// to `session`, keyed across all 4 schema-affecting booleans (`C-014`).
-pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
-    static CACHE: [OnceLock<String>; 16] = [const { OnceLock::new() }; 16];
+/// to `session`, keyed across all schema-affecting booleans (`C-014`).
+pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) -> &'static str {
+    static CACHE: [OnceLock<String>; 32] = [const { OnceLock::new() }; 32];
     let is_planner =
         matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
     let can_create = session.can_create_tasks();
@@ -166,7 +183,8 @@ pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
     let idx = usize::from(is_planner)
         | (usize::from(can_create) << 1)
         | (usize::from(unbound) << 2)
-        | (usize::from(approve_replan) << 3);
+        | (usize::from(approve_replan) << 3)
+        | (usize::from(reward_mode) << 4);
     CACHE[idx]
         .get_or_init(|| {
             let role = if session.is_instance() {
@@ -177,7 +195,7 @@ pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
             let names = super::catalog::tools_for_role(role, approve_replan, can_create);
             let tools: Vec<Value> = names
                 .into_iter()
-                .map(|name| definition(name, session))
+                .map(|name| definition_for_mode(name, session, reward_mode))
                 .collect();
             let digest = Sha256::digest(json!(tools).to_string().as_bytes());
             hex::encode(&digest[..8])
@@ -188,7 +206,7 @@ pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
 fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
     match name {
         "claim_node" => (
-            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. Only planners can force a takeover or override lease duration.",
+            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. After release, RECLAIM_COOLDOWN gives the last member a retry delay in seconds. Auto-claim skips cooling nodes and returns retry_after_seconds if none can be claimed during cooldown. Only planners can force a takeover or override lease duration.",
             &[],
             json!({
                 "node_id":nonempty(), "task_ids":strings(), "task_id":nonempty(),
@@ -205,12 +223,18 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "manage_lease" => (
-            "Manage proof node leases: renew a lease (action='renew', requires node_id), inspect a node's lease status (action='status', requires node_id), or list the authenticated member's active leases (action='list'; supply member_id only for an unbound host session).",
+            "Renew or inspect a node lease (renew/status with node_id), or list active leases (list). For an acknowledged final proof use release_after_submit with job_id when can_release_after_submit is true. This frees capacity and keeps the node locked. When enabled, request_preemption and execute_preemption require node_id and the same Prover agent. Supply current model_id and harness on both calls. Both check claim_node eligibility (omitted model uses U). Execute within [grace_until, claim_until] to start the new lease with the supplied attribution and budgets.",
             &["action"],
             json!({
-                "action":{"type":"string","enum":["renew","status","list"]},
+                "action":{"type":"string","enum":["renew","status","list","release_after_submit","request_preemption","execute_preemption"]},
+                "job_id":nonempty(),
                 "node_id":nonempty(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "lease_ttl_seconds":lease_duration(), "member_id":nonempty(),
+                "available_minutes":{"type":"integer","minimum":1,"maximum":10080},
+                "max_verify_attempts":{"type":"integer","minimum":1,"maximum":10000},
+                "model_id":model_id(), "model_family":{"type":"string","maxLength":96},
+                "harness":{"type":"string","maxLength":64},
+                "harness_version":{"type":"string","maxLength":64},
             }),
         ),
         "submit_proof" => (
@@ -218,6 +242,8 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             &["node_id","proof_body"],
             json!({
                 "mode":{"type":"string","enum":["final","draft","refutation"],"default":"final"},
+                "auto_narrow_init":{"type":"boolean","default":false,
+                    "description":"Draft only, omit imports. Try implicit Init for simple inherited Mathlib proofs. Check import_hint and the draft result. No automatic retry. Use imports: [] explicitly to repeat an Init-only check."},
                 "node_id":nonempty(), "proof_body":proof(), "helpers":helpers(),
                 "imports":modules(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "submission_id":submission_id(),
@@ -320,7 +346,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "list_work" => (
-            "List open proof nodes and handoff information for a known task. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
+            "List open proof nodes, handoffs and advisory Lean submission_capacity for a known task. The single-file threshold does not block node submissions. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
             &["view","task_id"],
             json!({
                 "view":{"type":"string","enum":["open_nodes"]},
@@ -338,6 +364,16 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
                 "offset":{"type":"integer","minimum":0,"default":0},
                 "include_pruned":{"type":"boolean","default":false},
+                "capacity_preview":{
+                    "type":"object","additionalProperties":false,
+                    "description":"Overview only. Pass {} for a page of active subtree costs without source. Supply node_id for dependencies and affected verified nodes. To project a replacement, include glue_proof_bytes and the UTF-8 lengths of helpers and all new child statements. Read-only, no verifier call.",
+                    "properties":{
+                        "keep_children":retained_ids(),
+                        "glue_proof_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX},
+                        "glue_helpers_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX},
+                        "new_child_statement_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX}
+                    }
+                },
                 "since_change":{"type":"integer","minimum":0},
                 "version":positive_id(),
                 "failure_class":{"type":"string","enum":FAILURE_CLASSES},
@@ -432,7 +468,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string","maxLength":4096});
             (
-                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). For a bare reset only, supply operation_id and expected_version. Reuse the same ID and arguments on retry. Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
+                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). For both bare resets and structured execution, supply operation_id for replay and expected_version to reject stale writes. Both are optional. Retry with the same ID and arguments. Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
                 &[],
                 json!({
                     "action":{"type":"string","enum":["propose","list","execute"],"default":"execute"},

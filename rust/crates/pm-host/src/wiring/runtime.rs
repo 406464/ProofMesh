@@ -1,4 +1,43 @@
 use super::*;
+use pm_service::verifier::reconciler::{MergeSweep, MERGE_POLL_MIN_INTERVAL};
+
+// Allow two early checks after enqueue and one after a write, across the
+// round-robin cursor. Keep the normal five-second tick for slower jobs.
+async fn next_merge_tick(
+    timer: &mut tokio::time::Interval,
+    last: MergeSweep,
+    previous: MergeSweep,
+) {
+    match last {
+        MergeSweep::Enqueued | MergeSweep::Applied => timer.reset(),
+        MergeSweep::Pending if previous == MergeSweep::Enqueued => {}
+        MergeSweep::Idle | MergeSweep::Pending => {
+            timer.tick().await;
+            return;
+        }
+    }
+    tokio::time::sleep(MERGE_POLL_MIN_INTERVAL).await;
+}
+
+fn spawn_points_outbox(
+    writers: &BackgroundWriters,
+    points: Arc<pm_service::points::PointsRuntime>,
+    mut stop: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    writers.spawn(stop.clone(), async move {
+        let mut timer = tokio::time::interval(Duration::from_millis(250));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = timer.tick() => {}
+            }
+            if let Err(error) = points.flush_claims().await {
+                tracing::warn!(%error, "points settlement outbox sweep failed");
+            }
+        }
+    })
+}
 
 /// Builds the full service graph, router, and optional Phase 2 background tasks
 /// (single-active `LeaseReclaimer` and opt-in loops).
@@ -24,8 +63,31 @@ async fn build_with_github(
             }
             .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
-            let repositories = PgRepositories::new(pool.clone()).with_notify_channel(channel);
+            let repositories = PgRepositories::new(pool.clone())
+                .with_notify_channel(channel)
+                .with_lease_reclaim_cooldown(config.lease_reclaim_cooldown_secs);
+            let repositories = if config.points_service_url.is_some() {
+                repositories.with_points_startup_mode(config.scoring_mode.as_str())
+            } else {
+                repositories
+            };
             verify_startup_schema_migrations(repositories.clone()).await?;
+            let points_client = match (&config.points_service_url, &config.points_service_token) {
+                (Some(url), Some(token)) => Some(pm_service::points::PointsServiceClient::new(
+                    url,
+                    token.clone(),
+                )?),
+                (None, None) => None,
+                _ => return Err("points service URL and token must be configured together".into()),
+            };
+            let points = Arc::new(
+                pm_service::points::PointsRuntime::new(
+                    Arc::new(repositories.clone()),
+                    config.scoring_mode,
+                    points_client,
+                )
+                .with_pmev_token(config.pmev_settlement_token.clone()),
+            );
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
             let mut reserved_members = Vec::new();
@@ -44,22 +106,23 @@ async fn build_with_github(
             // Shared in-memory MCP presence TTL tracker (#1093): MCP heartbeats
             // and live dashboard snapshots observe the same map without PG writes.
             let presence_tracker = Arc::new(pm_service::presence::PresenceTracker::default());
-            let base_tier_config = TierConfig {
-                tier_overrides: config.tier_overrides.clone(),
-                member_tier_overrides: config.member_tier_overrides.clone(),
-            };
-            let (tiers, tier_reload) = match config.tier_overrides_file.clone() {
-                Some(path) => {
-                    let tiers = tier_file::load(&path, &base_tier_config)?;
-                    let reload = Arc::new(ModelTierReload {
-                        base: base_tier_config,
-                        path,
-                        lock: tokio::sync::Mutex::new(()),
-                    });
-                    (tiers, Some(reload))
-                }
-                None => (base_tier_config, None),
-            };
+            let file = config
+                .tier_overrides_file
+                .as_ref()
+                .map(|path| tier_file::load(path, &TierConfig::default()))
+                .transpose()?
+                .unwrap_or_default();
+            let tiers = TierConfig::new(
+                repositories
+                    .init_model_tiers_with_file(
+                        &config.tier_overrides,
+                        &config.member_tier_overrides,
+                        &file.tier_overrides,
+                        &file.member_tier_overrides,
+                    )
+                    .await
+                    .map_err(|e| format!("failed to initialize model tiers: {e}"))?,
+            );
             let override_members: BTreeSet<String> =
                 tiers.member_tier_overrides.keys().cloned().collect();
             let mut registry =
@@ -95,35 +158,53 @@ async fn build_with_github(
                 repositories.clone(),
                 config.planner_can_create_tasks,
             ));
-            let host_settings: Arc<dyn SettingsControlService> =
-                Arc::new(HostSettingsService::new(operator_settings.clone()));
             let member_overrides = Arc::new(MemberOverrideIndex::new(
                 registry.live.tier_snapshot().digest.clone(),
                 override_members,
             ));
-            let read = Arc::new(
-                RegistryService::new(
-                    registry.clone(),
-                    config.public_live_cache,
-                    HealthExtras {
-                        l1_sandbox: config.l1_sandbox.clone(),
-                        unsafe_host_l1: config.unsafe_host_l1,
-                        metacognition: config.metacognition,
-                    },
-                )
-                .with_settings(host_settings.clone())
-                .with_member_overrides(member_overrides)
-                .with_private_live_cache_ttl(config.private_live_cache),
-            );
+            let read = RegistryService::new(
+                registry.clone(),
+                config.public_live_cache,
+                HealthExtras {
+                    l1_sandbox: config.l1_sandbox.clone(),
+                    unsafe_host_l1: config.unsafe_host_l1,
+                    metacognition: config.metacognition,
+                },
+            )
+            .with_member_overrides(member_overrides)
+            .with_private_live_cache_ttl(config.private_live_cache);
+            let admin_live_cache = Arc::new(AdminLiveCache::new(config.private_live_cache));
+            let catalog = Arc::new(CatalogWriter::new(
+                repositories.clone(),
+                &read,
+                admin_live_cache.clone(),
+            ));
+            let tier_reload = config.tier_overrides_file.clone().map(|path| {
+                Arc::new(ModelTierReload {
+                    catalog: catalog.clone(),
+                    path,
+                })
+            });
+            let host_settings: Arc<dyn SettingsControlService> =
+                Arc::new(HostSettingsService::new(operator_settings.clone(), catalog));
+            let read = Arc::new(read.with_settings(host_settings.clone()));
 
+            let host_telemetry = Arc::new(HostTelemetry::new(
+                router_telemetry.clone(),
+                Some(pool.clone()),
+            ));
+            let import_metrics = host_telemetry.lean_imports.clone();
             let verifier_bridge = match config.external_verifier.clone() {
                 Some(ext_cfg) => {
                     let interval = ext_cfg.reconcile_interval;
                     let client = pm_service::verifier::HttpExternalVerifier::new(ext_cfg)?;
-                    let bridge = Arc::new(pm_service::verifier::ExternalVerifierBridge::new(
-                        repositories.clone(),
-                        Arc::new(client),
-                    ));
+                    let bridge = Arc::new(
+                        pm_service::verifier::ExternalVerifierBridge::new(
+                            repositories.clone(),
+                            Arc::new(client),
+                        )
+                        .with_import_metrics(import_metrics.clone()),
+                    );
                     let wake = Arc::new(tokio::sync::Notify::new());
                     Some((bridge, interval, wake))
                 }
@@ -141,6 +222,7 @@ async fn build_with_github(
                     repositories.clone(),
                     Arc::new(client),
                 )
+                .with_import_metrics(import_metrics.clone())
                 .for_delivery_project(project.clone());
                 let wake = Arc::new(tokio::sync::Notify::new());
                 project_wakes
@@ -150,39 +232,49 @@ async fn build_with_github(
                 delivery_bridges.push((Arc::new(bridge), ext.reconcile_interval, wake));
             }
 
-            let host_telemetry = Arc::new(HostTelemetry::new(
-                router_telemetry.clone(),
-                Some(pool.clone()),
-            ));
             let background = if config.background_tasks {
+                let writers = BackgroundWriters::open(config.background_lock_file.as_deref())?;
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 let mut handles = Vec::new();
                 let reclaimer_handle = spawn_reclaimer_loop(
+                    &writers,
                     repositories.clone(),
                     config.reclaim_interval,
                     host_telemetry.clone(),
                     shutdown_rx.clone(),
                 );
                 handles.push(reclaimer_handle);
+                if points.configured() {
+                    handles.push(spawn_points_outbox(
+                        &writers,
+                        points.clone(),
+                        shutdown_rx.clone(),
+                    ));
+                }
                 if let Some((ref bridge, interval, ref wake)) = verifier_bridge {
                     // Full-file checks must not delay leaf or delivery reconciliation.
                     let merger = bridge.clone();
                     let mut stop = shutdown_rx.clone();
-                    handles.push(tokio::spawn(async move {
+                    handles.push(writers.spawn(shutdown_rx.clone(), async move {
                         let mut cursor = String::new();
                         let mut timer = tokio::time::interval(Duration::from_secs(5));
                         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let mut last = MergeSweep::Idle;
+                        let mut previous = MergeSweep::Idle;
                         loop {
                             tokio::select! {
                                 _ = stop.changed() => break,
-                                _ = timer.tick() => {}
+                                _ = next_merge_tick(&mut timer, last, previous) => {}
                             }
-                            if let Err(error) = merger.reconcile_merge(&mut cursor).await {
+                            previous = last;
+                            last = merger.reconcile_merge(&mut cursor).await.unwrap_or_else(|error| {
                                 tracing::warn!(%error,"full-file verifier reconciliation failed");
-                            }
+                                MergeSweep::Idle
+                            });
                         }
                     }));
                     handles.push(spawn_verifier_reconciler_loop(
+                        &writers,
                         bridge.clone(),
                         interval,
                         wake.clone(),
@@ -191,12 +283,15 @@ async fn build_with_github(
                 }
                 for (bridge, interval, wake) in delivery_bridges {
                     handles.push(spawn_verifier_reconciler_loop(
+                        &writers,
                         bridge,
                         interval,
                         wake,
                         shutdown_rx.clone(),
                     ));
                 }
+                // This is a read-only refresh of each process's local cache.
+                // Keep the standby ready even while the other slot writes.
                 if let Some(pool_client) = verifier_pool_client.clone() {
                     let mut stop = shutdown_rx.clone();
                     handles.push(tokio::spawn(async move {
@@ -226,7 +321,17 @@ async fn build_with_github(
                         "external ProofMesh-Verifier is configured but PROOFMESH_RUST_BACKGROUND_TASKS=false; v4 delivery verifications and background MCP reconciliation will not run"
                     );
                 }
-                BackgroundTasks::empty()
+                if points.configured() {
+                    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                    let writer = spawn_points_outbox(
+                        &BackgroundWriters::default(),
+                        points.clone(),
+                        shutdown_rx,
+                    );
+                    BackgroundTasks::new(shutdown_tx, vec![writer])
+                } else {
+                    BackgroundTasks::empty()
+                }
             };
 
             let metrics_svc = MetricsExportService::new();
@@ -261,11 +366,10 @@ async fn build_with_github(
                 mcp_config = mcp_config.with_import_evidence(evidence);
             }
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
-            let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
-                auth_svc.clone(),
-                mcp_svc,
-                operator_settings.clone(),
-            ));
+            let mcp: Arc<dyn McpControlService> = Arc::new(
+                HostMcpService::new(auth_svc.clone(), mcp_svc, operator_settings.clone())
+                    .with_points(points.clone()),
+            );
 
             let mut web: Option<Arc<dyn WebFlow>> = None;
             if let (Some(client_id), Some(secret)) = (
@@ -294,23 +398,25 @@ async fn build_with_github(
                     }
                 }
             }
-            let account = Arc::new(RegistryAccountService::new(
-                repositories.clone(),
-                config.max_active_leases_per_member.unwrap_or(4),
-                static_identities,
-                registry,
-                AdminOverviewDeps {
-                    summary: AdminOverviewSummary::from_config(config),
-                    operator_settings: operator_settings.clone(),
-                    github: GitHubAccountService::new(repositories.clone()),
-                },
-                read.public_live_cache.clone(),
-                read.leaderboard_cache.clone(),
-                read.live_coalescer.clone(),
-                read.dispatch_coalescer.clone(),
-                read.member_overrides.clone(),
-                tier_reload,
-            ));
+            let account = Arc::new(
+                RegistryAccountService::new(
+                    repositories.clone(),
+                    config.max_active_leases_per_member.unwrap_or(4),
+                    static_identities,
+                    registry,
+                    AdminOverviewDeps {
+                        summary: AdminOverviewSummary::from_config(config),
+                        operator_settings: operator_settings.clone(),
+                        github: GitHubAccountService::new(repositories.clone()),
+                        admin_live_cache,
+                    },
+                    read.public_live_cache.clone(),
+                    read.leaderboard_cache.clone(),
+                    read.live_coalescer.clone(),
+                    tier_reload,
+                )
+                .with_points(points.clone()),
+            );
             let runner_routes = pm_service::verifier::lanes::runner::RunnerRoutes::from_config(
                 config.background_tasks,
                 config.external_verifier.as_ref(),
@@ -343,6 +449,7 @@ async fn build_with_github(
             }
             let multi_merge = config.multi_merge.clone().map(|cfg| {
                 pm_service::verifier::MultiMergeService::new(Arc::new(repositories.clone()), cfg)
+                    .with_import_metrics(import_metrics)
             });
             let projects = Arc::new(projects_svc);
             let planner_svc = Arc::new(
@@ -357,6 +464,7 @@ async fn build_with_github(
             ));
 
             WiredServices {
+                points: Some(points),
                 projects: Some(projects),
                 web,
                 read,
@@ -370,6 +478,7 @@ async fn build_with_github(
             }
         }
         None if config.allow_unwired => WiredServices {
+            points: None,
             projects: None,
             web: None,
             read: Arc::new(UnwiredReadService),
@@ -409,6 +518,7 @@ async fn build_with_github(
         .with_mcp_service(wired.mcp)
         .with_planner_service(wired.planner)
         .with_settings_service(wired.settings)
+        .with_points(wired.points)
         .with_verifier_quarantine_token(config.verifier_quarantine_token.clone())
         .with_multi_merge(wired.multi_merge)
         .with_telemetry(router_telemetry)
@@ -419,6 +529,7 @@ async fn build_with_github(
             client_artifacts_hosted: config.client_artifacts_hosted,
             open_registration: config.github_login.then_some(config.open_registration),
             installer_origin,
+            installer_channel: config.installer_channel.clone(),
             build_commit: config.build_commit.clone(),
             deployed_at: config.deployed_at.clone(),
             verifier_pool_enabled: !config.delivery_verifiers.is_empty()
@@ -449,4 +560,29 @@ pub async fn build_host_router_with_github(
     build_with_github(config, Some(github))
         .await
         .map(|runtime| runtime.router)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn merge_checks_are_bounded_and_keep_the_normal_tick() {
+    use MergeSweep::*;
+    let mut timer = tokio::time::interval(Duration::from_secs(5));
+    let mut previous = Idle;
+    let start = tokio::time::Instant::now();
+    for (last, second) in [
+        (Idle, 0),
+        (Idle, 5),
+        (Enqueued, 6),
+        (Pending, 7),
+        (Pending, 10),
+        (Pending, 15),
+        (Applied, 16),
+        (Idle, 20),
+        (Enqueued, 21),
+        (Idle, 25),
+    ] {
+        next_merge_tick(&mut timer, last, previous).await;
+        assert_eq!(start.elapsed().as_secs(), second);
+        previous = last;
+    }
 }

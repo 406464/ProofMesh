@@ -205,6 +205,67 @@ async fn refutation_is_strict_replayable_private_evidence_without_proof_credit()
 }
 
 #[tokio::test]
+async fn refutation_recovered_ack_settles_once_and_shares_the_draft_budget() {
+    let Some(r) = rig().await else { return };
+    let args = setup(&r).await;
+    let service = r.mcp_service();
+    let ada = prover_session("Ada", "1");
+    sqlx::query("UPDATE nodes SET max_verify_attempts = 1 WHERE node_id = 'n'")
+        .execute(r.pool.pool())
+        .await
+        .unwrap();
+    let before = r.lease_activity("n").await;
+    r.api.lost_ack.store(true, Ordering::SeqCst);
+    let reply = mcp_call_tool(&service, &ada, "submit_proof", args.clone(), T0 + 1.).await;
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(r.lease_activity("n").await, before);
+    assert_eq!(r.verify_attempts_used("n").await, 1);
+    let job = r
+        .repo
+        .list_pending_external_jobs(1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(job.verifier_request_id.starts_with("pending-"));
+    r.api.lost_ack.store(false, Ordering::SeqCst);
+    r.api.set_completed("passed", true, None);
+    let done = service
+        .get_verification_job_http(&ada, &job.job_id, T0 + 60.)
+        .await
+        .unwrap();
+    assert_eq!(done["result"]["refutation"]["assessment"], "confirmed");
+    assert_eq!(done["result"]["verified"], false);
+    assert_eq!(r.lease_activity("n").await.2, job.created_at);
+    assert_eq!(submit(&r, args.clone()).await, done);
+    let mut draft = args;
+    draft["mode"] = json!("draft");
+    let denied = mcp_call_tool(&service, &ada, "submit_proof", draft, T0 + 61.).await;
+    assert!(assert_tool_error_text(&denied).contains("max_verify_attempts"));
+    assert_eq!(r.api.enqueue_count(), 1);
+    assert_eq!(r.verify_attempts_used("n").await, 1);
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn refutation_rejects_a_mismatched_request_id_before_polling() {
+    let Some(r) = rig().await else { return };
+    let job = submit(&r, setup(&r).await).await;
+    sqlx::query("UPDATE external_verification_jobs SET verifier_request_id = 'pmjob-other' WHERE job_id = $1")
+        .bind(job["job_id"].as_str().unwrap())
+        .execute(r.pool.pool())
+        .await
+        .unwrap();
+    r.api.set_completed("passed", true, None);
+    let done = poll(&r, &job).await;
+    assert_eq!(r.api.poll_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(done["result"]["ok"], false);
+    assert_eq!(done["result"]["verified"], false);
+    assert!(done["result"]["refutation"].is_null());
+    assert_eq!(r.verify_attempts_used("n").await, 0);
+    r.finish().await;
+}
+
+#[tokio::test]
 async fn refutation_rejects_source_mismatch_before_settling_even_with_a_trusted_pass() {
     let Some(r) = rig().await else { return };
     let job = submit(&r, setup(&r).await).await;
@@ -336,6 +397,7 @@ async fn refutation_rejects_overrides_and_never_accepts_unsigned_or_untrusted_re
         ("statement", json!("False")),
         ("helpers", json!("")),
         ("imports", json!([])),
+        ("auto_narrow_init", json!(true)),
         ("proof_body", json!("by sorry")),
         ("proof_body", json!("1")),
         ("lease_epoch", json!(0)),
@@ -355,21 +417,26 @@ async fn refutation_rejects_overrides_and_never_accepts_unsigned_or_untrusted_re
         .execute(r.pool.pool())
         .await
         .unwrap();
-    for (i, kind) in ["unsigned", "untrusted", "timeout", "failed"]
-        .iter()
-        .enumerate()
-    {
+    let outcomes = [
+        "unsigned",
+        "untrusted",
+        "unverified",
+        "pass_with_fault",
+        "timeout",
+        "failed",
+    ];
+    for (i, kind) in outcomes.iter().enumerate() {
         args["submission_id"] = json!(format!("negative-{i}"));
         let job = submit(&r, args.clone()).await;
         assert_eq!(r.verify_attempts_used("n").await, 1);
         match *kind {
             "unsigned" => r.api.set_draft_completed("passed", None, "draft"),
-            "untrusted" => {
+            "untrusted" | "unverified" | "pass_with_fault" => {
                 *r.api.poll_result.lock().unwrap() = TrustedJobStatus::Completed {
                     outcome: "passed".into(),
-                    trusted: false,
-                    verified: true,
-                    failure_class: None,
+                    trusted: *kind != "untrusted",
+                    verified: *kind != "unverified",
+                    failure_class: (*kind == "pass_with_fault").then(|| "timeout".into()),
                     receipt_json: json!({}),
                 }
             }
@@ -390,6 +457,6 @@ async fn refutation_rejects_overrides_and_never_accepts_unsigned_or_untrusted_re
     args["submission_id"] = json!("over-quota");
     let denied = mcp_call_tool(&service, &ada, "submit_proof", args, T0 + 4.0).await;
     assert!(assert_tool_error_text(&denied).contains("max_verify_attempts"));
-    assert_eq!(r.api.enqueue_count(), 4);
+    assert_eq!(r.api.enqueue_count(), outcomes.len());
     r.finish().await;
 }

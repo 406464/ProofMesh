@@ -90,3 +90,29 @@ jobs:
             sha=$(jq -er --arg k "$key" '.[$k].commit' tests/cross_repo/workbenches-v1.json)
             check_main_pin "$repo" "$sha"
           done
+      - name: Verify DEV Client pin is on dev
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(python3 deploy/production/plan.py --dev-client)
+          status=$(gh api "repos/ProofMesh-org/proofmesh-client/compare/dev...${sha}" --jq .status)
+          if [[ "$status" != "identical" && "$status" != "behind" ]]; then
+            echo "::error::DEV Client pin $sha is not on dev (status=$status)"
+            exit 1
+          fi
+      - name: Exercise both stable Client builders with the pinned commit
+        working-directory: _bom_client
+        run: |
+          set -euo pipefail
+          origin=https://production.example.invalid
+          out="$(mktemp -d)"
+          python -m proofmesh_client.bundle "$out/raw" --production-origin "$origin"
+          python -m scripts.build_hosted "$out/hosted" --production-origin "$origin"
+          for dir in "$out/raw" "$out/hosted"; do
+            python scripts/check_bundle.py "$dir"
+            grep -Fq "$origin" "$dir/install.sh"
+            grep -Fq "$origin" "$dir/install.ps1"
+          done
+          cmp "$out/raw/client.pyz" "$out/hosted/client.pyz"

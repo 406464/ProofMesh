@@ -48,20 +48,27 @@ const READ_BYTES: &str = r#"
 "#;
 
 const TASK: &str = r#"
- SELECT module_name, frozen_statement, shared_prelude,
-    CASE WHEN jsonb_typeof(pm_json_extract_jsonb(imports, '$')) = 'array'
-         THEN pm_json_extract_jsonb(imports, '$') ELSE '[]'::jsonb END AS imports,
-    CASE WHEN jsonb_typeof(pm_json_extract_jsonb(allowed_imports, '$')) = 'array'
-         THEN pm_json_extract_jsonb(allowed_imports, '$') ELSE '[]'::jsonb END AS allowed_imports
- FROM tasks WHERE task_id=$1
+ SELECT t.module_name, t.frozen_statement, t.shared_prelude,
+    CASE WHEN t.imports = '[]' THEN '[]'::jsonb
+         WHEN jsonb_typeof(imp.v) = 'array' THEN imp.v ELSE '[]'::jsonb END AS imports,
+    CASE WHEN t.allowed_imports = '[]' THEN '[]'::jsonb
+         WHEN jsonb_typeof(allow_imp.v) = 'array' THEN allow_imp.v ELSE '[]'::jsonb END AS allowed_imports
+ FROM tasks t
+ LEFT JOIN LATERAL (SELECT pm_json_extract_jsonb(t.imports, '$') AS v WHERE t.imports <> '[]') imp ON TRUE
+ LEFT JOIN LATERAL (SELECT pm_json_extract_jsonb(t.allowed_imports, '$') AS v WHERE t.allowed_imports <> '[]') allow_imp ON TRUE
+ WHERE t.task_id=$1
 "#;
 
 const NODES: &str = r#"
- SELECT n.node_id, n.seq, n.parent_node_id IS NULL AS root, n.statement,
-    CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.imports, '$')) = 'array'
-         THEN pm_json_extract_jsonb(n.imports, '$') ELSE '[]'::jsonb END AS imports,
-    CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.depends_on, '$')) = 'array'
-         THEN pm_json_extract_jsonb(n.depends_on, '$') ELSE '[]'::jsonb END AS deps,
+ SELECT n.node_id, n.seq, n.version, n.lease_epoch, n.parent_node_id IS NULL AS root, n.statement,
+    (SELECT max(v.run_id) FROM verifications v WHERE v.node_id=n.node_id
+       AND v.lease_epoch=n.lease_epoch AND v.backend='lean' AND v.ok=1 AND v.guard_ok=1
+       AND v.compiler_checked=1 AND v.counts_toward_job_outcome=1
+       AND v.tier=CASE WHEN n.status='VERIFIED' THEN 'L1' ELSE 'GLUE' END) AS verification_run,
+    CASE WHEN n.imports = '[]' THEN '[]'::jsonb
+         WHEN jsonb_typeof(imp.v) = 'array' THEN imp.v ELSE '[]'::jsonb END AS imports,
+    CASE WHEN n.depends_on = '[]' THEN '[]'::jsonb
+         WHEN jsonb_typeof(dep.v) = 'array' THEN dep.v ELSE '[]'::jsonb END AS deps,
     n.status='DECOMPOSED' AS decomposed,
     CASE WHEN n.status='VERIFIED' THEN n.verified_body ELSE n.glue_proof END AS body,
     CASE WHEN n.status='VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END AS helpers,
@@ -73,10 +80,13 @@ const NODES: &str = r#"
              ON e.child_id=child.node_id AND e.task_id=child.task_id
              WHERE e.task_id=n.task_id AND e.parent_id=n.node_id AND child.status<>'PRUNED'
     ) c ORDER BY c.seq) AS children
- FROM nodes n WHERE n.task_id=$1 AND n.status<>'PRUNED' ORDER BY n.seq
+ FROM nodes n
+ LEFT JOIN LATERAL (SELECT pm_json_extract_jsonb(n.imports, '$') AS v WHERE n.imports <> '[]') imp ON TRUE
+ LEFT JOIN LATERAL (SELECT pm_json_extract_jsonb(n.depends_on, '$') AS v WHERE n.depends_on <> '[]') dep ON TRUE
+ WHERE n.task_id=$1 AND n.status<>'PRUNED' ORDER BY n.seq
 "#;
 
-async fn load_task(
+pub(super) async fn load_task(
     tx: &mut PgConnection,
     task_id: &str,
     merge_version: i32,
@@ -99,7 +109,10 @@ async fn load_task(
             Ok(MergeNode {
                 id: n.try_get("node_id")?,
                 seq: n.try_get("seq")?,
+                version: n.try_get("version")?,
+                lease_epoch: n.try_get("lease_epoch")?,
                 root: n.try_get("root")?,
+                verification_run: n.try_get("verification_run")?,
                 statement: n.try_get("statement")?,
                 imports: n.try_get::<Json<Vec<String>>, _>("imports")?.0,
                 deps: n.try_get::<Json<Vec<String>>, _>("deps")?.0,
@@ -129,6 +142,14 @@ impl PgRepositories {
         cursor: &mut String,
         defer_failures: bool,
     ) -> Result<Option<MergeTask>, DataError> {
+        let read_pool = self.pool.read_pool().unwrap_or(self.pool.pool());
+        let has_candidate = sqlx::query_as::<_, (String, i32)>(NEXT)
+            .bind(cursor.as_str())
+            .fetch_optional(read_pool)
+            .await?;
+        if has_candidate.is_none() {
+            return Ok(None);
+        }
         let mut tx = self.pool.begin_read_only().await?;
         let candidate = sqlx::query_as::<_, (String, i32)>(NEXT)
             .bind(cursor.as_str())
@@ -152,7 +173,7 @@ impl PgRepositories {
                     let promoted = self.promote_task_to_multi_file(cursor, version).await?;
                     tracing::info!(
                         task_id = %cursor, merge_version = version, promoted, %error,
-                        "task exceeded single-file read budget; promoted to multi_file merge mode"
+                        "task exceeded single-file read budget; evaluated multi_file promotion"
                     );
                     return Ok(None);
                 }

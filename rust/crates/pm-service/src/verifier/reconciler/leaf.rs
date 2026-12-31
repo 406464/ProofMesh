@@ -1,7 +1,9 @@
 //! Bind each leaf check to the Host's frozen statement. Signed evidence about
 //! ¬P goes only to the original job, never to the positive proof commit path.
 use super::*;
-use crate::verifier::assembly::{matches_frozen_source, AssembledLeanLeaf};
+use crate::verifier::assembly::{
+    assemble_refutation_obligation, matches_frozen_source, AssembledLeanLeaf,
+};
 use pm_domain::{LeafVerificationContext, RefutationScope};
 
 pub(super) fn matches_refutation_job(
@@ -13,51 +15,39 @@ pub(super) fn matches_refutation_job(
         && request.capability == "lean4:l1"
         && request.bench_id == crate::verifier::LEAN4_BENCH_ID
         && request.delivery_id == job.job_id
+        && job
+            .job_id
+            .strip_prefix("vj_")
+            .is_some_and(|suffix| request.request_id == format!("pmjob-{suffix}"))
+        && (job.verifier_request_id.starts_with("pending-")
+            || job.verifier_request_id == request.request_id)
         && request.project_id == contract_identifier("task", &job.task_id)
         && request.work_id == contract_identifier("node", &job.node_id)
         && i32::try_from(request.work_version).ok() == Some(job.node_version)
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
-    pub(super) fn prepare_leaf(
+    pub(super) fn prepare_refutation(
         ctx: &LeafVerificationContext,
         input: &McpProofDispatchInput,
+        auto_narrow_init: bool,
     ) -> Result<(AssembledLeanLeaf, Value), DomainError> {
-        let is_refutation = input.operation == "verify_refutation";
-        let assembled = if is_refutation {
-            if !input.explicit_submission
-                || input.lease_epoch.is_none()
-                || input.submission_id.is_none()
-                || !input.helpers.is_empty()
-                || input.imports.is_some()
-            {
-                return Err(DomainError::BadRequest(
-                    "refutation requires an explicit submission and only a proof body".into(),
-                ));
-            }
-            assemble_refutation_obligation(ctx, &input.proof_body)?
-        } else {
-            assemble_leaf_obligation(
-                ctx,
-                &input.proof_body,
-                &input.helpers,
-                input.imports.as_deref(),
-            )?
-        };
-        let stored_payload = if is_refutation {
-            json!({
-                "lean_source": assembled.source,
-                "scope": pm_domain::RefutationScope::from_leaf(ctx)?,
-            })
-        } else {
-            let mut payload: Value =
-                serde_json::from_str(&input.payload_json).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = payload.as_object_mut() {
-                obj.entry("imports")
-                    .or_insert_with(|| json!(assembled.effective_imports));
-            }
-            payload
-        };
+        if !input.explicit_submission
+            || input.lease_epoch.is_none()
+            || input.submission_id.is_none()
+            || !input.helpers.is_empty()
+            || input.imports.is_some()
+            || auto_narrow_init
+        {
+            return Err(DomainError::BadRequest(
+                "refutation requires an explicit submission and only a proof body".into(),
+            ));
+        }
+        let assembled = assemble_refutation_obligation(ctx, &input.proof_body)?;
+        let stored_payload = json!({
+            "lean_source": assembled.source,
+            "scope": RefutationScope::from_leaf(ctx)?,
+        });
         Ok((assembled, stored_payload))
     }
 

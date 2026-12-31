@@ -2,7 +2,10 @@ use super::*;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
-const MAX_CACHED_NODES: usize = 32_768;
+// Production proof trees exceed 32k settled nodes; keep the line-count/digest
+// cache well above active corpus scale (~64 MiB at 512k settled entries) so
+// warm dashboard and leaderboard polls never re-read TOAST proof bodies.
+const MAX_CACHED_NODES: usize = 524_288;
 const BATCH: usize = 64;
 const CHECK_INTERVAL: Duration = Duration::from_secs(600);
 
