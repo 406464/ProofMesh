@@ -233,6 +233,44 @@ pub trait ExternalVerifierRepository: Send + Sync {
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError>;
 
+    async fn commit_verified_proof_with_metrics(
+        &self,
+        commit_req: &CommitVerifiedProofRequest,
+        job_id: &str,
+        submission_id: &str,
+        verifier_worker_id: Option<&str>,
+        _metrics: &pm_domain::VerificationMetrics,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        self.commit_verified_proof_and_complete_job(
+            commit_req,
+            job_id,
+            submission_id,
+            verifier_worker_id,
+            now,
+        )
+        .await
+    }
+
+    async fn commit_decomposition_with_metrics(
+        &self,
+        commit_req: &CommitDecompositionRequest,
+        job_id: &str,
+        expected_request_json: &str,
+        verifier_worker_id: Option<&str>,
+        _metrics: &pm_domain::VerificationMetrics,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        self.commit_decomposition_and_complete_job(
+            commit_req,
+            job_id,
+            expected_request_json,
+            verifier_worker_id,
+            now,
+        )
+        .await
+    }
+
     /// Direct commit path used ONLY for non-Lean (`backend == "mock"`) tasks.
     async fn commit_mock_decomposition(
         &self,

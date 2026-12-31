@@ -31,11 +31,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         };
         // A missing status is not a negative receipt. In particular, do not
         // delete a staged same-host plan while a worker can still pick it up.
-        let status = if job.operation == "submit_proof" {
-            self.api.probe_trusted_status(&request).await
-        } else {
-            self.api.poll_trusted_status(&request).await
-        };
+        let mut metrics = pm_domain::VerificationMetrics::default();
+        let status = self
+            .api
+            .observe_trusted_status(&request, job.operation == "submit_proof")
+            .await
+            .map(|(status, observed)| {
+                metrics = observed;
+                status
+            });
         if job.operation == "submit_proof"
             && (matches!(&status, Ok(TrustedJobStatus::DraftCompleted { .. }))
                 || matches!(&status, Ok(TrustedJobStatus::Completed { outcome, trusted, verified, .. })
@@ -57,9 +61,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .map_err(DataError::into_domain)?;
         }
         match status {
-            Ok(TrustedJobStatus::Pending { .. }) => {
+            Ok(TrustedJobStatus::Pending { state }) => {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
-                Ok(job.to_public())
+                let mut public = job.to_public();
+                public.remote_state = Some(state);
+                Ok(public)
             }
             Ok(TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. })
             | Err(DomainError::NotFound(_))
@@ -71,15 +77,20 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     &request,
                     false,
                     None,
+                    &metrics,
                     now + reconcile_started.elapsed().as_secs_f64(),
                 )
                 .await
             }
             Ok(TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. }) => {
-                self.complete_permanent_mcp_fault(
-                    job,
+                let fault = super::fault::environment_fault(
+                    &job,
                     "external verifier exhausted retry attempts",
-                    now,
+                );
+                self.complete_mcp_fault(
+                    job,
+                    &metrics.attach_json(fault),
+                    now + reconcile_started.elapsed().as_secs_f64(),
                 )
                 .await
             }
@@ -129,6 +140,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 if let Some(rss) = peak_rss_mb {
                     payload["peak_rss_mb"] = json!(rss);
                 }
+                metrics.attach(&mut payload);
                 let refund_verify_attempt =
                     job.operation == "verify_draft" && !compiler_checked && retryable;
                 let updated = self
@@ -138,7 +150,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         &job.verifier_request_json,
                         &payload.to_string(),
                         refund_verify_attempt,
-                        now,
+                        now + reconcile_started.elapsed().as_secs_f64(),
                     )
                     .await
                     .map_err(DataError::into_domain)?
@@ -229,11 +241,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     };
                     let settled = self
                         .repo
-                        .commit_verified_proof_and_complete_job(
+                        .commit_verified_proof_with_metrics(
                             &commit_req,
                             &job.job_id,
                             &job.submission_id,
                             verifier_worker_id,
+                            &metrics,
                             now,
                         )
                         .await
@@ -249,7 +262,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         && outcome == "passed"
                         && is_lean_l1_capability(&request.capability);
                     return self
-                        .settle_inline_plan(&job, &request, passed, verifier_worker_id, now)
+                        .settle_inline_plan(
+                            &job,
+                            &request,
+                            passed,
+                            verifier_worker_id,
+                            &metrics,
+                            now,
+                        )
                         .await;
                 }
                 if is_decomposition_operation(&job.operation)
@@ -280,11 +300,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     commit_req.now = now;
                     let settled = self
                         .repo
-                        .commit_decomposition_and_complete_job(
+                        .commit_decomposition_with_metrics(
                             &commit_req,
                             &job.job_id,
                             &job.verifier_request_json,
                             verifier_worker_id,
+                            &metrics,
                             now,
                         )
                         .await
@@ -329,6 +350,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 if let Some(rss) = extract_peak_rss_mb(&receipt_json) {
                     result_val["peak_rss_mb"] = json!(rss);
                 }
+                metrics.attach(&mut result_val);
                 let result_json = result_val.to_string();
                 let refund_verify_attempt = is_draft && !compiler_checked && retryable;
                 let updated = self
