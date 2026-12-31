@@ -23,6 +23,8 @@ use tokio::sync::Barrier;
 
 #[path = "pg_queue_integration/child_ids.rs"]
 mod child_ids;
+#[path = "pg_queue_integration/contributions.rs"]
+mod contributions;
 #[path = "pg_queue_integration/external_job_storage.rs"]
 mod external_job_storage;
 #[path = "pg_queue_integration/external_verifier_retention.rs"]

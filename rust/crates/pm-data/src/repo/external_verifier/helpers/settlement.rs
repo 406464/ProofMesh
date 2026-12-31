@@ -104,6 +104,40 @@ pub(in crate::repo::external_verifier) async fn record_external_verification_run
     .bind(counts_toward)
     .execute(&mut **tx)
     .await?;
+    if compiler_checked && !replan {
+        // Only the pending -> DONE winner reaches this hook. A successful
+        // proof already closed its session; a late draft may outlive its
+        // lease. Attribute both to the original session, never today's owner.
+        // Replans do not require a prover lease. Never treat queue time or
+        // wall-clock audit duration as compiler time on older verifiers.
+        // This optional observation can be unsigned. Bound it at the Host's
+        // one-day runner ceiling for statistics, never use it for scoring.
+        let compile_ms = val["compile_ms"]
+            .as_i64()
+            .filter(|ms| (0..=86_400_000).contains(ms))
+            .unwrap_or_default();
+        sqlx::query(
+            "UPDATE contribution_sessions
+             SET verify_calls = LEAST(verify_calls::bigint + 1, 2147483647)::integer,
+                 compile_ms = CASE WHEN compile_ms <= 9223372036854775807 - $1::bigint
+                                   THEN compile_ms + $1 ELSE compile_ms END
+             WHERE session_id = (
+                 SELECT session_id FROM contribution_sessions
+                 WHERE node_id = $2 AND lease_epoch = $3 AND node_version = $4
+                   AND task_id = $5 AND agent_id = $6 AND member_key = $7
+                 ORDER BY session_id DESC LIMIT 1
+             )",
+        )
+        .bind(compile_ms)
+        .bind(&job.node_id)
+        .bind(job.lease_epoch)
+        .bind(job.node_version)
+        .bind(&job.task_id)
+        .bind(&job.agent_id)
+        .bind(&job.member_id)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
