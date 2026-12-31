@@ -132,6 +132,15 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 - 配置 root 的 libpq service proofmesh-production，与运行中 Host 的数据库及 search_path 保持一致。为无登录权限的 proofmesh-smoke 建立独立目录 /etc/proofmesh-smoke（root:proofmesh-smoke，0750）。专用 Prover 验收凭据存放在该目录的 prover.token（proofmesh-smoke，0400），无需授予它访问 /etc/proofmesh 的权限。接收器仅调用 initialize 和 tools/list，不领取或提交任务。确认备份空间、备份留存和恢复演练。pg_restore --list 只能检查备份目录可读。
 - 核对实际 schema_migrations 与提交清单（包括版本 0）。自动发布不执行 DDL。涉及删表或删列时，按[停服与恢复操作单](../../docs/host-rollback.md)另行审批，须在迁移前停写并备份。接收器校验清单后生成的备份可能已经包含新结构。出现待迁移或记录漂移时停止，按[回退演练](../../docs/host-rollback.md)验证目标版本组合并另行批准迁移后重跑。同一轮重构中已经通过的旧迁移演练不能替代本次演练。
 
+## 积分队列迁移 26123079 的停写与回退
+
+这次迁移修改唯一约束。即使子树结算关闭，旧槽健康检查通过也不能说明它能向升级库写入事件。自动换槽不会恢复数据库。先执行[隔离演练](../../docs/POINTS_SPLITS.md)和[停服与恢复操作单](../../docs/host-rollback.md)，将以下结果纳入本次发布记录。
+
+1. **划定恢复窗口。** 在同等规模的隔离副本上计时，覆盖恢复双端快照、预检、重放和对账。按实测预留停写时间，记录最迟回退决策时间和负责人。暂停入口、适配器和其他写入者，排空在途请求和旧队列，等旧锁价到期并核对签收，再停止消费者。记录迁移前共同快照时间、版本、队列末笔编号、未签收清单及积分账本检查点。恢复所需时间超出窗口时暂停发布。
+2. **核对目标版本。** 在已确认目标库与 schema 的环境中，用拟启动版本的 `pm-host --check-migrations` 预检。任何非零结果都停止切流。回退到五列约束版本时，须先完成下一步的停写与增量核对。禁止在原库删除迁移记录或临时修改唯一约束。
+3. **逐笔核对新增写入。** 若升级后曾开放写入，先再次停写并保存恢复截止点。比较两个时间点的任务版本、验证回执及队列，包含快照前已入队但之后才签收的记录。以事件幂等键、题目、节点版本和事件阶段核对积分端的原决定、金额及冲销。已签收事件不得重发为新奖励，未确认项先核实接收端是否已入账。对缺失的任务写入、无法用旧格式表示的事件或两端不一致的记录，保持停写并由维护者选择兼容版本完成核对，不直接丢弃增量或强行回切。
+4. **恢复前验收。** 保留新库现场，将迁移前配套快照恢复到独立空库，使用目标旧程序再次预检。仅在返回 0 时重放旧请求，原事件编号与签收时间不变，再验证新事件能入队并签收。确认双端无未解释差异后，记录检查结果和实际恢复用时，再按已批准的版本组合恢复消费者和入口。发布记录只保留摘要，不附成员数据或连接信息。
+
 ## Host 异常退出后的自动恢复
 
 [#890](https://github.com/ProofMesh-org/ProofMesh/issues/890) 从故障发生开始计时。固定等 5 秒再启动进程会耗尽整个恢复预算。[单实例样例](../pm-host.service.example) 和[双槽模板](pm-host@.service) 都用 `Restart=on-failure`。在 systemd 254 及以上版本，[自动重启等待时间](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#RestartSteps=)从 500 毫秒增至 1 秒，之后保持 2 秒。每个单元[在 20 秒内最多启动 8 次](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=)，包含首次启动和手动启动。旧版 systemd 可能忽略退避参数而持续按 500 毫秒重试，部署前须先在对应版本上验证。主动停止、发布切换和数据库长时间不可用需要各自的处理流程。
