@@ -23,7 +23,7 @@ pub(in crate::verifier) fn assemble_refutation_obligation(
     } else {
         format!("¬ {}", proposition_term(&stmt))
     };
-    assemble_leaf_obligation(&negated, proof_body, "", None)
+    assemble_leaf(&negated, proof_body, "", None, true)
 }
 
 /// Assembles a standalone Lean 4 leaf verification file for an MCP
@@ -33,6 +33,16 @@ pub fn assemble_leaf_obligation(
     proof_body: &str,
     helpers: &str,
     submitted_imports: Option<&[String]>,
+) -> Result<AssembledLeanLeaf, DomainError> {
+    assemble_leaf(ctx, proof_body, helpers, submitted_imports, false)
+}
+
+fn assemble_leaf(
+    ctx: &LeafVerificationContext,
+    proof_body: &str,
+    helpers: &str,
+    submitted_imports: Option<&[String]>,
+    refutation: bool,
 ) -> Result<AssembledLeanLeaf, DomainError> {
     check_scoped_fragment(proof_body, "proof_body", false)?;
     check_scoped_fragment(helpers, "helpers", true)?;
@@ -146,6 +156,9 @@ pub fn assemble_leaf_obligation(
     };
 
     let has_helpers = !helpers.trim().is_empty();
+    // Check conditional refutations against the complete implication chain
+    // elaborated independently of the local hypothesis names.
+    let needs_contract = has_helpers || (refutation && !dep_entries.is_empty());
     let contract_name = if use_root_section {
         "proofMeshRootFrozenContract"
     } else {
@@ -162,10 +175,14 @@ pub fn assemble_leaf_obligation(
                 "helpers must not declare `pmResult` because whole-task merge reserves `theorem pmResult` when the root theorem is named `goal`".into(),
             ));
         }
+    }
+    if needs_contract {
         let mut contract_parts: Vec<String> = dep_entries.into_iter().map(|(_, ty)| ty).collect();
         contract_parts.push(explicit_prop_type);
         let contract = contract_parts.join(" → ");
         source.push_str(&frozen_contract(contract_name, &contract));
+    }
+    if has_helpers {
         source.push_str("section ProofMeshHelpers\n");
         let clean_helpers = normalize_sublemma_hygiene(helpers);
         source.push_str(&clean_helpers);
@@ -183,7 +200,10 @@ pub fn assemble_leaf_obligation(
     }
 
     if has_helpers {
-        source.push_str("end ProofMeshHelpers\nexample : ");
+        source.push_str("end ProofMeshHelpers\n");
+    }
+    if needs_contract {
+        source.push_str("example : ");
         source.push_str(contract_name);
         source.push_str(" := @");
         source.push_str(&theorem_name);

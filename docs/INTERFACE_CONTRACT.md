@@ -319,7 +319,9 @@ HTTP 客户端向 `POST /api/verification-jobs` 传 `operation="verify_refutatio
 {"proof_body":"by\n  intro h\n  exact Nat.not_succ_le_zero 0 (h 0)"}
 ```
 
-Host 将原声明的全部绑定变量放在否定内部，上游依赖作为外部假设。沿用正式导入、公理和大小限制，
+Host 将原声明的全部绑定变量放在否定内部，上游依赖作为外部假设。
+有依赖时，Host 在引入局部假设名之前固定完整的蕴含类型，再用 Lean 检查反证定理是否符合该类型。
+沿用正式导入、公理和大小限制，
 只接受受信 `lean4:l1` 回执。与草稿共用 `max_verify_attempts`，基础设施失败按原租约退回次数。
 反证保留原导入，不接受 `auto_narrow_init`。若原声明含 `Type _` 等隐式宇宙参数，Lean 会保留其多态性。仅在 `Type 0` 上成立的反例未必能用于任意宇宙。
 相同键重发只回放既有作业。确认基础设施失败且需要新一轮核验时，使用新键。

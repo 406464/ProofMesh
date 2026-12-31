@@ -54,6 +54,45 @@ fn refutation_negates_the_whole_statement_with_deps_outside_not() {
 }
 
 #[test]
+fn refutation_checks_the_type_outside_all_dependency_binders() {
+    let leaf = LeafVerificationContext {
+        node_id: "simple".into(),
+        statement: "(0 : Nat) = 2".into(),
+        node_imports: vec!["Init".into()],
+        deps: [("first", "(0 : Nat) < 1"), ("second", "(1 : Nat) < 2")]
+            .into_iter()
+            .map(|(id, statement)| LeafDependencyStatement {
+                node_id: id.into(),
+                statement: statement.into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let checked =
+        assemble_refutation_obligation(&leaf, "by exact Nat.ne_of_lt (Nat.lt_trans first second)")
+            .unwrap();
+    assert_eq!(
+        checked.source,
+        concat!(
+            "import Init\nsection\nnamespace ProofMesh.Node_simple\n",
+            "example : Prop := ((0 : Nat) < 1)\n",
+            "example : Prop := ((1 : Nat) < 2)\n",
+            "private abbrev proofMeshFrozenType : Prop :=\n",
+            "  ((0 : Nat) < 1) → ((1 : Nat) < 2) → (¬ ((0 : Nat) = 2))\n",
+            "theorem goal (first : ((0 : Nat) < 1)) (second : ((1 : Nat) < 2)) : ¬ ((0 : Nat) = 2) :=\n",
+            "  by exact Nat.ne_of_lt (Nat.lt_trans first second)\n",
+            "example : proofMeshFrozenType := @goal\n",
+            "end ProofMesh.Node_simple\nend\n"
+        )
+    );
+    assert!(matches_frozen_source(
+        &checked.source,
+        &checked.content_sha256
+    ));
+}
+
+#[test]
 fn assembles_isolated_leaf_with_deps_helpers_sanitized_binders_and_hygiene() {
     let ctx = LeafVerificationContext {
         node_id: "node-leaf-1".into(),
