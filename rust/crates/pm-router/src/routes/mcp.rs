@@ -1,6 +1,8 @@
 //! Phase 3 MCP JSON-RPC 2.0 (`POST /mcp`) and verification-job REST routes
 //! (`POST /api/verification-jobs`, `GET /api/verification-jobs/{job_id}`).
 
+mod body;
+
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -17,7 +19,7 @@ use crate::service::McpControlService;
 use crate::traffic::Query;
 use crate::AppState;
 
-/// Body limits aligned with `proofmesh/server.py:1088`.
+/// Independent limits on both transmitted and decoded MCP JSON bytes.
 const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VERIFICATION_JOB_BODY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -161,13 +163,9 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         return err.into_response();
     }
 
-    let bytes = match axum::body::to_bytes(request.into_body(), MAX_MCP_BODY_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(_) => return ApiError::payload_too_large("request too large").into_response(),
-    };
-    let message: Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(_) => return mcp_parse_error_response(Some(tools_hash)),
+    let message = match body::read_json(request).await {
+        Ok(message) => message,
+        Err(error) => return error.response(tools_hash),
     };
 
     let rpc_method = message

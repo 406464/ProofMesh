@@ -1,6 +1,6 @@
 use super::reads::CountingReadService;
 use super::{member_context, traffic_test_config};
-use crate::traffic::{Query, Traffic, TrafficMode};
+use crate::traffic::{Query, Traffic, TrafficConfig, TrafficMode};
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::response::Response;
@@ -112,6 +112,10 @@ pub(super) async fn call_mcp(
 }
 
 pub(super) fn mcp_app() -> (axum::Router, Arc<AtomicUsize>, Arc<Traffic>) {
+    mcp_app_with_config(traffic_test_config(TrafficMode::Enforce))
+}
+
+fn mcp_app_with_config(config: TrafficConfig) -> (axum::Router, Arc<AtomicUsize>, Arc<Traffic>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let service: Arc<dyn crate::ReadService> = Arc::new(CountingReadService {
         calls: Arc::new(AtomicUsize::new(0)),
@@ -121,7 +125,7 @@ pub(super) fn mcp_app() -> (axum::Router, Arc<AtomicUsize>, Arc<Traffic>) {
             calls: calls.clone(),
         })))
         .with_routes([crate::RouteGroup::Mcp].into_iter().collect())
-        .with_traffic(traffic_test_config(TrafficMode::Enforce));
+        .with_traffic(config);
     let traffic = state.traffic.clone();
     (crate::build_router(state), calls, traffic)
 }
@@ -134,4 +138,73 @@ pub(super) fn exhaust_member(traffic: &Arc<Traffic>, auth: &AuthContext) {
         Response::new(Body::from("seed")),
     );
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn gzip_charges_plain_response_bytes_and_shares_preflight_with_identity() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    let id = "a".repeat(1024);
+    let json_size = json!({"jsonrpc": "2.0", "id": id, "result": {}})
+        .to_string()
+        .len();
+    let message = json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": "list_work", "arguments": {"view": "tasks"}}
+    });
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(message.to_string().as_bytes()).unwrap();
+    let compressed = encoder.finish().unwrap();
+    let request = || {
+        Request::post("/mcp")
+            .header(header::AUTHORIZATION, "Bearer planner")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_ENCODING, "gzip")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::from(compressed.clone()))
+            .unwrap()
+    };
+
+    for (mode, budget, expected) in [
+        (TrafficMode::Observe, json_size - 1, StatusCode::OK),
+        (
+            TrafficMode::Enforce,
+            json_size - 1,
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        (TrafficMode::Enforce, json_size, StatusCode::OK),
+    ] {
+        let (app, calls, traffic) = mcp_app_with_config(TrafficConfig {
+            mode,
+            daily_bytes: budget as u64,
+            ..Default::default()
+        });
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), expected);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        if expected == StatusCode::OK {
+            assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+            let encoded = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(encoded.len() < budget);
+            let mut metrics = String::new();
+            traffic.append_metrics(&mut metrics);
+            assert!(metrics.contains(&format!(
+                "proofmesh_query_body_bytes_total{{kind=\"member\",member=\"PlanA\",route=\"mcp_list_tasks\"}} {json_size}\n"
+            )));
+        } else {
+            assert!(response.headers().contains_key(header::RETRY_AFTER));
+            assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        }
+        if budget == json_size {
+            // The daily budget was exactly consumed. Neither coding may redispatch.
+            let denied = app.clone().oneshot(request()).await.unwrap();
+            assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(denied.headers().contains_key(header::RETRY_AFTER));
+            assert!(denied.headers().contains_key("x-proofmesh-tools-hash"));
+            let (status, _) = call_mcp(&app, "planner", "list_work", json!({"view":"tasks"})).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
 }

@@ -291,7 +291,7 @@ sudo /usr/local/libexec/proofmesh-production-receive --check-host-consumers
 
 接收器以 0600 权限写入临时备份。只有 pg_dump 成功、文件同步落盘且 pg_restore --list 可读后，才将它移入 backups。预检失败时不切换服务，正常异常退出会回收此次临时目录。机器断电或强制终止后仍需检查临时文件。每次迁移前另做异机备份和恢复演练。
 
-在主机上以管理员身份运行已安装的 `receive.py --retention-report`，查看当前可用字节数、预留量和待复核文件。该命令与部署共用锁，不通过 SSH 强制命令开放。版本目录和备份各保留最新三份，另保护 host、assets 及两者的 previous 链接目标。清单只列本接收器命名格式的候选项，未核对异地副本和回滚需求前不要删除。接收器不自动删除历史版本、备份、Goldbach 项目或 Lean 缓存。
+在主机上以管理员身份运行已安装的 `receive.py --retention-report`，查看当前可用字节数、预留量和待复核文件。该命令与部署共用锁，不通过 SSH 强制命令开放。`review_releases` 和 `review_backups` 分别排除最新三份版本目录和备份。接收器还保护 host、assets、web 及其 previous 链接目标，以及 host-blue 和 host-green 所指的版本。旧布局的 `review_legacy_host_releases` 单列未受链接保护的目录，不适用保留最新三份的规则。清单只供复核，未核对异地副本和回滚需求前不要删除。接收器不自动删除历史版本、备份、Goldbach 项目或 Lean 缓存。
 
 ## 生产巡检
 

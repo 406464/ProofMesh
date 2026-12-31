@@ -49,7 +49,11 @@ fn traffic_defaults_to_observe_and_rejects_invalid_settings() {
     assert_eq!(traffic_config(&|_| None).unwrap(), TrafficConfig::default());
     for (key, value) in [
         ("PROOFMESH_TRAFFIC_MODE", "enabled"),
+        ("PROOFMESH_TRAFFIC_MEMBER_BPS", "0"),
         ("PROOFMESH_TRAFFIC_GLOBAL_BPS", "0"),
+        ("PROOFMESH_TRAFFIC_REQUEST_UNITS_PER_SEC", "0"),
+        ("PROOFMESH_TRAFFIC_MEMBER_BPS", "4294967296"),
+        ("PROOFMESH_TRAFFIC_DAILY_BYTES", "18446744073709551616"),
         ("PROOFMESH_TRAFFIC_DAILY_BYTES", "-1"),
         ("PROOFMESH_TRAFFIC_BURST_SECONDS", "0"),
     ] {
@@ -58,11 +62,13 @@ fn traffic_defaults_to_observe_and_rejects_invalid_settings() {
     let config = traffic_config(&|key| match key {
         "PROOFMESH_TRAFFIC_MODE" => Some("enforce".into()),
         "PROOFMESH_TRAFFIC_MEMBER_BPS" => Some("512".into()),
+        "PROOFMESH_TRAFFIC_DAILY_BYTES" => Some(" 5368709120 ".into()),
         _ => None,
     })
     .unwrap();
     assert_eq!(config.mode, TrafficMode::Enforce);
     assert_eq!(config.member_bytes_per_sec, 512);
+    assert_eq!(config.daily_bytes, 5 * 1024_u64.pow(3));
 }
 
 #[test]
