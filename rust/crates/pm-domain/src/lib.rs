@@ -153,6 +153,7 @@ pub mod lean_diagnostics;
 mod metrics;
 pub mod multi_merge;
 mod planner;
+pub mod profiles;
 pub mod projects;
 mod proof;
 mod queue;

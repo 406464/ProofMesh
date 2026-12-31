@@ -768,6 +768,7 @@ pub async fn verify_startup_schema_migrations<R: SchemaMigrationRepository>(
 }
 
 struct WiredServices {
+    profiles: Option<Arc<pm_service::profiles::ProfileService>>,
     points: Option<Arc<pm_service::points::PointsRuntime>>,
     projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     web: Option<Arc<dyn WebFlow>>,
