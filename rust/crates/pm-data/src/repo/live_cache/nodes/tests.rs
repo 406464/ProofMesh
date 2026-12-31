@@ -187,6 +187,18 @@ async fn pg_count_projection_keeps_proof_text_off_the_wire_and_matches_rust() {
     }) {
         cases.push(format!("{ch}\nα{ch}β\r\n {ch}\t\n{ch}"));
     }
+    // Every three-way combination catches runs crossing a field boundary,
+    // adjacent CRLF, empty lines, and leading/trailing whitespace-only lines.
+    let pieces = [
+        "", "a", "α", "\t", "\u{a0}", "\u{1f}", "\r", "\n", "\r\n", "\u{85}", "\u{2028}",
+    ];
+    for a in pieces {
+        for b in pieces {
+            for c in pieces {
+                cases.push(format!("{a}{b}{c}"));
+            }
+        }
+    }
     sqlx::query(
         "INSERT INTO nodes SELECT 'case-'||i, 'demo', 'VERIFIED', p, '', '', ''
          FROM unnest($1::text[]) WITH ORDINALITY AS inputs(p,i)",
@@ -199,7 +211,7 @@ async fn pg_count_projection_keeps_proof_text_off_the_wire_and_matches_rust() {
     ids.extend((1..=cases.len()).map(|i| format!("case-{i}")));
     let rows = sqlx::query(LINE_COUNTS)
         .bind(&ids)
-        .bind(NONBLANK_LINE)
+        .bind(LINE_BREAK_RUN)
         .fetch_all(&mut db)
         .await
         .unwrap();

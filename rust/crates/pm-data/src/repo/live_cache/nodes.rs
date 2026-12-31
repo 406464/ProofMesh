@@ -23,30 +23,40 @@ SELECT node_id, parent_node_id, version, status, difficulty, contributor,
        END AS source_version
 FROM nodes ORDER BY seq, node_id";
 
-// Match pm_domain::count_proof_lines, independently for the two fields.
-// The first character is neither Unicode White_Space nor U+001C..U+001F.
-// Consume through the end of that logical line (all ten split characters).
-// Explicit code points and C collation keep the result independent of LC_CTYPE.
-const NONBLANK_LINE: &str = concat!(
-    "[^\u{9}-\u{d}\u{1c}-\u{20}\u{85}\u{a0}\u{1680}\u{2000}-\u{200a}",
-    "\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}]",
-    "[^\u{a}-\u{d}\u{1c}-\u{1e}\u{85}\u{2028}\u{2029}]*",
+// Match pm_domain::count_proof_lines. Collapse a run of line breaks
+// separated only by horizontal whitespace, or any single non-LF break,
+// into one LF. In normal Lean sources most lines need no regex match.
+// Explicit code points and C collation keep the result independent of locale.
+const LINE_BREAK_RUN: &str = concat!(
+    "[\u{a}-\u{d}\u{1c}-\u{1e}\u{85}\u{2028}\u{2029}]",
+    "(?:[\u{9}\u{1f}\u{20}\u{a0}\u{1680}\u{2000}-\u{200a}\u{202f}\u{205f}\u{3000}]*",
+    "[\u{a}-\u{d}\u{1c}-\u{1e}\u{85}\u{2028}\u{2029}])+",
+    "|[\u{b}-\u{d}\u{1c}-\u{1e}\u{85}\u{2028}\u{2029}]",
 );
 
-// A cold cache or a changed tuple must not transfer TOAST proof text either.
-// Return only the ID, count and the same pair of digests used for rechecks.
+// Pad both ends and separate the fields with LF. After collapsing blank
+// lines, N nonblank lines have N+1 delimiters, even for two empty fields.
+// OFFSET 0 prevents PG16 from inlining the normalization twice. No proof
+// text crosses the connection, including on a cold or interrupted load.
 const LINE_COUNTS: &str = r#"
 SELECT node_id,
-       regexp_count(proof COLLATE "C", $2) + regexp_count(helpers COLLATE "C", $2) AS lines,
-       sha256(convert_to(proof, 'UTF8')) || sha256(convert_to(helpers, 'UTF8')) AS fingerprint
+       octet_length(normalized) - octet_length(replace(normalized, E'\n', '')) - 1 AS lines,
+       fingerprint
 FROM (
-    SELECT n.node_id, wanted.position,
-        coalesce(CASE WHEN n.status='VERIFIED' THEN n.verified_body ELSE n.glue_proof END, '') AS proof,
-        CASE WHEN n.status='VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END AS helpers
-    FROM unnest($1::text[]) WITH ORDINALITY AS wanted(id, position)
-    JOIN nodes n ON n.node_id=wanted.id
-    WHERE n.contributor IS NOT NULL AND n.status IN ('VERIFIED','DECOMPOSED')
-) sources
+    SELECT node_id, position,
+           regexp_replace((E'\n' || proof || E'\n' || helpers || E'\n') COLLATE "C",
+                          $2, E'\n', 'g') AS normalized,
+           sha256(convert_to(proof, 'UTF8')) || sha256(convert_to(helpers, 'UTF8')) AS fingerprint
+    FROM (
+        SELECT n.node_id, wanted.position,
+            coalesce(CASE WHEN n.status='VERIFIED' THEN n.verified_body ELSE n.glue_proof END, '') AS proof,
+            CASE WHEN n.status='VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END AS helpers
+        FROM unnest($1::text[]) WITH ORDINALITY AS wanted(id, position)
+        JOIN nodes n ON n.node_id=wanted.id
+        WHERE n.contributor IS NOT NULL AND n.status IN ('VERIFIED','DECOMPOSED')
+    ) sources
+    OFFSET 0
+) counts
 ORDER BY position"#;
 
 // Do not hash the corpus on every metadata read. A periodic check only returns
@@ -118,7 +128,7 @@ impl LiveCache {
                 .collect();
             let rows = sqlx::query(LINE_COUNTS)
                 .bind(ids)
-                .bind(NONBLANK_LINE)
+                .bind(LINE_BREAK_RUN)
                 .fetch_all(&mut *db)
                 .await?;
             if rows.len() != batch.len() {
