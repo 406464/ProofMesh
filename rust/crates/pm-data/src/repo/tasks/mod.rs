@@ -298,7 +298,27 @@ pub(super) async fn live_rollup(
     now: f64,
     private: bool,
 ) -> Result<LiveTaskRollup, DataError> {
-    let row = sqlx::query(catalogue_sql::LIVE_ROLLUP)
+    // Derive counts and alert order from the exact row projection. This keeps
+    // lease expiry, shared parents and task visibility in one place.
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+    "WITH task_rows AS (
+        SELECT task_id, status, open_nodes, leased_nodes, needs_replan_nodes,
+               paused_count, pending_replan_proposals FROM ({SUMMARIES_LIVE}) AS summaries
+    )
+    SELECT (SELECT coalesce(jsonb_object_agg(status, n), jsonb_build_object())
+            FROM (SELECT status, count(*) AS n FROM task_rows GROUP BY status) AS counts) AS status_counts,
+           coalesce(sum(open_nodes), 0)::bigint AS open_nodes,
+           coalesce(sum(leased_nodes), 0)::bigint AS leased_nodes,
+           coalesce(sum(needs_replan_nodes), 0)::bigint AS needs_replan_nodes,
+           coalesce(sum(paused_count), 0)::bigint AS paused_count,
+           coalesce(sum(pending_replan_proposals), 0)::bigint AS pending_replan_proposals,
+           coalesce(array_agg(task_id ORDER BY task_id)
+               FILTER (WHERE $3 AND needs_replan_nodes > 0), ARRAY[]::text[]) AS replan_task_ids
+    FROM task_rows"
+    )
+    });
+    let row = sqlx::query(&SQL)
         .bind(now)
         .bind(None::<&str>)
         .bind(private)

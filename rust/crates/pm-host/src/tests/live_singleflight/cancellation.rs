@@ -80,7 +80,7 @@ async fn leader_cancellation_hands_off_to_follower_and_drains_map() {
     assert_eq!(coalescer.in_flight_len(), 0);
 
     let (recovered, hit) = coalescer
-        .get_or_load(key, async {
+        .get_or_load(key.clone(), async {
             Ok(LiveSnapshot {
                 payload: serde_json::json!({"ok": true}),
                 etag: "W/\"recovered\"".into(),
@@ -91,17 +91,13 @@ async fn leader_cancellation_hands_off_to_follower_and_drains_map() {
     assert!(!hit);
     assert_eq!(recovered.etag, "W/\"recovered\"");
     assert_eq!(coalescer.in_flight_len(), 0);
+
+    check_invalidated_replacement(key).await;
 }
 
-#[tokio::test]
-async fn finishing_or_cancelling_an_invalidated_load_keeps_its_replacement() {
-    let key = LiveCoalesceKey {
-        sections_index: 3,
-        tier_digest: "unchanged".into(),
-        scope: PrivateScope::SharedMember,
-        online_window_bits: WINDOW_SECS.to_bits(),
-        host_started_bits: HOST_STARTED.map(f64::to_bits),
-    };
+// Both completion and cancellation of an invalidated flight must leave its
+// replacement under the same key intact.
+async fn check_invalidated_replacement(key: LiveCoalesceKey) {
     let snapshot = |id: &str| LiveSnapshot {
         payload: serde_json::json!({"id": id}),
         etag: id.into(),
