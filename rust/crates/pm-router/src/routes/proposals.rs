@@ -3,59 +3,24 @@
 //! - `POST /api/tasks/{task_id}/proposals/{proposal_id}/review` (`200 OK` / `503 pending` / `422 Unprocessable Entity`)
 
 use axum::extract::{Path, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pm_domain::RejectReplanProposalInput;
 use pm_service::auth::{AuthContext, ReadRoute};
 use serde_json::{json, Map, Value};
 
+use super::planner::{
+    check_json_content_type, optional_string, reject_unknown_keys, require_planner_service,
+};
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value};
 use crate::routes::json_response;
-use crate::service::PlannerControlService;
 use crate::AppState;
 
 const MAX_REVIEW_BODY_BYTES: usize = 1024 * 1024;
 
 const REVIEW_PROPOSAL_ALLOWED_KEYS: &[&str] =
     &["decision", "review_note", "small_case", "counterexample"];
-
-fn require_planner_service(state: &AppState) -> Result<&dyn PlannerControlService, ApiError> {
-    state
-        .planner()
-        .ok_or_else(|| ApiError::service_unavailable("planner_service_not_wired"))
-}
-
-fn check_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
-    let media_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(|raw| raw.split(';').next().unwrap_or_default().trim());
-    if !media_type.is_some_and(|ct| ct.eq_ignore_ascii_case("application/json")) {
-        return Err(ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "expected application/json",
-        ));
-    }
-    Ok(())
-}
-
-fn reject_unknown_keys(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), ApiError> {
-    for key in map.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(ApiError::bad_request(format!("unexpected argument: {key}")));
-        }
-    }
-    Ok(())
-}
-
-fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, ApiError> {
-    match map.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(ApiError::bad_request(format!("{key} must be a string"))),
-    }
-}
 
 async fn read_buffered_object(request: Request) -> Result<Map<String, Value>, ApiError> {
     check_json_content_type(request.headers())?;
