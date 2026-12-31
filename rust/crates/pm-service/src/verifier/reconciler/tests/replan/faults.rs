@@ -179,6 +179,8 @@ async fn replan_dispatch_reason_survives_replay_without_reflecting_arbitrary_err
     for (detail, expected) in [
         ("invalid_signatures", Some("invalid_signatures")),
         ("invalid_request", Some("invalid_request")),
+        ("scope_mismatch", Some("scope_mismatch")),
+        ("plan_rejected", Some("plan_rejected")),
         ("invalid_request) sensitive (", None),
         ("sensitive", None),
     ] {

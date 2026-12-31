@@ -43,6 +43,8 @@ pub(in crate::verifier) fn known_rejection(code: &str) -> Option<&str> {
             | "invalid_signatures"
             | "invalid_lean_source"
             | "payload_too_large"
+            | "scope_mismatch"
+            | "plan_rejected"
             | "lean_payload_required"
     )
     .then_some(code)

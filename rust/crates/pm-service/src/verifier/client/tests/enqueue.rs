@@ -19,6 +19,17 @@ async fn lean_rejection_only_exposes_known_codes_and_never_probes_on_bad_input()
             Some("invalid_lean_source"),
         ),
         (
+            422,
+            json!({"error":"scope_mismatch","environment_id":"sensitive"}).to_string(),
+            Some("scope_mismatch"),
+        ),
+        (
+            422,
+            json!({"error":"plan_rejected","path":"sensitive"}).to_string(),
+            Some("plan_rejected"),
+        ),
+        (422, json!({"error":"unauthorized"}).to_string(), None),
+        (
             413,
             json!({"error":"payload_too_large"}).to_string(),
             Some("payload_too_large"),
