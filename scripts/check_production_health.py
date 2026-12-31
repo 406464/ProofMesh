@@ -255,7 +255,7 @@ def check():
                 and bootstrap.get("installer_channel") == "stable",
                 "public bootstrap differs from Latest origin or stable installer channel")
     print(f"OK Latest v{receipt['version']} at {receipt['engine'][:12]} matches runtime")
-    online = parse_json(get("/api/cluster/live?public=1"), "public cluster").get("online")
+    online = parse_json(get("/api/cluster/live?public=1&omit=tasks_summary,leaderboards"), "public cluster").get("online")
     total = online.get("total_nodes") if isinstance(online, dict) else None
     require(type(total) is int and total >= 0 and isinstance(online.get("verifiers"), dict),
             "invalid public cluster snapshot")

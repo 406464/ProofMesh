@@ -1,6 +1,11 @@
 use super::*;
 use sqlx::Row;
 
+pub(super) enum LiveTasks {
+    Rows,
+    Totals { private: bool },
+}
+
 impl PgRepositories {
     pub(super) async fn leaderboard_projection_inner(
         &self,
@@ -39,6 +44,11 @@ impl PgRepositories {
             online_window_seconds,
             Some(&self.live_cache),
             include_raw_sessions,
+            if include_raw_sessions || task_details {
+                LiveTasks::Rows
+            } else {
+                LiveTasks::Totals { private }
+            },
         )
         .await?;
         if private {
@@ -64,11 +74,18 @@ pub(super) async fn snapshot(
     window: f64,
     contributions: Option<&live_cache::LiveCache>,
     include_raw_sessions: bool,
+    task_view: LiveTasks,
 ) -> Result<ClusterLiveRaw, DataError> {
     let notes_count = sqlx::query_scalar("SELECT count(*) FROM task_notes")
         .fetch_one(&mut *db)
         .await?;
-    let tasks = tasks::summaries_for_live(db, now).await?;
+    let (tasks, task_rollup) = match task_view {
+        LiveTasks::Totals { private } => (
+            Vec::new(),
+            Some(tasks::live_rollup(db, now, private).await?),
+        ),
+        LiveTasks::Rows => (tasks::summaries_for_live(db, now).await?, None),
+    };
     let mut history = match contributions {
         Some(cache) => contribution::load(db, cache, true, include_raw_sessions).await?,
         None => summary_only(db).await?,
@@ -80,6 +97,7 @@ pub(super) async fn snapshot(
         maintenance: maintenance(db).await?,
         schedule: policy(db, now).await?,
         tasks,
+        task_rollup,
         totals: totals(db, history.active_seconds).await?,
         recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
         recent_completions: history.recent,

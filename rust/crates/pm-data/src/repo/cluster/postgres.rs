@@ -1,5 +1,5 @@
 use super::dispatch::{CACHE_FAMILIES, CLAIM_NODES, DISPATCH_NODES, DISPATCH_TASKS};
-use super::live::{member_presence, snapshot};
+use super::live::{member_presence, snapshot, LiveTasks};
 use super::notices::{BROADCAST_OVERVIEW_LEASES, BROADCAST_OVERVIEW_NOTICES};
 use super::*;
 use sqlx::Row;
@@ -44,7 +44,15 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = snapshot(&mut tx, now, online_window_seconds, None, false).await?;
+        let value = snapshot(
+            &mut tx,
+            now,
+            online_window_seconds,
+            None,
+            false,
+            LiveTasks::Rows,
+        )
+        .await?;
         tx.commit().await?;
         Ok(value)
     }

@@ -293,6 +293,28 @@ pub(super) async fn summaries_for_live(
     run_summaries(db, sqlx::query(SUMMARIES_LIVE).bind(now).bind(None::<&str>)).await
 }
 
+pub(super) async fn live_rollup(
+    db: &mut PgConnection,
+    now: f64,
+    private: bool,
+) -> Result<LiveTaskRollup, DataError> {
+    let row = sqlx::query(catalogue_sql::LIVE_ROLLUP)
+        .bind(now)
+        .bind(None::<&str>)
+        .bind(private)
+        .fetch_one(db)
+        .await?;
+    Ok(LiveTaskRollup {
+        status_counts: row.try_get::<sqlx::types::Json<_>, _>("status_counts")?.0,
+        open_nodes: row.try_get("open_nodes")?,
+        leased_nodes: row.try_get("leased_nodes")?,
+        needs_replan_nodes: row.try_get("needs_replan_nodes")?,
+        paused_count: row.try_get("paused_count")?,
+        pending_replan_proposals: row.try_get("pending_replan_proposals")?,
+        replan_task_ids: row.try_get("replan_task_ids")?,
+    })
+}
+
 async fn run_summaries(
     db: &mut PgConnection,
     query: Query<'_, Postgres, PgArguments>,

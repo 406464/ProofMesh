@@ -104,7 +104,10 @@ LEFT JOIN LATERAL (
 ) jobs ON TRUE
 ORDER BY listed.task_id");
 
-pub(super) const SUMMARIES_LIVE: &str = "
+// Keep effective lease, shared-parent, pause and visibility rules identical
+// for per-task and aggregate-only dashboard reads.
+macro_rules! live_rows {
+    () => { "
 WITH expired_leases AS MATERIALIZED (
     SELECT node_id
     FROM nodes
@@ -152,8 +155,30 @@ WITH expired_leases AS MATERIALIZED (
 SELECT listed.*, coalesce(proposals.pending, 0) AS pending_replan_proposals,
     NULL::double precision AS recent_activity_at
 FROM listed
-LEFT JOIN proposals USING(task_id)
-ORDER BY listed.task_id";
+LEFT JOIN proposals USING(task_id)"
+    };
+}
+
+pub(super) const SUMMARIES_LIVE: &str = concat!(live_rows!(), " ORDER BY listed.task_id");
+
+pub(super) const LIVE_ROLLUP: &str = concat!(
+    "WITH task_rows AS (
+        SELECT task_id, status, open_nodes, leased_nodes, needs_replan_nodes,
+               paused_count, pending_replan_proposals FROM (",
+    live_rows!(),
+    ") AS summaries
+    )
+    SELECT (SELECT coalesce(jsonb_object_agg(status, n), '{}'::jsonb)
+            FROM (SELECT status, count(*) AS n FROM task_rows GROUP BY status) AS counts) AS status_counts,
+           coalesce(sum(open_nodes), 0)::bigint AS open_nodes,
+           coalesce(sum(leased_nodes), 0)::bigint AS leased_nodes,
+           coalesce(sum(needs_replan_nodes), 0)::bigint AS needs_replan_nodes,
+           coalesce(sum(paused_count), 0)::bigint AS paused_count,
+           coalesce(sum(pending_replan_proposals), 0)::bigint AS pending_replan_proposals,
+           coalesce(array_agg(task_id ORDER BY task_id)
+               FILTER (WHERE $3 AND needs_replan_nodes > 0), '{}'::text[]) AS replan_task_ids
+    FROM task_rows"
+);
 
 macro_rules! planner_scope {
     () => {

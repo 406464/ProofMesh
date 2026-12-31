@@ -435,3 +435,45 @@ async fn blocked_live_and_board_reads_leave_pool_capacity_for_other_requests() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn omitted_task_rows_match_full_live_counts_and_private_alert_order() {
+    use pm_domain::LiveTaskRollup;
+    run_case(|pool| async move {
+        let repo = PgRepositories::new(pool.clone());
+        let empty = repo.live_projection_compact(100., 10., false, false).await.unwrap();
+        assert_eq!(empty.task_rollup, Some(LiveTaskRollup::default()));
+        sqlx::raw_sql(
+            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status,dispatch_enabled)
+             VALUES ('z','Z','True','[]','lean','ACTIVE',1),
+                    ('a','A','True','[]','lean','MERGE_FAILED',0),
+                    ('b','B','True','[]','lean','PREFLIGHT_PASSED',1);
+             INSERT INTO nodes(task_id,node_id,status,statement,imports,lease_expires_at,dispatch_paused)
+             VALUES ('z','late','LEASED','True','[]',100,0),
+                    ('z','active','LEASED','True','[]',110,0),
+                    ('z','parent','OPEN','True','[]',NULL,0),
+                    ('z','child','NEEDS_REPLAN','True','[]',NULL,1),
+                    ('a','another','NEEDS_REPLAN','True','[]',NULL,0),
+                    ('b','pruned','PRUNED','True','[]',NULL,1);
+             INSERT INTO node_edges(task_id,parent_id,child_id) VALUES ('z','parent','child');
+             INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,
+                    glue_proof,rationale,target_version,created_at)
+             VALUES ('proposal','z','child','Ada','[]','','example',1,100);",
+        ).execute(pool.pool()).await.unwrap();
+        for private in [false, true] {
+            let full = repo.live_projection_compact(100., 10., private, true).await.unwrap();
+            let compact = repo.live_projection_compact(100., 10., private, false).await.unwrap();
+            assert!(compact.tasks.is_empty() && compact.task_nodes.is_empty() && compact.task_failures.is_empty());
+            assert_eq!(compact.tasks_total(),full.tasks.len());
+            let rollup = compact.task_rollup.unwrap();
+            assert_eq!(rollup, LiveTaskRollup::from_tasks(&full.tasks, private));
+            assert_eq!((rollup.open_nodes,rollup.leased_nodes,rollup.needs_replan_nodes,
+                rollup.paused_count,rollup.pending_replan_proposals), (1,1,2,1,1));
+            if private {
+                assert_eq!(rollup.replan_task_ids, ["a","z"]);
+            } else {
+                assert!(rollup.replan_task_ids.is_empty());
+            }
+        }
+    }).await;
+}
