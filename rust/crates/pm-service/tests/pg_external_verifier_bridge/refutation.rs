@@ -338,12 +338,11 @@ async fn refutation_http_shares_the_mcp_key_and_requires_the_full_frozen_context
 }
 
 #[tokio::test]
-async fn refutation_pins_version_and_hypotheses_even_if_a_positive_proof_wins() {
+async fn refutation_pins_version_and_hypotheses() {
     for (case, expected) in [
         ("revision", "stale"),
         ("prior", "conditional"),
         ("prior_changed", "stale"),
-        ("proof", "conflict"),
     ] {
         let Some(r) = rig().await else { return };
         let args = setup(&r).await;
@@ -358,7 +357,6 @@ async fn refutation_pins_version_and_hypotheses_even_if_a_positive_proof_wins() 
         let update = match case {
             "revision" => "UPDATE nodes SET statement = '∀ n : Nat, 1 ≤ n → n + 1 ≤ 2 * n', version = 2 WHERE node_id = 'n'",
             "prior_changed" => "UPDATE nodes SET statement = '1 = 1' WHERE node_id = 'd'",
-            "proof" => "UPDATE nodes SET status = 'VERIFIED', verified_body = 'retained' WHERE node_id = 'n'",
             _ => "SELECT 1",
         };
         sqlx::query(update).execute(r.pool.pool()).await.unwrap();
@@ -371,18 +369,89 @@ async fn refutation_pins_version_and_hypotheses_even_if_a_positive_proof_wins() 
         if case.starts_with("prior") {
             assert_eq!(record["scope"]["dependency_ids"], json!(["d"]));
         }
-        if case == "proof" {
-            let body: String =
-                sqlx::query_scalar("SELECT verified_body FROM nodes WHERE node_id = 'n'")
-                    .fetch_one(r.pool.pool())
-                    .await
-                    .unwrap();
-            assert_eq!(body, "retained");
-        }
         assert_eq!(submit(&r, args).await, done);
         let sent = r.api.enqueued.lock().unwrap()[0].clone();
         let reply = evidence(&r, &prover_session("Ada", "1"), &job).await;
         assert_source(&reply, &done, &sent.source);
+        r.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn refutation_distinguishes_materialized_imports_from_changed_context_after_proof() {
+    for (case, expected) in [
+        ("inherited", "conflict"),
+        ("dependency", "conflict"),
+        ("changed_import", "stale"),
+        ("explicit_empty", "stale"),
+        ("changed_policy", "stale"),
+    ] {
+        let Some(r) = rig().await else { return };
+        let args = setup(&r).await;
+        sqlx::query("UPDATE nodes SET imports = '[]' WHERE node_id = 'n'")
+            .execute(r.pool.pool())
+            .await
+            .unwrap();
+        if case == "dependency" {
+            r.open_node("t", "d").await;
+            sqlx::query(
+                r#"UPDATE nodes SET imports = '["Mathlib.Data.Nat.Basic"]' WHERE node_id = 'd'"#,
+            )
+            .execute(r.pool.pool())
+            .await
+            .unwrap();
+            sqlx::query(r#"UPDATE nodes SET depends_on = '["d"]' WHERE node_id = 'n'"#)
+                .execute(r.pool.pool())
+                .await
+                .unwrap();
+        }
+        let neg = submit(&r, args.clone()).await;
+        // Simulate conflicting verifier verdicts, but use the real proof commit
+        // path, which materializes the assembled imports at the same version.
+        let mut proof = args.clone();
+        proof["mode"] = json!("final");
+        proof["submission_id"] = json!("positive");
+        proof["proof_body"] = json!("by intro n; omega");
+        if case == "changed_import" {
+            proof["imports"] = json!(["Mathlib.Data.Nat.Basic"]);
+        } else if case == "explicit_empty" {
+            proof["imports"] = json!([]);
+        }
+        let pos = submit(&r, proof).await;
+        r.api.set_completed("passed", true, None);
+        assert_eq!(poll(&r, &pos).await["result"]["verified"], true);
+        let row = || {
+            sqlx::query_as::<_, (String, i32, String, String)>(
+                "SELECT status, version, imports, verified_body FROM nodes WHERE node_id = 'n'",
+            )
+            .fetch_one(r.pool.pool())
+        };
+        let stored = row().await.unwrap();
+        assert_eq!(stored.0, "VERIFIED");
+        assert_eq!(stored.1, 1);
+        let imports = match case {
+            "dependency" => json!(["Mathlib", "Mathlib.Data.Nat.Basic"]),
+            "changed_import" => json!(["Mathlib.Data.Nat.Basic"]),
+            "explicit_empty" => json!([]),
+            _ => json!(["Mathlib"]),
+        };
+        assert_eq!(serde_json::from_str::<Value>(&stored.2).unwrap(), imports);
+        if case == "changed_policy" {
+            sqlx::query(
+                r#"UPDATE tasks SET allowed_imports = '["Mathlib","Std"]' WHERE task_id = 't'"#,
+            )
+            .execute(r.pool.pool())
+            .await
+            .unwrap();
+        }
+        let done = poll(&r, &neg).await;
+        assert_eq!(
+            done["result"]["refutation"]["assessment"], expected,
+            "{case}"
+        );
+        assert_eq!(done["result"]["verified"], false);
+        assert_eq!(row().await.unwrap(), stored);
+        assert_eq!(submit(&r, args).await, done);
         r.finish().await;
     }
 }

@@ -5,6 +5,7 @@ use crate::PublicVerificationJobRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 /// Frozen statement and imports of a prerequisite node (`depends_on`) required
 /// to assemble a standalone Lean 4 leaf verification file.
@@ -41,6 +42,23 @@ pub struct LeafVerificationContext {
     pub deps: Vec<LeafDependencyStatement>,
 }
 
+impl LeafVerificationContext {
+    /// Resolve inheritance and prerequisites before the service validates the
+    /// module names and applies the import allowlist. An explicit [] wins.
+    pub fn leaf_import_candidates(&self, submitted: Option<&[String]>) -> Vec<String> {
+        let defaults = if self.node_imports.is_empty() {
+            &self.task_imports
+        } else {
+            &self.node_imports
+        };
+        let mut imports = submitted.unwrap_or(defaults).to_vec();
+        for dep in &self.deps {
+            imports.extend(dep.imports.iter().cloned());
+        }
+        imports
+    }
+}
+
 /// Read snapshot of a parent node, its owning task, its `depends_on`
 /// prerequisites, and any referenced `shared_child_ids` needed to assemble
 /// and verify a Lean 4 decomposition glue obligation.
@@ -72,6 +90,16 @@ pub struct RefutationScope {
 
 impl RefutationScope {
     pub fn from_leaf(leaf: &LeafVerificationContext) -> Result<Self, crate::DomainError> {
+        // A successful proof materializes the effective imports if omitted, or
+        // stores exactly the submitted list (including an explicit Init-only []).
+        // Compare the modules in the assembled file, not their storage location.
+        let committed = (leaf.status == "VERIFIED").then_some(leaf.node_imports.as_slice());
+        let effective: BTreeSet<_> = leaf.leaf_import_candidates(committed).into_iter().collect();
+        let hypotheses: Vec<_> = leaf
+            .deps
+            .iter()
+            .map(|d| (&d.node_id, &d.statement))
+            .collect();
         let bytes = serde_json::to_vec(&(
             &leaf.task_id,
             &leaf.node_id,
@@ -80,10 +108,10 @@ impl RefutationScope {
             &leaf.module_name,
             &leaf.shared_prelude,
             &leaf.statement,
-            &leaf.node_imports,
-            &leaf.task_imports,
-            &leaf.allowed_imports,
-            &leaf.deps,
+            effective,
+            leaf.task_imports.iter().collect::<BTreeSet<_>>(),
+            leaf.allowed_imports.iter().collect::<BTreeSet<_>>(),
+            hypotheses,
         ))
         .map_err(|e| crate::DomainError::Internal(format!("encode refutation context: {e}")))?;
         Ok(Self {

@@ -390,15 +390,7 @@ pub(super) fn leaf_imports(
         allowed_imports.insert("Mathlib".into());
     }
 
-    let base_imports: Vec<String> = match submitted_imports {
-        Some(list) => list.to_vec(),
-        None if !ctx.node_imports.is_empty() => ctx.node_imports.clone(),
-        None => ctx.task_imports.clone(),
-    };
-    let mut raw_effective = base_imports;
-    for dep in &ctx.deps {
-        raw_effective.extend(dep.imports.iter().cloned());
-    }
+    let raw_effective = ctx.leaf_import_candidates(submitted_imports);
     let effective_imports: BTreeSet<String> =
         validate_module_names(&raw_effective)?.into_iter().collect();
     validate_imports_against_allowlist(&effective_imports, &allowed_imports)?;
