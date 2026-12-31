@@ -38,12 +38,11 @@ impl RuntimeSettingsRepository for PgRepositories {
         &self,
         name: &str,
     ) -> Result<Option<RuntimeSettingRecord>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
+        let pool = self.pool.read_pool().unwrap_or(self.pool.pool());
         let row = sqlx::query("SELECT name, value, version FROM runtime_settings WHERE name = $1")
             .bind(name)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(pool)
             .await?;
-        tx.commit().await?;
         row.map(|r| {
             Ok(RuntimeSettingRecord {
                 name: r.try_get("name")?,
@@ -62,13 +61,12 @@ impl RuntimeSettingsRepository for PgRepositories {
             return Ok(BTreeMap::new());
         }
         let owned: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
-        let mut tx = self.pool.begin_read_only().await?;
+        let pool = self.pool.read_pool().unwrap_or(self.pool.pool());
         let rows =
             sqlx::query("SELECT name, value, version FROM runtime_settings WHERE name = ANY($1)")
                 .bind(&owned)
-                .fetch_all(&mut *tx)
+                .fetch_all(pool)
                 .await?;
-        tx.commit().await?;
         let mut out = BTreeMap::new();
         for r in rows {
             let rec = RuntimeSettingRecord {
