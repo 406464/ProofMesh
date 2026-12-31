@@ -436,3 +436,41 @@ async fn task_proposals_list_and_review_http_contract() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body)["status"], "REJECTED");
 }
+
+#[tokio::test]
+async fn planner_and_proposal_requests_share_validation_errors() {
+    let app = build_router(
+        state_with(&[RouteGroup::Tasks, RouteGroup::Planner])
+            .with_planner_service(Some(Arc::new(ProposalTestPlanner))),
+    );
+    for (path, field, payload) in [
+        ("/api/tasks/T-1/nodes/n_1/release", "reason", json!({})),
+        (
+            "/api/tasks/T-1/proposals/rp_1/review",
+            "review_note",
+            json!({"decision": "approve"}),
+        ),
+    ] {
+        let post = |payload| post_json(path, Some("named-planner"), payload);
+
+        let mut request = post(payload.clone());
+        request
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        let (status, _, body) = call(app.clone(), request).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(json(&body)["error"], "expected application/json");
+
+        let mut unexpected = payload.clone();
+        unexpected["extra"] = json!(1);
+        let (status, _, body) = call(app.clone(), post(unexpected)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["error"], "unexpected argument: extra");
+
+        let mut wrong_type = payload;
+        wrong_type[field] = json!(1);
+        let (status, _, body) = call(app.clone(), post(wrong_type)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["error"], format!("{field} must be a string"));
+    }
+}
