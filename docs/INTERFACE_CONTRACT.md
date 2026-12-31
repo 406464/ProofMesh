@@ -485,6 +485,18 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或�
 - `GET /api/leaderboard` → `{"tasks_total":0,"tasks_merged":0,"members":[],"models":[],"harnesses":[],"scoring_formula":"<text>","leaderboard_markdown":"<markdown>"}`
 - `GET /api/cluster/live` → `{"model_tiers_summary":{"sources":[…],"labels":{…},"descriptions":{…}},…}`
 
+#### 模型试查与调度预览
+
+`GET /api/models/tiers?model_id=...` 的 `classification` 和同一身份下 `GET /api/dispatch/queue`、MCP `list_work(view="dispatch_queue")` 的 `caller_tier_details` 共用以下解释字段。队列继续以 `caller_tier` 表示有效档位。匿名试查仅使用全局规则，成员覆盖仅对本人有效。
+
+- `registration_status` 取 `registered`（已登记）、`pending`（已列入待定清单）、`override_only`（仅规则命中）、`unspecified`（未申报）或 `unregistered`（未登记且无规则命中）。最后一种附带 `reason=model_not_registered` 与 `registration_url`。申请时只提供可公开的模型标识及评测依据，不提交凭据。
+- `matched_by=override` 时，`override_scope` 为 `global` 或 `member`。`catalog_entry_version` 是已列入全局目录的记录版本字符串，不代表成员规则版本。匹配到评测目录或已登记的评测特例才返回非空 `classification.benchmark_sources`。
+- 未登记仍回落 U。新版本不会从相似名称继承高档位。队列不回显规则文本或成员名单。别名、覆盖与改档由管理员审批后按现有目录接口维护。
+
+#### GitHub 登录故障
+
+Host 收到上游失败时记录 `event=github_login_unavailable`，`stage` 区分 `device_start`、`device_poll` 和 `oauth_callback`。可按阶段统计告警，排查时保留请求 ID，避免采集授权码和上游响应体。`github_enabled=true` 与首次跳转成功只能确认本地入口已启用。
+
 ### 8.1 管理端点（真实抓包，admin bearer；token 已脱敏）
 - `GET /api/admin/overview` → `{"gateway":null,"config":{"metacognition":false,"reload_supported":false,"reload_status":"unsupported","persistent":true,"controls":[{"key":"planner_can_create_tasks","label":"Planner 建题权限",…}],…},…}`（`gateway` 固定为 `null` 以兼容前端，`goldbach_focus` 已随 Cutover-2B 移除）
 - Web 仅在概览 `config.tier_reload_supported=true` 时显示“重载模型分级”。`config.tier_reload_status` 为 `ready` 或 `unconfigured`，通用 `reload_supported` 仍为 false。顶层 `tier_reload` 给出当前有效版本。
