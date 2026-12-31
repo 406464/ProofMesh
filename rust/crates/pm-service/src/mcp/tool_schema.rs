@@ -78,12 +78,14 @@ fn clearable_tier() -> Value {
 }
 
 fn proof() -> Value {
-    bounded(MAX_PROOF_BYTES)
+    let mut schema = bounded(MAX_PROOF_BYTES);
+    schema["description"] = json!(format!("Up to {MAX_PROOF_BYTES} UTF-8 bytes. The assembled single-node source, including helpers, must also fit in 2 MiB."));
+    schema
 }
 
 fn helpers() -> Value {
     json!({"type":"string","maxLength":MAX_PROOF_BYTES,
-           "description":"Node-local Lean declarations. Use plain theorem or lemma names. External verification rejects private, protected, mutual, export, standalone scoped and global instances. Use open scoped or local instance where needed."})
+           "description":format!("Node-local Lean declarations, up to {MAX_PROOF_BYTES} UTF-8 bytes. Use plain theorem or lemma names. External verification rejects private, protected, mutual, export, standalone scoped and global instances. Use open scoped or local instance where needed.")})
 }
 
 fn epoch() -> Value {
@@ -263,16 +265,20 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "decompose_node" => {
+            let mut skeleton = bounded(MAX_SKELETON_BYTES);
+            skeleton["description"] = json!(format!(
+                "Up to {MAX_SKELETON_BYTES} UTF-8 bytes. Indent continuations past `have`. No double quotes, « or » anywhere, no `@[` in hole propositions, and no other `sorry` (even in comments)."
+            ));
             let mut child = child_spec();
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string"});
             (
-                "Decompose a leased node using a skeleton with 1–8 named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id; optional keep_hole and keep_fallback) or explicit glue with 2–4 total children (mode='refinement'; requires glue_proof, child_specs; optional keep_child_id naming one new child_specs node, never a shared child). Skeleton-only keep_hole and non-default keep_fallback are rejected in refinement mode. Run the Reflector self-check first. Retry pending glue with the original arguments. On REFLECTOR_* rejection, revise the mathematical split instead.",
+                "Decompose a leased node using a skeleton with 1–8 named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id; optional keep_hole and keep_fallback) or explicit glue with 2–4 total children (mode='refinement'; requires glue_proof, child_specs; optional keep_child_id naming one new child_specs node, never a shared child). Use `have hN : (STMT) := by sorry` for each hole. The assembled signature (parent, all children, dependencies and binders) must fit in 64 KiB (65536 UTF-8 bytes). Skeleton-only keep_hole and non-default keep_fallback are rejected in refinement mode. Run the Reflector self-check first. Retry pending glue with the original arguments. On REFLECTOR_* rejection, revise the mathematical split instead.",
                 &["mode","node_id"],
                 json!({
                     "mode":{"type":"string","enum":["skeleton","refinement"]},
                     "node_id":nonempty(), "agent_id":nonempty(),
-                    "skeleton_proof":bounded(MAX_SKELETON_BYTES), "glue_proof":proof(),
+                    "skeleton_proof":skeleton, "glue_proof":proof(),
                     "child_specs":{"type":"array","maxItems":4,"items":child},
                     "shared_child_ids":{"type":"array","maxItems":4,"items":nonempty()},
                     "helpers":helpers(), "imports":modules(),
@@ -553,6 +559,28 @@ mod tests {
         });
         s.planner_can_create_tasks = planner_can_create_tasks;
         s
+    }
+
+    #[test]
+    fn submission_schemas_explain_utf8_and_assembled_signature_limits() {
+        let prover = session("prover", Some("Ada"), false, false);
+        let decompose = definition("decompose_node", &prover);
+        let description = decompose["description"].as_str().unwrap();
+        assert!(
+            description.contains("64 KiB") && description.contains("have hN : (STMT) := by sorry")
+        );
+        let submit = definition("submit_proof", &prover);
+        for (tool, field) in [
+            (&decompose, "skeleton_proof"),
+            (&submit, "proof_body"),
+            (&submit, "helpers"),
+        ] {
+            let prop = &tool["inputSchema"]["properties"][field];
+            assert!(prop["description"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{} UTF-8 bytes", prop["maxLength"])));
+        }
     }
 
     #[test]
