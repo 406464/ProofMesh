@@ -91,7 +91,10 @@ impl ExternalVerifierApi for RecordingTrustedApi {
                 true,
             ));
         }
-        if self.pmev_503_ambiguous_with_404_probe.load(Ordering::SeqCst) {
+        if self
+            .pmev_503_ambiguous_with_404_probe
+            .load(Ordering::SeqCst)
+        {
             return Err(pm_domain::format_pmev_unavailable_error(
                 "beta_lean upstream timed out",
                 false,
@@ -118,7 +121,10 @@ impl ExternalVerifierApi for RecordingTrustedApi {
                 true,
             ));
         }
-        if self.pmev_503_ambiguous_with_404_probe.load(Ordering::SeqCst) {
+        if self
+            .pmev_503_ambiguous_with_404_probe
+            .load(Ordering::SeqCst)
+        {
             return Err(pm_domain::format_pmev_unavailable_error(
                 "beta_dag upstream timed out",
                 false,

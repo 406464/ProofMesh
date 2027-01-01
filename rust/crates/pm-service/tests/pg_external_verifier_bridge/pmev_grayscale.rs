@@ -3,9 +3,7 @@ async fn pmev_single_file_6mib_admitted_and_settled_clears_payload_zst_in_pg() {
     let Some(mut rig) = rig().await else { return };
     rig.task("t-gray-single").await;
     rig.open_node("t-gray-single", "n-gray-6m").await;
-    let lease = rig
-        .claim("n-gray-6m", "Ada:1", "Ada", T0, 1800.0)
-        .await;
+    let lease = rig.claim("n-gray-6m", "Ada:1", "Ada", T0, 1800.0).await;
     let mcp = rig.mcp_service();
     let ada = prover_session("Ada", "1");
 
@@ -88,18 +86,24 @@ async fn pmev_single_file_6mib_admitted_and_settled_clears_payload_zst_in_pg() {
     rig.api.set_completed("passed", true, None);
     // A restarted Host with admission off must drain old jobs, but accept no new PMEV job.
     rig.bridge = Arc::new(ExternalVerifierBridge::new(
-        rig.repo.clone(), Arc::new(rig.api.clone()),
+        rig.repo.clone(),
+        Arc::new(rig.api.clone()),
     ));
     let closed = rig.mcp_service();
     rig.open_node("t-gray-single", "n-closed").await;
-    let other = rig.claim("n-closed", "Ada:2", "Ada", T0 + 3.0, 1800.0).await;
-    let rejected = closed.enqueue_verification_job_http(
-        &prover_session("Ada", "2"),
-        &json!({"operation":"submit_proof", "node_id":"n-closed",
+    let other = rig
+        .claim("n-closed", "Ada:2", "Ada", T0 + 3.0, 1800.0)
+        .await;
+    let rejected = closed
+        .enqueue_verification_job_http(
+            &prover_session("Ada", "2"),
+            &json!({"operation":"submit_proof", "node_id":"n-closed",
             "proof_body":"by trivial", "verifier_channel":"pmev",
             "lease_epoch":other.lease_epoch, "submission_id":"during-drain"}),
-        T0 + 4.0
-    ).await.unwrap_err();
+            T0 + 4.0,
+        )
+        .await
+        .unwrap_err();
     assert!(pm_domain::is_uncommitted_pmev_unavailable(&rejected));
     assert_eq!(rig.api.pmev_enqueued.lock().unwrap().len(), 1);
     let polled = closed
@@ -120,18 +124,20 @@ async fn pmev_single_file_6mib_admitted_and_settled_clears_payload_zst_in_pg() {
     .await
     .unwrap();
     assert!(!pending_after);
-    assert!(zst_is_null, "settled PMEV job MUST have payload_zst IS NULL");
+    assert!(
+        zst_is_null,
+        "settled PMEV job MUST have payload_zst IS NULL"
+    );
     assert!(
         json_len_settled < 2048,
         "settled payload_json must retain zero multi-megabyte source ({json_len_settled} B)"
     );
 
-    let (node_status, verified_body): (String, String) = sqlx::query_as(
-        "SELECT status, verified_body FROM nodes WHERE node_id = 'n-gray-6m'",
-    )
-    .fetch_one(rig.pool.pool())
-    .await
-    .unwrap();
+    let (node_status, verified_body): (String, String) =
+        sqlx::query_as("SELECT status, verified_body FROM nodes WHERE node_id = 'n-gray-6m'")
+            .fetch_one(rig.pool.pool())
+            .await
+            .unwrap();
     assert_eq!(node_status, "VERIFIED");
     assert!(verified_body == six_mib_body);
     let count: i64 = sqlx::query_scalar(
@@ -188,16 +194,26 @@ async fn pmev_multifile_modules_auto_strips_imports_seals_root_and_clears_zst_wi
         "proof_body": "by rfl", "lease_epoch": lease.lease_epoch, "submission_id": "no-final"
     }), T0 + 0.1).await.unwrap_err();
     assert!(matches!(formal, DomainError::BadRequest(ref m) if m.contains("draft-only")));
-    let reply = mcp_call_tool(&mcp, &ada, "submit_proof", json!({
-        "node_id": "n-dag-1", "modules": valid_modules
-    }), T0 + 0.2).await;
+    let reply = mcp_call_tool(
+        &mcp,
+        &ada,
+        "submit_proof",
+        json!({
+            "node_id": "n-dag-1", "modules": valid_modules
+        }),
+        T0 + 0.2,
+    )
+    .await;
     assert!(assert_tool_error_text(&reply).contains("draft-only"));
     assert!(rig.api.dag_enqueued.lock().unwrap().is_empty());
     let untouched: bool = sqlx::query_scalar(
         "SELECT status = 'LEASED' AND verify_attempts_used = 0 AND verifying_job_id IS NULL
          AND NOT EXISTS (SELECT 1 FROM external_verification_jobs)
-         FROM nodes WHERE node_id = 'n-dag-1'"
-    ).fetch_one(rig.pool.pool()).await.unwrap();
+         FROM nodes WHERE node_id = 'n-dag-1'",
+    )
+    .fetch_one(rig.pool.pool())
+    .await
+    .unwrap();
     assert!(untouched);
 
     // 1) Explicit `verifier_channel = "default"` + `modules` -> 400 BadRequest.
@@ -297,15 +313,24 @@ async fn pmev_multifile_modules_auto_strips_imports_seals_root_and_clears_zst_wi
     assert_eq!(manifest_val["root"], "PmSeal.Anchor");
     assert_eq!(manifest_val["modules"].as_array().unwrap().len(), 4);
     for src in dispatched.sources.values() {
-        assert!(!src.contains("import "), "stripped Mode-M source still had import: {src}");
+        assert!(
+            !src.contains("import "),
+            "stripped Mode-M source still had import: {src}"
+        );
     }
 
     // Even a passing receipt for a legacy formal DAG must leave the source recoverable.
     sqlx::query("UPDATE external_verification_jobs SET operation='submit_proof', verifier_target='trusted' WHERE job_id=$1")
         .bind(&job_id).execute(rig.pool.pool()).await.unwrap();
     rig.api.set_completed("passed", true, None);
-    let blocked = rig.bridge.poll_mcp_job(&job_id, T0 + 6.0).await.unwrap_err();
-    assert!(matches!(blocked, DomainError::ServiceUnavailable(ref m) if m.contains("manual recovery")));
+    let blocked = rig
+        .bridge
+        .poll_mcp_job(&job_id, T0 + 6.0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(blocked, DomainError::ServiceUnavailable(ref m) if m.contains("manual recovery"))
+    );
     let preserved: bool = sqlx::query_scalar(
         "SELECT pending AND payload_zst IS NOT NULL FROM external_verification_jobs WHERE job_id=$1"
     ).bind(&job_id).fetch_one(rig.pool.pool()).await.unwrap();
@@ -324,7 +349,10 @@ async fn pmev_multifile_modules_auto_strips_imports_seals_root_and_clears_zst_wi
     let unchanged: bool = sqlx::query_scalar(
         "SELECT status = 'LEASED' AND verified_body IS NULL AND verifying_job_id IS NULL
          FROM nodes WHERE node_id = 'n-dag-1'",
-    ).fetch_one(rig.pool.pool()).await.unwrap();
+    )
+    .fetch_one(rig.pool.pool())
+    .await
+    .unwrap();
     assert!(unchanged);
 
     let (zst_null, stored_payload_json): (bool, String) = sqlx::query_as(
@@ -346,8 +374,8 @@ async fn pmev_multifile_modules_auto_strips_imports_seals_root_and_clears_zst_wi
 }
 
 #[tokio::test]
-async fn pmev_inflight_rate_limits_enforce_1_per_member_and_3_global_dags_and_free_on_settle_or_abort()
-{
+async fn pmev_inflight_rate_limits_enforce_1_per_member_and_3_global_dags_and_free_on_settle_or_abort(
+) {
     let Some(rig) = rig().await else { return };
     rig.task("t-limit").await;
     for nid in ["n-ada-1", "n-ada-2", "n-bob-1", "n-caro-1", "n-dave-1"] {
@@ -426,9 +454,12 @@ async fn pmev_inflight_rate_limits_enforce_1_per_member_and_3_global_dags_and_fr
     )
     .await;
     assert_eq!(ada_mcp_429["result"]["isError"], true);
-    let mcp_err_json: Value =
-        serde_json::from_str(ada_mcp_429["result"]["content"][0]["text"].as_str().unwrap())
-            .unwrap();
+    let mcp_err_json: Value = serde_json::from_str(
+        ada_mcp_429["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(mcp_err_json["error"], "PMEV_GRAYSCALE_INFLIGHT_LIMIT");
 
     // 3) Bob and Caro submit 1 multi-file DAG job each -> Global DAG reaches 3/3!
@@ -521,8 +552,8 @@ async fn pmev_inflight_rate_limits_enforce_1_per_member_and_3_global_dags_and_fr
 }
 
 #[tokio::test]
-async fn pmev_503_unavailable_propagates_code_aborts_pending_zst_and_allows_immediate_retry_without_429()
-{
+async fn pmev_503_unavailable_propagates_code_aborts_pending_zst_and_allows_immediate_retry_without_429(
+) {
     let Some(rig) = rig().await else { return };
     rig.task("t-f02").await;
     rig.open_node("t-f02", "n-bob-dag").await;
@@ -615,7 +646,10 @@ async fn pmev_503_unavailable_propagates_code_aborts_pending_zst_and_allows_imme
     .fetch_one(rig.pool.pool())
     .await
     .unwrap();
-    assert_eq!(pending_cnt, 0, "503 must leave zero pending zombie jobs in PG16");
+    assert_eq!(
+        pending_cnt, 0,
+        "503 must leave zero pending zombie jobs in PG16"
+    );
     assert_eq!(zst_cnt, 0, "503 must leave zero payload_zst bytes in PG16");
 
     {
@@ -653,9 +687,12 @@ async fn pmev_503_unavailable_propagates_code_aborts_pending_zst_and_allows_imme
     )
     .await;
     assert_eq!(mcp_manifest_rej["result"]["isError"], true);
-    let rej_obj: Value =
-        serde_json::from_str(mcp_manifest_rej["result"]["content"][0]["text"].as_str().unwrap())
-            .unwrap();
+    let rej_obj: Value = serde_json::from_str(
+        mcp_manifest_rej["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(rej_obj["error"], "manifest_rejected");
     assert_eq!(rej_obj["retryable"], false);
 
