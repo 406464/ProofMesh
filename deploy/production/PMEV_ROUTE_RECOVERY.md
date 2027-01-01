@@ -101,7 +101,7 @@ python deploy/production/inspect_pmev_pending.py --ledger drill/candidate.sqlite
 
 1. 在隔离环境演练 A 丢 ACK 后切 B。只留 A 的统计配置时，旧号查单不联系任何中心并返回 503、`uncommitted=false`。明确授权后仅查 A，撤权后重新隔离，新号按配置走 B。按两端收件记录确认旧号只投递一次。
 2. 核清历史覆盖、隔离范围及原端授权，确认旧进程退出后，才将所有路由实例统一指向核准的新副本。核对 `ROUTER_DB_PATH` 及旧别名 `STATE_DB_PATH`、`DB_PATH`，确保同一持久文件、同一规范绝对路径和同一 WAL。拒绝空库、不同副本或不同名硬链接。
-3. 保持新增派发受控，恢复兼容版本 Host 的后台对账。对仍为 `pending` 的单，有权用户可用 `GET /api/verification-jobs/{job_id}` 或 MCP `get_verification_job` 触发核验。这可能外呼并写库，不能用于只读盘点。对 `pending-*` 占位号，正常对账会给派发保留 30 秒。已 `DONE` 的单重复读取不会触发追查。
+3. 保持新增派发受控，恢复兼容版本 Host 的后台对账。对仍为 `pending` 的单，有权用户可用 `GET /api/verification-jobs/{job_id}` 或 MCP `get_verification_job` 触发核验。这可能外呼并写库，不能用于只读盘点。对草稿和正式证明的 `pending-*` 占位号，从预留创建时起，默认通道保留 30 秒，显式 `verifier_channel=pmev` 保留 90 秒。超过该时间才可按原号查单，不能据此补派。已 `DONE` 的单重复读取不会触发追查。
 4. 核验完整原请求信封。正式结果沿用原端受信设备、回执密钥及适用的试点裁决校验，单文件草稿按协议核验无签名的 `draft_result`。HTTP 200、排队或接单回放都不足以结案。历史授权不恢复 `retryable`、`retryable_sync` 的发单权，原绑定、重试类别和当前可发的原主端仍须匹配。
 5. 由 Host 正常处理有效终态。按原号核对 MCP 的 `pending=false`、业务结果及一次结算记录。V4 单独核对交付结果。只有尚未 ACK 且确证未发的草稿或正式证明才走现有预留撤销流程，核对预留消失且只撤一次。清单中少了一行不能单独证明结案。
 6. 对照原租约 `lease_epoch`，仅在 `same_lease` 为真时核对 `verify_attempts_used` 与 `max_verify_attempts`。另核正式单的 `quota_released`、`verifying_this_job` 和节点状态。名额已提前归还时节点仍可能为 `VERIFYING`，成员大单 `member_large`、全局多文件 `global_dag` 的并发占用也可能持续或跨租约。
