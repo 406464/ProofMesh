@@ -23,6 +23,14 @@ fn submission_limits_in_contract_follow_http_body_limits() {
         let expected = format!("| {label} | {} MiB（{bytes}） |", bytes / (1024 * 1024));
         assert!(contract.contains(&expected), "missing {expected}");
     }
+    let guide = include_str!("../../../../../docs/MEMBER_ONBOARDING.md");
+    for (label, bytes) in [
+        ("Host 的 JSON 正文上限为", MAX_MCP_BODY_BYTES),
+        ("gzip 压缩体上限为", MAX_GZIP_COMPRESSED_BODY_BYTES),
+    ] {
+        let expected = format!("{label} {} MiB", bytes / (1024 * 1024));
+        assert!(guide.contains(&expected), "missing {expected}");
+    }
 }
 
 fn app() -> Router {
@@ -245,6 +253,16 @@ async fn response_encoding_is_independent_of_request_encoding() {
     assert_eq!(status, StatusCode::ACCEPTED);
     assert!(body.is_empty());
     assert!(!headers.contains_key(header::CONTENT_ENCODING));
+}
+
+#[tokio::test]
+async fn verification_jobs_reject_multiple_gzip_members_even_when_the_json_is_valid() {
+    let bytes = [gzip(&PING[..9]), gzip(&PING[9..])].concat();
+    let mut request = post(bytes, "gzip");
+    *request.uri_mut() = "/api/verification-jobs".parse().unwrap();
+    let (status, _, body) = call(app(), request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json(&body)["error"], "invalid gzip body");
 }
 
 #[tokio::test]

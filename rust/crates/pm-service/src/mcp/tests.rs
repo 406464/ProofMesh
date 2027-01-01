@@ -20,6 +20,10 @@ fn submission_limits_in_contract_follow_fragment_and_verifier_budgets() {
         ("PMEV 单文件声明", MAX_PMEV_SIGNATURE_BYTES),
         ("PMEV 单模块", MAX_PMEV_MODULE_SOURCE_BYTES),
         ("PMEV 多文件总源码", MAX_PMEV_TOTAL_SOURCE_BYTES),
+        (
+            "PMEV 封口模块",
+            pm_domain::MAX_PMEV_HOST_ANCHOR_HEADROOM_BYTES,
+        ),
         ("PMEV 定义模块合计", MAX_PMEV_DEFINITIONS_BUDGET_BYTES),
         ("PMEV 单文件请求体", MAX_PMEV_LEAN_PAYLOAD_BYTES),
         ("PMEV 多文件请求体", MAX_PMEV_DAG_PAYLOAD_BYTES),

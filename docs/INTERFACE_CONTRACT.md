@@ -260,17 +260,19 @@ JSON Schema 的 `maxLength` 按 Unicode 码点计数。比如 `∀` 占一个码
 或在草稿中传入 `modules` 时，需先确认 [PMEV 新作业入口](PMEV_ADMISSION.md)已开启（默认关闭）。
 多文件只接受草稿，省略通道时自动选择 `pmev`，不能与 `default` 或非空 `helpers` 一起使用。
 下表列出 Host 的检查值。实际接单还取决于[路由和接收端能力](PMEV_COMPUTE.md#声明长度和请求大小)。
+反向代理可以另设更低的传输上限。例如，[Caddy 示例](../deploy/Caddyfile.example)将 `/mcp` 的传输正文限制为 4 MiB，将 `/api/verification-jobs` 的传输正文限制为 16 MiB。
 
 | 检查对象 | 上限（字节） | 计量范围 |
 | --- | ---: | --- |
-| MCP HTTP 请求体 | 32 MiB（33554432） | `POST /mcp` 的完整 JSON-RPC 请求，含转义。gzip 请求按解压后的大小检查 |
-| REST 核验请求体 | 32 MiB（33554432） | `POST /api/verification-jobs` 的完整 JSON，含转义。gzip 请求按解压后的大小检查 |
+| MCP HTTP 请求体 | 32 MiB（33554432） | `POST /mcp` 的完整 JSON-RPC 请求，含转义。支持拼接多个 gzip 成员，按解压后的总大小检查 |
+| REST 核验请求体 | 32 MiB（33554432） | `POST /api/verification-jobs` 的完整 JSON，含转义。使用 gzip 时只接受单个成员，按解压后的大小检查 |
 | Host gzip 压缩体 | 16 MiB（16777216） | 两个入口使用 `Content-Encoding: gzip` 时还要检查压缩后的传输大小 |
 | `skeleton_proof` | 256 KiB（262144） | 提取孔之前的完整骨架 |
 | 默认单文件 | 2 MiB（2097152） | 逐项检查 `proof_body`、`glue_proof` 和辅助代码，再检查组装后的单节点源码。拆解和反证沿用此限额 |
 | PMEV 单文件 | 8 MiB（8388608） | 分别检查 `proof_body`、`helpers` 和组装后的单节点源码 |
 | PMEV 单模块 | 4 MiB（4194304） | 每个 `modules[].code` 及可选的补充 `proof_body` 分别检查 |
 | PMEV 多文件总源码 | 16 MiB（16777216） | 1–64 个用户模块的原始源码和补充 `proof_body` 合计，Host 的封口模块另计 |
+| PMEV 封口模块 | 64 KiB（65536） | Host 生成的完整 `PmSeal.Anchor` 源码，含定理声明、依赖绑定和证明。若提供补充 `proof_body`，其清理、缩进后的正文也计入该限制 |
 | PMEV 定义模块合计 | 2 MiB（2097152） | `definitions` 模块的原文总量和清理后总量均须符合 |
 | 默认 Verifier 冻结签名 | 64 KiB（65536）或 16 KiB（16384） | 只有 L1 / L1Glue、无 `target_module` 且仅一条签名时适用 64 KiB。其余情况（含 draft）每条 16 KiB |
 | PMEV 单文件声明 | 16 KiB（16384） | Host 在预留前检查组装后的完整声明，含依赖绑定。显式 PMEV 草稿和正式证明均适用 |
