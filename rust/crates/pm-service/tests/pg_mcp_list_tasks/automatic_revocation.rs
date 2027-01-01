@@ -7,7 +7,7 @@ fn identity(role: &str) -> McpSession {
         member_id: Some("Plan".into()),
         primary_role: Some(role.into()),
         roles: [role.into(), "draft_verifier".into()].into(),
-        via_pat: true,
+        pat_id: Some("test-planner-pat".into()),
         ..Default::default()
     })
 }
