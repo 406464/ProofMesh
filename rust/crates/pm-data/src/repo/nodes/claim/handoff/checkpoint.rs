@@ -20,14 +20,16 @@ pub(crate) async fn save_checkpoint(
     let mut tx = repo.pool.begin_read_write().await?;
 
     if let Some(scope) = scope.filter(|_| !req.release) {
-        super::super::scope::lock_planner(&mut tx, scope).await?;
+        super::super::scope::lock_direct_planner(&mut tx, scope).await?;
     }
 
     // Only KEEP_LEASE can extend quota. Take the claim gates before the node
     // lock that serializes receipt replay with the original execution.
-    if !req.release {
-        lock_claim_gates(&mut tx, &req.member_key, &req.agent_id, true).await?;
-    }
+    let instance = if req.release {
+        None
+    } else {
+        lock_claim_gates(&mut tx, &req.member_key, &req.agent_id, true).await?
+    };
     let row = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
                 initial_activity_deadline_at, session_deadline_at, lease_member_key
@@ -71,6 +73,9 @@ pub(crate) async fn save_checkpoint(
     let fallback =
         super::super::scope::fallback_ttl(&mut tx, &task_id, scope.filter(|_| !req.release))
             .await?;
+    if !req.release && scope.is_some() && fallback.is_none() {
+        super::super::scope::require_direct_agent(instance)?;
+    }
     let (requested_at, checked_at) = super::extension_times(&mut tx, req.now, started).await?;
     if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())

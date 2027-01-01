@@ -2,7 +2,9 @@
 //! not need a Prover slot, so invalidating PAT-backed slots alone leaves
 //! long leases active after revocation.
 use super::Member;
-use crate::repo::account::{lock_member_pat, release_agents_nodes_then_sessions};
+use crate::repo::account::{
+    lock_member_pat, lock_prover_slots, release_agents_nodes_then_sessions,
+};
 use crate::DataError;
 use pm_domain::{member_allows_role, normalize_role_set, PROVER_HEARTBEAT_TTL_SECS};
 use sqlx::PgConnection;
@@ -35,14 +37,20 @@ pub(super) async fn revoke_credentials(
     .fetch_all(&mut *db)
     .await?;
 
-    // Serialize with slot creation and attachment even if no slots exist yet.
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtext('pm_prover_slots'),
-                 hashtext(current_schema() || ':' || lower($1)))",
-    )
-    .bind(member)
-    .execute(&mut *db)
-    .await?;
+    release_planner_leases(db, member, keep_prover, &hashes, now).await?;
+    Ok(hashes.len())
+}
+
+/// Both role editors call this after locking the member and revoking the
+/// affected PATs. A separate live Prover grant survives a Planner demotion.
+pub(in crate::repo) async fn release_planner_leases(
+    db: &mut PgConnection,
+    member: &str,
+    keep_prover: bool,
+    hashes: &[String],
+    now: f64,
+) -> Result<(), DataError> {
+    lock_prover_slots(db, member).await?;
     sqlx::query(
         "SELECT slot FROM prover_instances WHERE lower(member_id)=lower($1)
          ORDER BY member_id,slot FOR UPDATE",
@@ -60,7 +68,7 @@ pub(super) async fn revoke_credentials(
     )
     .bind(member)
     .bind(keep_prover)
-    .bind(&hashes)
+    .bind(hashes)
     .bind(checked_at - PROVER_HEARTBEAT_TTL_SECS)
     .fetch_all(&mut *db)
     .await?;
@@ -83,5 +91,5 @@ pub(super) async fn revoke_credentials(
     // Canonical ordering: node_id before session_id. VERIFYING jobs keep
     // their contribution sessions until the original receipt is settled.
     release_agents_nodes_then_sessions(db, &agents, Some(now)).await?;
-    Ok(hashes.len())
+    Ok(())
 }

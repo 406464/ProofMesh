@@ -23,8 +23,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 pub(crate) use auth::member_removed;
-pub(super) use prover_sessions::release_agents_nodes_then_sessions;
 use prover_sessions::{ensure_prover_slots, fetch_prover_slots, release_prover_agent_tx};
+pub(super) use prover_sessions::{lock_prover_slots, release_agents_nodes_then_sessions};
 
 #[async_trait]
 pub trait SchemaMigrationRepository: Send + Sync {

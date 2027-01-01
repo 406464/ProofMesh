@@ -2,6 +2,7 @@
 use super::*;
 mod revocation;
 use pm_domain::{member_allows_role, normalize_role_set, normalize_role_token};
+pub(in crate::repo) use revocation::release_planner_leases;
 use sqlx::PgConnection;
 
 struct Member {

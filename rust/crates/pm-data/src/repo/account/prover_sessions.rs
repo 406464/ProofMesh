@@ -1,5 +1,20 @@
 use super::*;
 
+/// Serialize checks even when a member's first slot has not yet been created.
+pub(in crate::repo) async fn lock_prover_slots(
+    db: &mut PgConnection,
+    member: &str,
+) -> Result<(), DataError> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('pm_prover_slots'),
+                 hashtext(current_schema() || ':' || lower($1)))",
+    )
+    .bind(member)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn ensure_prover_slots(
     tx: &mut PgConnection,
     member_id: &str,
@@ -7,15 +22,7 @@ pub(super) async fn ensure_prover_slots(
     for_update: bool,
 ) -> Result<Vec<ProverInstanceRow>, DataError> {
     if for_update {
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(
-                 hashtext('pm_prover_slots'),
-                 hashtext(current_schema() || ':' || lower($1))
-             )",
-        )
-        .bind(member_id)
-        .execute(&mut *tx)
-        .await?;
+        lock_prover_slots(tx, member_id).await?;
     }
     let mut rows = fetch_prover_slots(tx, member_id, for_update).await?;
     if rows.is_empty() {

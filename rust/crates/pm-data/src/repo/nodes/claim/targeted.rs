@@ -27,7 +27,7 @@ pub(in crate::repo::nodes) async fn claim_node(
     let mut tx = repo.pool.begin_read_write().await?;
     let mut scoped_req;
     let (target, req) = if let Some(scope) = scope {
-        super::scope::lock_planner(&mut tx, scope).await?;
+        super::scope::lock_direct_planner(&mut tx, scope).await?;
         let instance =
             member_quota::lock_claim_gates(&mut tx, &req.member_key, &req.agent_id, true).await?;
         let target = lock_rows(&mut tx, req).await?;
@@ -43,6 +43,8 @@ pub(in crate::repo::nodes) async fn claim_node(
             scoped_req.lease_ttl_seconds = scope.prover_ttl;
             scoped_req.initial_activity_ttl_seconds = scope.initial_activity_ttl;
             scoped_req.max_active_leases_per_member = scope.prover_limit;
+        } else if req.planner_override {
+            super::scope::require_direct_agent(instance)?;
         }
         if let Some(limit) = scoped_req.max_active_leases_per_member {
             member_quota::check_locked_limit(&mut tx, &req.member_key, limit, req.now).await?;

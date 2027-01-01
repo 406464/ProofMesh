@@ -2,6 +2,7 @@
 mod device;
 mod disabled_feedback;
 mod feedback;
+mod leases;
 mod quota;
 mod revisions;
 

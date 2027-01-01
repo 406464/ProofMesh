@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 mod feedback;
 mod profile;
-pub(super) use profile::sync_github_roles;
+pub(super) use profile::{release_planner_leases, sync_github_roles};
 
 #[async_trait]
 pub trait PlannerFlowRepository: Send + Sync {

@@ -24,7 +24,7 @@ pub(crate) async fn renew_lease(
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     if let Some(scope) = scope {
-        super::scope::lock_planner(&mut tx, scope).await?;
+        super::scope::lock_direct_planner(&mut tx, scope).await?;
     }
     // Renew has no member parameter. Discover the exact key without locking
     // the node. Recheck the key and epoch in the CAS even if the caller omits the epoch.
@@ -41,7 +41,7 @@ pub(crate) async fn renew_lease(
     let member = member_key
         .as_deref()
         .unwrap_or_else(|| req.agent_id.split(':').next().unwrap_or_default().trim());
-    lock_claim_gates(&mut tx, member, &req.agent_id, true).await?;
+    let instance = lock_claim_gates(&mut tx, member, &req.agent_id, true).await?;
 
     let existing = sqlx::query(
         "SELECT task_id, lease_expires_at, initial_activity_deadline_at, session_deadline_at
@@ -58,6 +58,9 @@ pub(crate) async fn renew_lease(
     let initial_deadline: Option<f64> = existing.try_get("initial_activity_deadline_at")?;
     let session_deadline: Option<f64> = existing.try_get("session_deadline_at")?;
     let fallback = super::scope::fallback_ttl(&mut tx, &task_id, scope).await?;
+    if scope.is_some() && req.planner_override && fallback.is_none() {
+        super::scope::require_direct_agent(instance)?;
+    }
     let ttl = fallback.unwrap_or(req.lease_ttl_seconds);
     let (requested_at, checked_at) = super::extension_times(&mut tx, req.now, started).await?;
     let policy = current_schedule_policy(&mut tx, checked_at).await?;

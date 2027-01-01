@@ -27,6 +27,27 @@ pub(super) async fn lock_planner(
     Ok(())
 }
 
+/// A missing instance row cannot be locked with FOR UPDATE. Serialize with
+/// first-slot creation before checking the instance in lock_claim_gates.
+pub(super) async fn lock_direct_planner(
+    db: &mut PgConnection,
+    scope: &PlannerLeaseScope,
+) -> Result<(), DataError> {
+    lock_planner(db, scope).await?;
+    crate::repo::account::lock_prover_slots(db, &scope.member_id).await
+}
+
+/// The slot identity must remain attributable to its independent Prover,
+/// including when a direct Planner extends an existing short lease.
+pub(super) fn require_direct_agent(instance: Option<i32>) -> Result<(), DataError> {
+    if instance.is_some() {
+        return Err(DataError::Forbidden(
+            "Planner privileges require a direct agent identity, not a Prover slot".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn manages(task: &PgRow, scope: &PlannerLeaseScope) -> Result<bool, DataError> {
     let actor = PlannerActor {
         role: "planner".into(),
