@@ -10,6 +10,21 @@ use std::task::{Context, Poll};
 const LIMIT: usize = MAX_MCP_BODY_BYTES;
 const PING: &[u8] = br#"{"jsonrpc":"2.0","id":17,"method":"ping"}"#;
 
+#[test]
+fn submission_limits_in_contract_follow_http_body_limits() {
+    use crate::routes::mcp::{MAX_GZIP_COMPRESSED_BODY_BYTES, MAX_VERIFICATION_JOB_BODY_BYTES};
+
+    let contract = include_str!("../../../../../docs/INTERFACE_CONTRACT.md");
+    for (label, bytes) in [
+        ("MCP HTTP 请求体", MAX_MCP_BODY_BYTES),
+        ("REST 核验请求体", MAX_VERIFICATION_JOB_BODY_BYTES),
+        ("Host gzip 压缩体", MAX_GZIP_COMPRESSED_BODY_BYTES),
+    ] {
+        let expected = format!("| {label} | {} MiB（{bytes}） |", bytes / (1024 * 1024));
+        assert!(contract.contains(&expected), "missing {expected}");
+    }
+}
+
 fn app() -> Router {
     build_router(state_with(&[RouteGroup::Mcp]).with_mcp_service(Some(Arc::new(StubMcp))))
 }
