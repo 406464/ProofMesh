@@ -3,6 +3,7 @@
 //!
 //! Strictly I/O-free and framework-free.
 
+mod guidance;
 mod node;
 mod replan;
 mod task;
@@ -10,6 +11,7 @@ mod task;
 mod tests;
 mod validation;
 
+pub use guidance::*;
 pub use node::*;
 pub use replan::*;
 pub use task::*;

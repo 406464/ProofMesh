@@ -261,6 +261,12 @@ pub struct DispatchNodeRow {
     pub version: i32,
     pub dispatch_paused: bool,
     pub has_checkpoint: bool,
+    #[serde(default)]
+    pub lease_epoch: i32,
+    #[serde(default)]
+    pub local_stuck_streak: i64,
+    #[serde(default)]
+    pub open_seconds: f64,
     /// Claims only test child presence. Previews carry the ordered IDs below.
     #[serde(default)]
     pub has_unlisted_shared_children: bool,

@@ -193,7 +193,7 @@ impl DecodeRow for NodeDetailRecord {
             node_id: row.try_get("node_id")?,
             version: row.try_get("version")?,
             status: row.try_get("status")?,
-            planner_guidance: row.try_get("planner_guidance")?,
+            planner_guidance: pm_domain::visible_guidance(row.try_get("planner_guidance")?),
             pause_reason: row.try_get("pause_reason")?,
             pause_category: row.try_get("pause_category")?,
             imports: strings(row, "imports")?,
@@ -264,6 +264,8 @@ pub(super) fn dispatch_node(
         preferred_tier: row.try_get("preferred_tier")?,
         version: row.try_get("version")?,
         dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
+        lease_epoch: row.try_get("lease_epoch")?,
+        open_seconds: row.try_get("open_seconds")?,
         has_checkpoint: row.try_get("has_checkpoint")?,
         ..Default::default()
     };

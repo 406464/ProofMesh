@@ -181,14 +181,34 @@ impl ClusterRepository for PgRepositories {
             .map(|(id, _)| id.as_str())
             .collect();
         if !open_task_ids.is_empty() {
-            for row in sqlx::query(CACHE_FAMILIES)
-                .bind(&open_task_ids)
-                .fetch_all(&mut *tx)
-                .await?
-            {
-                let task_id: String = row.try_get("task_id")?;
-                let item = (row.try_get("node_id")?, row.try_get("model_family")?);
-                batch.cache_families.entry(task_id).or_default().push(item);
+            // The transaction is REPEATABLE READ. Load one batch of reports
+            // for tasks with effective OPEN nodes, including expired leases.
+            let mut reports = super::dispatch::histories(
+                sqlx::query(CACHE_FAMILIES)
+                    .bind(&open_task_ids)
+                    .bind(now)
+                    .fetch_all(&mut *tx)
+                    .await?,
+            )?;
+            for (task_id, nodes) in &mut batch.nodes {
+                for node in nodes.iter_mut().filter(|n| n.status == "OPEN") {
+                    let Some(history) = reports.remove(&node.node_id) else {
+                        continue;
+                    };
+                    node.local_stuck_streak = history.streak();
+                    if !history.families.is_empty() {
+                        batch
+                            .cache_families
+                            .entry(task_id.clone())
+                            .or_default()
+                            .extend(
+                                history
+                                    .families
+                                    .into_iter()
+                                    .map(|family| (node.node_id.clone(), family)),
+                            );
+                    }
+                }
             }
         }
         if include_preview {

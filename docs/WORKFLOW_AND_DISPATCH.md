@@ -21,6 +21,16 @@ Prover 省略 `node_id` 调用 `claim_node` 即可跨多位 Planner 的任务自
 
 自动领取可用 `claim_node` 省略 `node_id`。例如 `{"model_id":"gpt-6-luna","required_tags":["alpha","shared"],"exclude_task_ids":["demo"],"preferred_task_id":"t1","ready_only":true}` 只领同时带两个标签的就绪叶子，跳过 demo，优先考虑 t1。`task_id` 与 `task_ids` 同时提供时取交集，空列表或无匹配时返回 `dispatched=false`。队首已被锁定或不再满足版本、依赖、状态与筛选条件时，继续按顺序尝试后续候选。
 
+自动认领和 MCP `list_work(view="dispatch_queue")` 支持三个可选筛选。指定 `node_id` 的认领沿用原有定向规则。
+
+- `difficulty` 可选 `chore`、`normal`、`hard` 之一。
+- `max_failures` 限制当前版本连续 `LOCAL_STUCK` 报告数，遇其他分类即中断。填 0 只选当前没有连续卡点的节点。
+- `max_lease_epoch` 限制领取前的租约轮次。例如填 0 只选未曾认领的节点，成功领取后回执中的轮次为 1。
+
+后两项的上限均含边界。未填时仍保留所有合资格节点。队列返回 `lease_epoch`、`local_stuck_streak` 和 `dispatch_penalty_milli`。任务偏好、就绪度、依赖与档位匹配相同时，按扣减后的优先级排序。轮次和连续卡点分别最多降低 3 和 5 个优先级单位（1000 毫单位为 1），从释放或到期起线性恢复，6 小时后恢复原优先级。旧记录若缺失释放时间，按刚释放处理。
+
+建题后可用 `update_node(action="guidance")` 设置远程成员可用的说明。更新、拆分和重规划时请使用仓内相对路径或公开链接。明显的主机路径会被拒绝，已保存的此类指导语在领单时会被遮盖。`caller_readable=false` 仅说明当前成员无权读取该作业，可查共享检查点或交接笔记。
+
 Prover 省略 `model_id` 按 U 档处理。C/U 档定向及自动认领均限高档骨架回执中的非 hard 孔，且版本必须为 1。缺少验证器模块清单时，扩展导入的环境就绪度无法确认，默认保留在队列中，`ready_only=true` 时排除。若已有清单明确表明环境不可用，两种模式均排除。
 
 `paused_count` 统计已设置节点级暂停的 `OPEN`、`LEASED`、`NEEDS_REPLAN` 节点。队列顶层汇总本次后端、调度策略和标签筛选范围内各任务的计数，`active_tasks[].paused_count` 给出分项，两者均在排名截断前计算。`inspect_task(view="overview" | "summary")` 返回整个任务的计数，集群状态的 `outcomes.paused_count` 汇总所有任务。暂停中的租约完成证明后，该节点从计数中移出。
@@ -32,6 +42,41 @@ Prover 省略 `model_id` 按 U 档处理。C/U 档定向及自动认领均限高
 任务目录、`list_work(view="open_nodes")`、任务概览和派单候选同时返回 `solvability` 与 `solvability_tags`。`solvability.modules` 逐项给出扩展模块是否已被当前环境覆盖（`mounted`）以及是否注册了签名索引，`ready` 还要求当前版本的直接依赖已就绪。`failure_history` 按当前开放节点汇总已有失败分类、最近失败分类、同因次数，以及 `MISSING_MATHLIB_LEMMA` / `MISSING_HYPOTHESIS` 等已知缺失前置；其中不返回同伴填写的失败正文。候选排序先优先 `ready=true`，再从同一候选集合比较任务偏好、依赖、模型档位和公平份额。`list_work`、`claim_node` 的 `ready_only=true` 会只接受同时满足模块环境、签名索引和依赖就绪的叶子；默认 `false` 保留兼容查询，并让已就绪叶子优先。
 
 任务级 `solvability.ready` 表示至少有一个就绪的开放叶子，即 `ready_open_nodes > 0`。任务是否已合并、通过预检或完成证明应读取 `status`。对于没有开放节点的 `MERGED`、`PREFLIGHT_PASSED` 和 `GOLDBACH_PROVED` 任务，`ready` 为 `false`，标签为 `no_open_nodes`。此时无需检查开放节点环境，`environment_ready=false` 不表示环境故障。
+
+### 批量派发 SQL 回归测试
+
+在仓库根目录将 `PROOFMESH_DATABASE_URL` 指向可丢弃的本地 PostgreSQL 16 测试库，确保测试账号可创建独立 schema。建议先完成编译再测量。
+
+```sh
+cargo test --manifest-path rust/Cargo.toml -p pm-data --lib --no-run
+cargo test --manifest-path rust/Cargo.toml -p pm-data --lib dispatch_pressure_sql -- --ignored --nocapture --test-threads=1
+```
+
+合成树含 2,085 个父节点与 14,595 个叶子。较小场景模拟 P411 的开放规模，43 个 OPEN 中暂停 2 个。压力场景有 10,000 个 OPEN，无暂停。每个 OPEN 设为第 38 轮租约，写入 24 条报告，最新 21 条均为 `LOCAL_STUCK`。使用当前迁移和现有索引，事务内统一设 `work_mem=64MB`，不改服务器默认配置。
+
+下表为 PostgreSQL 16.16 在同一共享开发机上的一次实测，单位毫秒。基线在同一 schema 上使用未增加轮次、等待时长字段的节点查询和原 `CACHE_FAMILIES` 查询。每组交替执行 AB、BA，预热 5 轮后取 40 轮，用排序后的第 38 个值计算 P95。
+
+| 负载 | 路径 | 基线节点 SQL P95 | 当前节点 SQL P95 | 基线合计 P95 | 当前合计 P95 |
+|---|---|---:|---:|---:|---:|
+| 43 OPEN | 自动派单 | 10.807 | 11.148 | 11.439 | 11.869 |
+| 43 OPEN | 队列预览 | 11.013 | 11.647 | 13.192 | 13.983 |
+| 10,000 OPEN | 自动派单 | 45.103 | 43.461 | 141.111 | 158.996 |
+| 10,000 OPEN | 队列预览 | 39.959 | 41.955 | 717.618 | 737.925 |
+
+合计按每一轮相加后再计算分位数。两条路径都含节点投影和失败记录批读，预览另含 `FAILURE_HISTORY`。压力场景下，两条路径的合计 P95 分别增加 17.885 和 20.307 毫秒。保留全部样本，包括压力预览基线单次 8,811.325 毫秒的异常值。报告计量 `EXPLAIN (ANALYZE, TIMING OFF, SUMMARY ON, FORMAT JSON)` 的数据库执行时间，不含行传输、Rust 统计与排序、写锁和 HTTP 耗时。两种写法在样例中都用 `fetch_all` 读取 1,032 或 240,000 条报告。新版还考虑已过期租约与含反例回执的报告。每行解码一次，Rust 暂存卡点 ID 后按最近中断位置计数，内存占用随数据量增加。实际服务延迟需要在目标环境另测。
+
+### 历史重规划提案的指导语被遮盖时
+
+如果 `planner_guidance` 显示 `[private planner guidance withheld: …]`，不要把占位符粘回提案。已入库的提案不允许原地改写，修改父节点指导语也不会更新提案快照。
+
+1. 用 `replan_node(action="list", task_id="…", status="PENDING")` 或 `GET /api/tasks/{task_id}/proposals?status=PENDING` 找到提案，核对目标节点、版本、保留子项和共享依赖。若版本已经变化，按当前树重新制定方案。
+2. 原提案人用 `replan_node(action="propose")` 提交修订稿。保留仍适用的目标、子题和胶水证明，删除受影响的 `child_specs[].planner_guidance`。有权限的 Planner 也可改写为仓内相对路径或公开链接。在 `rationale` 说明已清理指导语，以区分此次修订和重试。不要附带只适用于执行的 `operation_id`、`expected_version`。
+3. 新提案通过胶水核验并入库后，核对新 ID 为 `PENDING`。同一提案人在同一节点版本上的旧待审稿会变成 `SUPERSEDED`。由另一位有管理权限的具名成员通过工作台或 `POST /api/tasks/{task_id}/proposals/{proposal_id}/review` 审核新 ID。
+4. 原作者无法继续时，具备独立审核资格的 Planner 可拒绝旧稿并说明原因，另行提交清理后的新提案。不同提案人不会自动替换旧稿。新作者本人仍不能审批自己的提案。若缺少第二位合资格审核人，请先协调审核人，保留待审状态。
+
+对于版本升级前已提交、带有私有路径的显式拆题请求，可用原身份调用 `get_verification_job`，传入 `operation="submit_refinement"`、原 `node_id`、`lease_epoch` 和 `submission_id`，必要时补原 `agent_id`。先核对返回的状态和子节点 ID，不要改写原正文重试，也不要换 ID 盲交。历史回执内容未做批量迁移，分享前请自行去除私有信息。
+
+已创建的节点可直接通过 `update_node(action="guidance")` 替换或清空指导语。浏览器带上读取时的版本与原遮盖标记作为 `expected`，编辑冲突时重新读取。
 
 ## 按模型能力分层派发
 

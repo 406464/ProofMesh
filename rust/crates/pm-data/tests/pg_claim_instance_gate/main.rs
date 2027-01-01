@@ -72,6 +72,9 @@ fn claim_next_req(
     max_active_leases_per_member: Option<i64>,
 ) -> ClaimNextNodeRequest {
     ClaimNextNodeRequest {
+        difficulty: None,
+        max_failures: None,
+        max_lease_epoch: None,
         claim_token_id: None,
         task_ids: Some(vec!["t1".into()]),
         exclude_task_ids: vec![],

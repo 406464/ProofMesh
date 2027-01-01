@@ -225,6 +225,21 @@ fn dispatch_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, Domain
 
 pub(super) fn claim_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, DomainError> {
     let mut query = dispatch_query(args)?;
+    query.difficulty = optional_string(args, "difficulty")?;
+    if let Some(difficulty) = &query.difficulty {
+        if !matches!(difficulty.as_str(), "normal" | "chore" | "hard") {
+            return Err(DomainError::BadRequest(
+                "difficulty must be chore, normal or hard".into(),
+            ));
+        }
+    }
+    query.max_failures = optional_i64(args, "max_failures")?;
+    query.max_lease_epoch = optional_i32(args, "max_lease_epoch")?;
+    if query.max_failures.is_some_and(|n| n < 0) || query.max_lease_epoch.is_some_and(|n| n < 0) {
+        return Err(DomainError::BadRequest(
+            "max_failures and max_lease_epoch must be nonnegative".into(),
+        ));
+    }
     query.exclude_task_ids = optional_string_list(args, "exclude_task_ids")?;
     let id = |key| match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -272,6 +287,11 @@ where
         args: &Value,
         now: f64,
     ) -> Result<Value, DomainError> {
+        if tool == "create_task" && args.get("planner_guidance").is_some_and(|v| !v.is_null()) {
+            return Err(DomainError::BadRequest(
+                "set guidance separately with update_node after task creation".into(),
+            ));
+        }
         match tool {
             "list_tasks" => {
                 let ready_only = optional_bool(args, "ready_only")?.unwrap_or(false);
@@ -756,33 +776,7 @@ where
 }
 
 #[cfg(test)]
-mod claim_query_tests {
-    use super::claim_query;
-    use serde_json::json;
-
-    #[test]
-    fn claim_query_intersects_tasks_and_preserves_empty_filter() {
-        let query = claim_query(&json!({"task_id":"t2", "task_ids":["t1","t2"]})).unwrap();
-        assert_eq!(query.task_ids, Some(vec!["t2".into()]));
-        let empty = claim_query(&json!({"task_id":"t2", "task_ids":["t1"]})).unwrap();
-        assert_eq!(empty.task_ids, Some(Vec::new()));
-        let null = claim_query(&json!({"task_ids":null})).unwrap();
-        assert_eq!(null.task_ids, None);
-    }
-
-    #[test]
-    fn claim_query_keeps_tags_exclusions_preferences_and_readiness() {
-        let query = claim_query(&json!({
-            "required_tags":[" a ","b"], "exclude_task_ids":["t3"],
-            "preferred_task_id":"t2", "ready_only":true
-        }))
-        .unwrap();
-        assert_eq!(query.required_tags, vec!["a", "b"]);
-        assert_eq!(query.exclude_task_ids, vec!["t3"]);
-        assert_eq!(query.preferred_task_id.as_deref(), Some("t2"));
-        assert!(query.ready_only);
-    }
-}
+mod claim_query_tests;
 
 fn parse_replan_options(args: &Value) -> Result<(Option<&str>, Option<i32>), DomainError> {
     // Explicit null must not silently downgrade a guarded replan to a legacy one.

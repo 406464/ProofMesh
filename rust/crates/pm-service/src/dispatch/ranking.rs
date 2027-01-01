@@ -89,6 +89,17 @@ fn dependency_inputs<'a>(
     (ready, imports)
 }
 
+/// Reduce effective priority by at most eight points, never excluding
+/// a candidate. Repeated stuck reports weigh more than simple handoffs.
+/// After six hours waiting since release/expiry the original order wins.
+pub(super) fn pressure_penalty(node: &DispatchNodeRow) -> i64 {
+    let leases = f64::from(node.lease_epoch.max(0));
+    let stuck = node.local_stuck_streak.max(0) as f64;
+    let weight = 3000.0 * leases / (leases + 8.0) + 5000.0 * stuck / (stuck + 3.0);
+    let remaining = 1.0 - (node.open_seconds / 21600.0).clamp(0.0, 1.0);
+    (weight * remaining).round() as i64
+}
+
 pub(super) fn rank_dispatch<'a>(
     bundles: &'a [DispatchTaskBundle],
     caller_tier: &str,
@@ -195,6 +206,19 @@ pub(super) fn rank_dispatch<'a>(
             if node.status != "OPEN" || node.dispatch_paused {
                 continue;
             }
+            if query
+                .difficulty
+                .as_ref()
+                .is_some_and(|d| d != &node.difficulty)
+                || query
+                    .max_failures
+                    .is_some_and(|limit| node.local_stuck_streak > limit)
+                || query
+                    .max_lease_epoch
+                    .is_some_and(|limit| node.lease_epoch > limit)
+            {
+                continue;
+            }
             if let Some(block) = claim_tier_block(
                 node.min_tier.as_deref(),
                 node.version,
@@ -264,6 +288,7 @@ pub(super) fn rank_dispatch<'a>(
                 deps_ready,
                 tier_distance: fit,
                 priority: task.priority,
+                penalty_milli: pressure_penalty(node),
                 has_checkpoint: node.has_checkpoint,
                 unblock_count: *unblocks.get(node.node_id.as_str()).unwrap_or(&0),
                 fair_share_load: load,

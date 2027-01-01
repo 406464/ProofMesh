@@ -36,8 +36,37 @@ async fn boundaries(host: &Host) {
 }
 
 async fn cursors(host: &Host, db: &PgPoolHandle) {
-    // Moving a shared edge invalidates the cursor even if the node survives.
     let pool = db.pool();
+    // A term that only occurs in hidden guidance must not match the page
+    // or keep an old search cursor valid, even without a version change.
+    sqlx::query(
+        "UPDATE nodes SET planner_guidance='see ./docs/portable-note.md'
+         WHERE node_id IN ('b006','b007')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let by_hint = "/tasks/T/nodes?q=Portable-Note&status=OPEN&limit=1";
+    let first = host.read(by_hint).await;
+    assert_eq!(first["items"][0]["node_id"], "b006");
+    let after = first["next_cursor"].as_str().unwrap();
+    sqlx::query(
+        "UPDATE nodes SET planner_guidance='see /home/legacy-only/portable-note.md'
+         WHERE node_id='b006'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    host.get("Ada", &format!("{by_hint}&after={after}"), 409)
+        .await;
+    let visible = host.read(by_hint).await;
+    assert_eq!(visible["items"][0]["node_id"], "b007");
+    assert_eq!(visible["next_cursor"], Value::Null);
+    assert!(items(&host.read("/tasks/T/nodes?q=legacy-only").await).is_empty());
+    let by_id = host.read("/tasks/T/nodes?q=b006").await;
+    assert_eq!(by_id["items"][0]["node_id"], "b006");
+
+    // Moving a shared edge invalidates the cursor even if the node survives.
     let mixed = "/tasks/T/nodes?parent_node_id=b001&limit=1";
     let edge = host.read(mixed).await;
     assert_eq!(edge["task_id"], "T");
