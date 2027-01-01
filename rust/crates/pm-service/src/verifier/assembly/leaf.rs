@@ -174,7 +174,7 @@ pub fn assemble_leaf_obligation(
 
     if source.len() > MAX_MERGED_SOURCE_BYTES {
         return Err(DomainError::BadRequest(format!(
-            "assembled Lean obligation ({} bytes) exceeds 2 MiB merge limit ({MAX_MERGED_SOURCE_BYTES} bytes); shorten proof_body/helpers or decompose further",
+            "assembled Lean obligation ({} UTF-8 bytes) exceeds the single-node assembled source limit of 2 MiB ({MAX_MERGED_SOURCE_BYTES} bytes). Shorten the proof or helpers, or decompose further",
             source.len()
         )));
     }

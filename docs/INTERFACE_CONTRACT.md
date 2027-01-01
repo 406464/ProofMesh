@@ -209,6 +209,31 @@ JSON-RPC `-32003`，绝不放宽权限）。
 `after_node_id`，同时指定 `limit`，直到游标为 `null`。每页读取当时符合开放列表条件的节点，
 按创建顺序排列。翻页期间上一页末尾的节点被领取，仍可继续向后读取。
 
+#### Lean 提交上限
+
+`submit_proof` 和 `decompose_node` 的 Lean 源码字段按 JSON 解码后的 UTF-8 字节数检查。
+JSON Schema 的 `maxLength` 按 Unicode 码点计数。比如 `∀` 占一个码点、三个 UTF-8 字节。
+客户端可用 Python 的 `len(text.encode("utf-8"))` 计算单个字段的字节数。下列各项分别计量，等于上限时仍符合该项大小要求。
+
+| 检查对象 | 上限（字节） | 计量范围 |
+| --- | ---: | --- |
+| `skeleton_proof` | 256 KiB（262144） | 提取孔之前的完整骨架 |
+| `proof_body`、`glue_proof`、`helpers` | 每项 2 MiB（2097152） | 分别检查每个输入片段 |
+| 单节点组装源码 | 2 MiB（2097152） | 叶子或胶水的完整 Lean 文件，含导入、共享前言、依赖、辅助声明、证明和生成的包装代码 |
+| Verifier 冻结签名 | 64 KiB（65536）或 16 KiB（16384） | 只有 L1 / L1Glue、无 `target_module` 且仅一条签名时适用 64 KiB。其余情况（含 draft）每条 16 KiB |
+| MCP HTTP 请求体 | 4 MiB（4194304） | 发给 Host 的完整 JSON-RPC 请求体，含 JSON 转义 |
+| Verifier HTTP 请求体 | 2.5 MiB（2621440） | Host 发给 `/v1/enqueue-lean` 的完整 JSON，含源码、签名、元数据和转义 |
+| 同机 Lean 计划 | 2 MiB（2097152） | 按写入的 JSON 加上末尾一个换行字节计算。draft 仍走 HTTP 请求体 |
+
+拆解时，Host 把父命题、依赖和子命题连同绑定变量组装为一条胶水签名。
+即使骨架和源码都未超限，两个各约 35 KiB 的子命题也可能使签名超过 64 KiB。
+此时应缩短命题或分层拆解。单节点源码超限时，应检查证明正文、辅助声明和生成代码的合计大小。
+整题的 `submission_capacity` 另见下节。
+
+签名规则见[本仓锁定的 Verifier 版本](../tests/cross_repo/workbenches-v1.json)的
+[通道判断](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/066fdd166d8c0d1e2308b74af3d3081adbe96bdd/rust/crates/pm-verifier-server/src/payload/validation.rs#L51-L58)
+和[字节检查](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/066fdd166d8c0d1e2308b74af3d3081adbe96bdd/src/lean/mod.rs#L154-L164)。
+
 #### Lean 单文件容量预览（#1323）
 
 `list_work(view="open_nodes", task_id=...)` 的非空页面和 `claim_node` 的成功回执尽量附带
@@ -216,7 +241,7 @@ JSON-RPC `-32003`，绝不放宽权限）。
 `VERIFIED` / `DECOMPOSED` 节点的声明、正文（或拼接）、辅助代码的 UTF-8 字节总和。
 另有 `limit_bytes`、`remaining_bytes`、`over_by_bytes`。这些数字只对应单文件片段预算，
 不含本次输入或最终格式开销。它们与普通概览中含预留量的 `merge_capacity.estimated_source_bytes` 不同。
-`advisory_only=true`。达到单文件阈值时会给出 `warning`，整题累计量不会拦截单节点提交。每份组装后的单节点请求
+`advisory_only=true`。达到单文件阈值时会给出 `warning`，整题累计量不会拦截单节点提交。每份组装后的单节点源码
 仍受 2 MiB 限制。`merge_mode` 是当前任务的合并模式，终局时可能从 `single_file` 提升为
 [`multi_file`](../deploy/multi-file-merge.md)。预览不会触发切换，也不推断多文件 Worker 是否在线。
 快照可能滞后，列表或领取时读取失败或超过 250 ms 会省略此字段，不影响已发出的租约。
