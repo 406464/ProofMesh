@@ -1031,8 +1031,120 @@ async fn pmev_signature_limit_admits_one_marked_proof_or_one_charged_draft() {
     }
 }
 
+// Keep the envelope readable and change just one commit field. The frozen
+// request, verifier result and compact payload digests remain untouched.
+fn replace_commit_field(blob: &[u8], field: &str, value: &str) -> Vec<u8> {
+    let decoded = zstd::decode_all(blob).unwrap();
+    let mut stored: Value = serde_json::from_slice(&decoded).unwrap();
+    assert!(stored[field].is_string());
+    stored[field] = json!(value);
+    zstd::encode_all(serde_json::to_vec(&stored).unwrap().as_slice(), 3).unwrap()
+}
+
+#[tokio::test]
+async fn pmev_corrupt_large_body_digest_releases_node_and_slot_on_sweep() {
+    let Some(rig) = rig().await else { return };
+    rig.task("t-digest").await;
+    rig.open_node("t-digest", "n-digest").await;
+    let lease = rig.claim("n-digest", "Ada:1", "Ada", T0, 1800.).await;
+    let args = json!({
+        "operation": "submit_proof", "verifier_channel": "pmev",
+        "node_id": "n-digest", "agent_id": "Ada:1", "lease_epoch": lease.lease_epoch,
+        "submission_id": "sub-digest",
+        "proof_body": format!("-- {}\nby trivial", "x".repeat(6 * 1024 * 1024)),
+    });
+    let submitted = rig
+        .mcp_service()
+        .enqueue_verification_job_http(&prover_session("Ada", "1"), &args, T0 + 1.)
+        .await
+        .unwrap();
+    let id = submitted["job_id"].as_str().unwrap();
+    let job = rig.repo.get_external_job(id).await.unwrap().unwrap();
+    assert!(job.pending && job.payload_meta.as_ref().unwrap()["is_large_job"] == true);
+    let blob = replace_commit_field(
+        job.payload_zst.as_deref().unwrap(),
+        "commit_proof_body",
+        "by trivial",
+    );
+    sqlx::query("UPDATE external_verification_jobs SET payload_zst = $1 WHERE job_id = $2")
+        .bind(blob)
+        .bind(id)
+        .execute(rig.pool.pool())
+        .await
+        .unwrap();
+    rig.api.set_completed("passed", true, None);
+
+    assert_eq!(rig.bridge.reconcile_pending_mcp_jobs(T0 + 10.).await, 1);
+    assert_eq!(rig.bridge.reconcile_pending_mcp_jobs(T0 + 20.).await, 0);
+    let done = rig.repo.get_external_job(id).await.unwrap().unwrap();
+    assert!(!done.pending && done.payload_zst.is_none());
+    let result: Value = serde_json::from_str(done.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(result["execution_class"], "CORRUPT_PAYLOAD");
+    assert_eq!(result["verified"], false);
+    assert_eq!(result["retryable"], false);
+    let mcp = rig.mcp_service();
+    let ada = prover_session("Ada", "1");
+    let key = json!({
+        "operation": "submit_proof", "node_id": "n-digest", "agent_id": "Ada:1",
+        "lease_epoch": lease.lease_epoch, "submission_id": "sub-digest",
+    });
+    for lookup in [json!({"job_id": id}), key] {
+        let reply = assert_tool_ok_json(
+            &mcp_call_tool(&mcp, &ada, "get_verification_job", lookup, T0 + 21.).await,
+        );
+        assert_eq!(reply["result"]["error_code"], "CORRUPT_PAYLOAD");
+        assert_eq!(reply["result"]["retryable"], false);
+        assert_eq!(reply["result"]["compiler_checked"], false);
+    }
+    let replay = mcp
+        .enqueue_verification_job_http(&ada, &args, T0 + 22.)
+        .await
+        .unwrap();
+    assert_eq!(replay["job_id"], id);
+    assert_eq!(replay["result"]["error_code"], "CORRUPT_PAYLOAD");
+    let released: bool = sqlx::query_scalar(
+        "SELECT status = 'OPEN' AND verifying_job_id IS NULL AND verified_body IS NULL
+         FROM nodes WHERE node_id = 'n-digest'",
+    )
+    .fetch_one(rig.pool.pool())
+    .await
+    .unwrap();
+    assert!(released);
+    let inflight: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM external_verification_jobs
+         WHERE member_id = $1 AND pending AND verifier_channel = 'pmev'
+           AND (payload_meta->>'is_large_job')::boolean",
+    )
+    .bind(&job.member_id)
+    .fetch_one(rig.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(inflight, 0);
+    assert_eq!(rig.api.pmev_enqueued.lock().unwrap().len(), 1);
+    assert_eq!(rig.api.enqueue_count(), 0);
+    rig.finish().await;
+}
+
 #[tokio::test]
 async fn pmev_corrupt_formal_payload_retires_without_accepting_the_proof() {
+    check_formal_fault(|_| b"bad-zstd".to_vec(), "CORRUPT_PAYLOAD").await;
+}
+
+#[tokio::test]
+async fn pmev_corrupt_formal_helpers_digest_preserves_window_and_late_audit() {
+    check_formal_fault(
+        |blob| replace_commit_field(blob, "commit_helpers", "-- changed"),
+        "CORRUPT_PAYLOAD",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn pmev_intact_formal_payload_without_matching_decision_is_not_corrupt() {
+    check_formal_fault(<[u8]>::to_vec, "ENV_FAULT").await;
+}
+
+async fn check_formal_fault(transform: impl FnOnce(&[u8]) -> Vec<u8>, expected: &str) {
     let Some((rig, mut args, _)) = pmev_signature_rig().await else {
         return;
     };
@@ -1050,7 +1162,7 @@ async fn pmev_corrupt_formal_payload_retires_without_accepting_the_proof() {
     let payload: Value = serde_json::from_str(&request.payload_json).unwrap();
     assert_eq!(payload["proof_body_in_zst"], true);
     sqlx::query("UPDATE external_verification_jobs SET payload_zst = $1 WHERE job_id = $2")
-        .bind(&b"bad-zstd"[..])
+        .bind(transform(request.payload_zst.as_deref().unwrap()))
         .bind(id)
         .execute(rig.pool.pool())
         .await
@@ -1078,7 +1190,7 @@ async fn pmev_corrupt_formal_payload_retires_without_accepting_the_proof() {
     assert!(!done.pending);
     let job = rig.repo.get_external_job(id).await.unwrap().unwrap();
     let result: Value = serde_json::from_str(job.result_json.as_deref().unwrap()).unwrap();
-    assert_eq!(result["execution_class"], "CORRUPT_PAYLOAD");
+    assert_eq!(result["execution_class"], expected);
     assert_eq!(result["retryable"], false);
     assert_eq!(result["verified"], false);
     // The business reservation is closed. The deployment drain check must
