@@ -16,6 +16,8 @@ pub(crate) struct TaskPage {
     status: Option<&'static str>,
 }
 
+const OTHER_STATUS: &str = "OTHER";
+
 fn supported_status(status: &str) -> Option<&'static str> {
     const STATUSES: &[&str] = &[
         "ACTIVE",
@@ -24,6 +26,7 @@ fn supported_status(status: &str) -> Option<&'static str> {
         "MERGED",
         "MERGE_FAILED",
         "ARCHIVED",
+        OTHER_STATUS,
     ];
     STATUSES.iter().copied().find(|&known| known == status)
 }
@@ -110,12 +113,12 @@ impl TaskIndex {
 
 impl<T> TaskIndex<T> {
     fn push(&mut self, status: &str, row: T) {
-        if let Some(status) = supported_status(status) {
-            self.by_status
-                .entry(status)
-                .or_default()
-                .push(self.rows.len());
-        }
+        // Keep the original row, but group all unrecognised values (even a
+        // literal "ALL") under one bounded key. Unknown query values still fail.
+        self.by_status
+            .entry(supported_status(status).unwrap_or(OTHER_STATUS))
+            .or_default()
+            .push(self.rows.len());
         self.rows.push(row);
     }
 
@@ -238,6 +241,7 @@ mod tests {
         assert!(index.get().is_some());
         assert_eq!(public["tasks_summary"][0]["task_id"], "课题-7");
         assert_eq!(public["tasks_page"]["status_counts"]["ALL"], 512);
+        assert_eq!(public["tasks_page"]["status_counts"]["OTHER"], 256);
         assert_eq!(public["tasks_page"]["total"], 256);
         assert_eq!(public["maintenance"], true);
         assert!(public["tasks_summary"][0].get("owner_planner").is_none());
@@ -251,6 +255,20 @@ mod tests {
                 .unwrap(),
             public
         );
+        let other = shared
+            .clone()
+            .task_page(
+                TaskPage {
+                    status: Some("OTHER"),
+                    ..page()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(other["tasks_page"]["total"], 256);
+        assert_eq!(other["tasks_summary"][0]["task_id"], "课题-6");
+        assert_eq!(other["tasks_summary"][0]["status"], "ALL");
         let private = shared.task_page(page(), false).await.unwrap();
         assert_eq!(private["tasks_summary"][0]["owner_planner"], "Ada");
 

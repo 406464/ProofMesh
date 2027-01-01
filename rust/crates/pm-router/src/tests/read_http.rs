@@ -191,6 +191,8 @@ async fn live_task_page_rejects_invalid_or_ambiguous_queries() {
         "limit=2&limit=1",
         "view=online",
         "status=BOGUS",
+        "status=GOLDBACH_PROVED",
+        "status=OTHER&status=ALL",
         "topic=unknown",
         "omit=tasks_summary",
         "include_internal=oops",

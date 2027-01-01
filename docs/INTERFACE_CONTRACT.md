@@ -141,6 +141,7 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 - `live_task_status_counts` 为真时，`GET /api/cluster/live?omit=tasks_summary,leaderboards` 仍在 `outcomes.task_status_counts` 返回按当前状态分组的任务数。已有 `tasks_merged` 的统计口径保持不变。仅在任务进度页请求逐题列表。
 - `live_task_pages` 为真时，任务进度页可请求 `GET /api/cluster/live?public=1&view=task_page&page=1&limit=50`。省略 `view` 的旧快照不变。分页沿用原有身份、公开大屏开关和限流，公开页额外省略负责人 `owner_planner`。
   - 先按 `topic`、`include_internal`、`include_archived` 确定目录范围，再筛选 `status`（默认 `ALL`，另支持 `ACTIVE`、`PREFLIGHT_PASSED`、`PREFLIGHT_FAILED`、`MERGED`、`MERGE_FAILED`、`ARCHIVED`）。归档任务需显式传 `include_archived=true`。按快照原序返回，页码从 1 开始，默认每页 50 条，支持 1–100 条。重复参数、未知参数及混用 `omit` 返回 400。
+  - Bootstrap 中 `live_task_other_status` 为真时，还可用 `status=OTHER` 查看六种命名状态之外的任务。它们同时计入 `status_counts.ALL` 和 `status_counts.OTHER`，明细保留原始状态（如 `GOLDBACH_PROVED`、`GOLDBACH_STANDBY`）。直接用这些历史状态名筛选仍返回 400。旧 Host 未声明此能力时请使用 `ALL` 查看。
   - 返回 `maintenance`、全站 `outcomes.tasks_total`、`tasks_summary_filtered=true`、本页 `tasks_summary` 和 `tasks_page`。后者的 `page`、`limit` 为请求页码与页长，`total` 是筛选后的任务数，`status_counts` 是目录范围内筛选状态前的计数（`ALL` 含全部任务，未出现的状态按零处理）。超末页返回空数组，保留计数。页与计数来自同一快照，跨请求数据更新可能改变页边界。
 
 #### 课题发现与分页兼容（#1484）

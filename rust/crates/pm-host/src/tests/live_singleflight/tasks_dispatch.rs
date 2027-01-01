@@ -215,6 +215,56 @@ async fn live_task_pages_share_one_scoped_snapshot_and_keep_pre_filter_counts() 
 }
 
 #[tokio::test]
+async fn live_task_pages_group_legacy_statuses_without_rewriting_rows() {
+    use super::{call, request};
+    use pm_router::{build_router, AppState, RouteGroup};
+    use serde_json::json;
+
+    let tasks = [
+        ("a", "GOLDBACH_PROVED"),
+        ("b", "ACTIVE"),
+        ("c", "GOLDBACH_STANDBY"),
+        ("d", "FUTURE_STATUS"),
+    ]
+    .map(|(id, status)| TaskSummaryRecord {
+        task_id: id.into(),
+        status: status.into(),
+        owner_planner: Some("Private".into()),
+        catalogue_archived: id == "d",
+        ..Default::default()
+    });
+    let repo = ControlledLiveRepo::new(ClusterLiveRaw {
+        tasks: tasks.to_vec(),
+        ..Default::default()
+    });
+    let h = build_service(repo.clone(), TierConfig::default(), true, false);
+    let app = build_router(AppState::new(h.service).with_routes([RouteGroup::ClusterLive].into()));
+    let get = async |query: &str| {
+        let uri = format!("/api/cluster/live?public=1&view=task_page&{query}");
+        let (status, _, bytes) = call(app.clone(), request(&uri)).await;
+        assert_eq!(status, 200);
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+
+    let all = get("status=ALL").await;
+    let counts = json!({"ALL":3, "ACTIVE":1, "OTHER":2});
+    assert_eq!(all["tasks_page"]["status_counts"], counts);
+    assert_eq!(all["tasks_summary"].as_array().unwrap().len(), 3);
+    for (page, status) in [(1, "GOLDBACH_PROVED"), (2, "GOLDBACH_STANDBY")] {
+        let other = get(&format!("status=OTHER&limit=1&page={page}")).await;
+        assert_eq!(other["tasks_page"]["status_counts"], counts);
+        assert_eq!(other["tasks_page"]["total"], 2);
+        assert_eq!(other["outcomes"]["tasks_total"], 4);
+        assert_eq!(other["tasks_summary"][0]["status"], status);
+        assert!(other["tasks_summary"][0].get("owner_planner").is_none());
+    }
+    assert_eq!(repo.call_count(), 1);
+    let expanded = get("status=OTHER&include_archived=true").await;
+    assert_eq!(expanded["tasks_page"]["total"], 3);
+    assert_eq!(expanded["tasks_summary"][2]["status"], "FUTURE_STATUS");
+}
+
+#[tokio::test]
 async fn catalogue_views_partition_the_cache_without_altering_cluster_totals() {
     let tasks =
         ["L-erdos-p411", "L-odd-perfect-one", "child", "history"].map(|id| TaskSummaryRecord {
