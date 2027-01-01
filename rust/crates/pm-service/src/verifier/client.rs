@@ -32,6 +32,35 @@ const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
 pub const MAX_SAME_HOST_PLAN_BYTES: usize = 2 * 1024 * 1024;
 const SAME_HOST_PLAN_SIZE_ERROR_PREFIX: &str = "assembled same-host Lean plan is ";
 
+const REJECTED: &str = "external verifier rejected verification request";
+
+// Error bodies are not part of the signed protocol. Never return free text,
+// including messages, source excerpts, paths or unrecognized reason codes.
+pub(in crate::verifier) fn known_rejection(code: &str) -> Option<&str> {
+    matches!(
+        code,
+        "invalid_request"
+            | "invalid_signatures"
+            | "invalid_lean_source"
+            | "payload_too_large"
+            | "scope_mismatch"
+            | "plan_rejected"
+            | "lean_payload_required"
+    )
+    .then_some(code)
+}
+
+/// Only accept the exact public error format from post_enqueue. Other bridge
+/// implementations can return arbitrary BadRequest messages.
+pub(in crate::verifier) fn lean_rejection_code(message: &str) -> Option<&str> {
+    known_rejection(
+        message
+            .strip_prefix(REJECTED)?
+            .strip_prefix(" (")?
+            .strip_suffix(')')?,
+    )
+}
+
 pub(crate) fn is_same_host_plan_size_rejection(error: &DomainError) -> bool {
     matches!(
         error,

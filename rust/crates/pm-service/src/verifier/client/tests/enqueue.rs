@@ -1,6 +1,106 @@
 use super::*;
 
 #[tokio::test]
+async fn lean_rejection_only_exposes_known_codes_and_never_probes_on_bad_input() {
+    let cases = [
+        (
+            400,
+            json!({"error":"invalid_signatures","detail":"sensitive"}).to_string(),
+            Some("invalid_signatures"),
+        ),
+        (
+            400,
+            json!({"error":"invalid_request"}).to_string(),
+            Some("invalid_request"),
+        ),
+        (
+            422,
+            json!({"error":"invalid_lean_source"}).to_string(),
+            Some("invalid_lean_source"),
+        ),
+        (
+            422,
+            json!({"error":"scope_mismatch","environment_id":"sensitive"}).to_string(),
+            Some("scope_mismatch"),
+        ),
+        (
+            422,
+            json!({"error":"plan_rejected","path":"sensitive"}).to_string(),
+            Some("plan_rejected"),
+        ),
+        (422, json!({"error":"unauthorized"}).to_string(), None),
+        (
+            413,
+            json!({"error":"payload_too_large"}).to_string(),
+            Some("payload_too_large"),
+        ),
+        (413, String::new(), Some("payload_too_large")),
+        (
+            400,
+            json!({"error":"invalid_signatures\nsensitive"}).to_string(),
+            None,
+        ),
+        (
+            422,
+            json!({"error":{"message":"sensitive"}}).to_string(),
+            None,
+        ),
+        (400, "sensitive: not JSON".to_owned(), None),
+        (
+            400,
+            json!({"error":"invalid_signatures","detail":"x".repeat(8192)}).to_string(),
+            None,
+        ),
+    ];
+    let (url, requests, handle) = spawn_scripted_http_server(
+        cases
+            .iter()
+            .map(|(s, body, _)| (*s, body.clone()))
+            .collect(),
+    );
+    let client = HttpExternalVerifier::new(ExternalVerifierConfig {
+        trusted: Some(TrustedVerifierConfig {
+            url,
+            submit_token: "test".into(),
+            receipt_key: "test".into(),
+            fallback_receipt_keys: vec![],
+            worker_id: "*".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            required_modules: BTreeSet::new(),
+            same_host_plans: None,
+        }),
+        reconcile_interval: Duration::from_secs(1),
+    })
+    .unwrap();
+    let payload = VerifierLeanPayload {
+        request: sample_request(),
+        source: "theorem demo : True := trivial".into(),
+        signatures: vec!["theorem demo : True".into()],
+        allowed_imports: BTreeSet::new(),
+        target_module: None,
+        allow_sorry: false,
+        submitter_member_id: None,
+    };
+    for (_, _, expected) in cases {
+        let error = client.enqueue_trusted_lean(&payload).await.unwrap_err();
+        assert!(matches!(error, DomainError::BadRequest(_)));
+        let message = pm_domain::project_client_error(&error).client_message;
+        let fallback = "external verifier rejected verification request";
+        match expected {
+            Some(code) => assert_eq!(message, format!("{fallback} ({code})")),
+            None => assert_eq!(message, fallback),
+        }
+    }
+    handle.join().unwrap();
+    assert!(requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.path == "/v1/enqueue-lean"));
+}
+
+#[tokio::test]
 async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
     let req = sample_request();
     let mut draft_req = sample_request();
