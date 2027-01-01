@@ -31,7 +31,10 @@ WITH shared_children AS (
     GROUP BY e.task_id, e.parent_id
 )
 SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
-    CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
+    CASE WHEN (n.status = 'OPEN' OR (n.status = 'LEASED' AND n.lease_expires_at <= $1))
+              AND EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id)
+         THEN 'STAGED'
+         WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
          WHEN n.status = 'OPEN' AND n.session_deadline_at <= $1 THEN 'EXPIRED'
          ELSE n.status END AS status,
     n.imports, n.lease_expires_at, n.depends_on,
@@ -66,7 +69,10 @@ SELECT ranked.*,
         ELSE false END AS has_unlisted_shared_children
 FROM (
     SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
-        CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
+        CASE WHEN (n.status = 'OPEN' OR (n.status = 'LEASED' AND n.lease_expires_at <= $1))
+                  AND EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id)
+             THEN 'STAGED'
+             WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
              WHEN n.status = 'OPEN' AND n.session_deadline_at <= $1 THEN 'EXPIRED'
              ELSE n.status END AS status,
         n.imports, n.depends_on,

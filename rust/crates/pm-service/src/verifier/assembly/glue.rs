@@ -124,5 +124,115 @@ pub fn assemble_glue_obligation(
 
     let mut glue_ctx = ctx.leaf.clone();
     glue_ctx.deps = glue_deps;
-    assemble_leaf_obligation(&glue_ctx, glue_proof, glue_helpers, Some(&effective_list))
+    let mut assembled =
+        assemble_leaf_obligation(&glue_ctx, glue_proof, glue_helpers, Some(&effective_list))?;
+    if ctx.leaf.backend == "lean"
+        && !children.is_empty()
+        && semantic_probe_enabled(&assembled.effective_imports)
+    {
+        require_semantic_probe(&mut assembled, seen_existing.len(), children.len())?;
+    }
+    Ok(assembled)
+}
+
+/// Deployment gate for paired executor rollouts. Never controlled by the
+/// submitter. Drain pending inline plans before switching either direction.
+pub(in crate::verifier) fn semantic_probe_enabled(imports: &BTreeSet<String>) -> bool {
+    supports_probe(imports)
+        && std::env::var_os("PROOFMESH_GLUE_REFLECTOR_V1").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+}
+
+// Full Mathlib provides the probe's meta declarations. Explicit Lean imports
+// fail the worker's ordinary token guard before it expands the probe footer.
+fn supports_probe(imports: &BTreeSet<String>) -> bool {
+    imports.contains("Mathlib")
+        && !imports
+            .iter()
+            .any(|module| module.split('.').any(|part| part == "Lean"))
+}
+
+fn require_semantic_probe(
+    assembled: &mut AssembledLeanLeaf,
+    existing: usize,
+    children: usize,
+) -> Result<(), DomainError> {
+    // Do not add Lean or Mathlib to a statement's trusted imports just to
+    // run a diagnostic. Unsupported baselines retain the ordinary formal path.
+    if !supports_probe(&assembled.effective_imports) {
+        return Ok(());
+    }
+    // Never embed executable meta code from a submitter. This intentionally
+    // non-Lean footer fails closed on executors predating the protocol.
+    let total = existing + children;
+    assembled
+        .source
+        .push_str(&format!("pmReflectorV1 {total} {existing}\n"));
+    if assembled.source.len() > MAX_MERGED_SOURCE_BYTES {
+        return Err(DomainError::BadRequest(
+            "assembled glue with semantic probe exceeds the Lean merge limit".into(),
+        ));
+    }
+    assembled.content_sha256 = hex::encode(Sha256::digest(assembled.source.as_bytes()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflector_binds_only_counts_and_preserves_frozen_signature_and_imports() {
+        let mut glued = AssembledLeanLeaf {
+            source: "import Mathlib\nsection\nend\n".into(),
+            signature: "theorem goal (a b c : Prop) : True".into(),
+            effective_imports: BTreeSet::from(["Mathlib".into()]),
+            allowed_imports: BTreeSet::from(["Mathlib".into()]),
+            content_sha256: String::new(),
+        };
+        let original = glued.clone();
+        require_semantic_probe(&mut glued, 1, 2).unwrap();
+        assert_eq!(
+            glued.source,
+            format!("{}pmReflectorV1 3 1\n", original.source)
+        );
+        assert_eq!(
+            glued.content_sha256,
+            hex::encode(Sha256::digest(glued.source.as_bytes()))
+        );
+        assert_eq!(glued.signature, original.signature);
+        assert_eq!(glued.effective_imports, original.effective_imports);
+        assert_eq!(glued.allowed_imports, original.allowed_imports);
+        assert!(supports_probe(&BTreeSet::from([
+            "Mathlib".into(),
+            "Project.Leaning".into(),
+        ])));
+        for modules in [
+            vec!["Init"],
+            vec!["Mathlib.Data.Nat.Basic"],
+            vec!["Lean"],
+            vec!["Mathlib", "Lean"],
+            vec!["Mathlib", "Lean.Meta"],
+        ] {
+            let mut unsupported = original.clone();
+            unsupported.effective_imports = modules.iter().map(|m| m.to_string()).collect();
+            unsupported.allowed_imports = unsupported.effective_imports.clone();
+            unsupported.source = format!("import {}\nsection\nend\n", modules.join("\nimport "));
+            unsupported.content_sha256 = hex::encode(Sha256::digest(unsupported.source.as_bytes()));
+            let saved = unsupported.clone();
+            assert!(
+                !supports_probe(&unsupported.effective_imports),
+                "{modules:?}"
+            );
+            assert!(!semantic_probe_enabled(&unsupported.effective_imports));
+            require_semantic_probe(&mut unsupported, 0, 1).unwrap();
+            assert_eq!(unsupported.source, saved.source);
+            assert_eq!(unsupported.content_sha256, saved.content_sha256);
+            assert_eq!(unsupported.allowed_imports, saved.allowed_imports);
+            assert_eq!(unsupported.effective_imports, saved.effective_imports);
+        }
+        let mut oversize = original;
+        oversize.source = " ".repeat(MAX_MERGED_SOURCE_BYTES);
+        assert!(require_semantic_probe(&mut oversize, 0, 1).is_err());
+    }
 }

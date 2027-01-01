@@ -42,8 +42,8 @@ async fn refinement_and_replan_route_from_shared_and_kept_child_status() {
         ("busy", "OPEN", "normal", "VERIFIED", "hard"),
     ] {
         sqlx::query(
-            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
-             VALUES ($1,'Demo','2 + 2 = 4','[]','lean','owner')",
+            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners)
+             VALUES ($1,'Demo','2 + 2 = 4','[]','lean','owner','[\"Ada\"]')",
         )
         .bind(task)
         .execute(pool.pool())
@@ -77,6 +77,7 @@ async fn refinement_and_replan_route_from_shared_and_kept_child_status() {
             parent_node_id: root.clone(),
             agent_id: "Ada:1".into(),
             member_key: "Ada".into(),
+            authenticated_member: Some("Ada".into()),
             lease_epoch: Some(1),
             expected_version: Some(1),
             children: vec![new_child(kept.clone())],
@@ -200,11 +201,17 @@ async fn pure_shared_child_decomposition_bumps_merge_version_when_task_becomes_t
         }
     };
 
+    // This test exercises a site's explicit single-child exception.
+    sqlx::query(r#"INSERT INTO runtime_settings VALUES ('split_policy','{"min_children":1}',1)"#)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
     // Case 1: Pure shared-child decomposition referencing only an already-VERIFIED
     // shared sibling closes the task -> merge_version bumps 0 -> 1 and next_merge_task finds it.
     sqlx::query(
         "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
-         VALUES ('pure_done','PureDone','2 + 2 = 4','[]','lean','owner')",
+         VALUES ('pure_done','PureDone','2 + 2 = 4','[]','lean','Ada')",
     )
     .execute(pool.pool())
     .await
@@ -225,6 +232,7 @@ async fn pure_shared_child_decomposition_bumps_merge_version_when_task_becomes_t
     repo.commit_decomposition(&CommitDecompositionRequest {
         operation: "submit_refinement".into(),
         parent_node_id: "pd_last".into(),
+        authenticated_member: Some("Ada".into()),
         agent_id: "Ada:1".into(),
         member_key: "Ada".into(),
         lease_epoch: Some(1),
@@ -250,7 +258,7 @@ async fn pure_shared_child_decomposition_bumps_merge_version_when_task_becomes_t
     // still OPEN must NOT bump merge_version.
     sqlx::query(
         "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
-         VALUES ('pure_open_sib','PureOpenSib','2 + 2 = 4','[]','lean','owner')",
+         VALUES ('pure_open_sib','PureOpenSib','2 + 2 = 4','[]','lean','Ada')",
     )
     .execute(pool.pool())
     .await
@@ -269,6 +277,7 @@ async fn pure_shared_child_decomposition_bumps_merge_version_when_task_becomes_t
     repo.commit_decomposition(&CommitDecompositionRequest {
         operation: "submit_refinement".into(),
         parent_node_id: "pos_a".into(),
+        authenticated_member: Some("Ada".into()),
         agent_id: "Ada:1".into(),
         member_key: "Ada".into(),
         lease_epoch: Some(1),
@@ -288,7 +297,7 @@ async fn pure_shared_child_decomposition_bumps_merge_version_when_task_becomes_t
     // Strict `nodes (asc) -> tasks` lock order prevents deadlock and bumps merge_version once.
     sqlx::query(
         "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
-         VALUES ('pure_race','PureRace','2 + 2 = 4','[]','lean','owner')",
+         VALUES ('pure_race','PureRace','2 + 2 = 4','[]','lean','Bo')",
     )
     .execute(pool.pool())
     .await
@@ -322,6 +331,7 @@ async fn pure_shared_child_decomposition_bumps_merge_version_when_task_becomes_t
     let decomp_req = CommitDecompositionRequest {
         operation: "submit_refinement".into(),
         parent_node_id: "pr_b".into(),
+        authenticated_member: Some("Bo".into()),
         agent_id: "Bo:1".into(),
         member_key: "Bo".into(),
         lease_epoch: Some(1),

@@ -1,3 +1,32 @@
+#[tokio::test]
+async fn reflector_replan_preserves_rejection_without_charging_the_approver() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let queue = Arc::new(Queue::default());
+    let bridge = ExternalVerifierBridge::new(repo.clone(), queue.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    for input in [execute(100.), approval()] {
+        let id = pending(bridge.verify_replan_glue(input.clone()).await.unwrap());
+        queue.finish(
+            &id,
+            TrustedJobStatus::Completed {
+                outcome: "failed".into(),
+                trusted: true,
+                verified: false,
+                failure_class: Some("proof_rejected".into()),
+                receipt_json: json!({
+                    "outcome":"failed", "trusted":true, "failure_class":"proof_rejected",
+                    "capability":"lean4:l1", "detail":"REFLECTOR_UNUSED_CHILD"
+                }),
+            },
+        );
+        let outcome = bridge.verify_replan_glue(input).await.unwrap();
+        assert!(matches!(outcome, ReplanGlueVerifyOutcome::Rejected(value)
+            if value["error_code"] == "REFLECTOR_UNUSED_CHILD"));
+    }
+    assert_eq!(repo.0.lock().unwrap().jobs.len(), 1);
+}
+
 #[test]
 fn structured_operation_binds_the_plan_and_client_version_but_not_the_clock() {
     let original = execute(100.);

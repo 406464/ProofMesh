@@ -72,6 +72,10 @@ pub(super) async fn set_node_routing(
         return Err(DomainError::NotFound(params.node_id.clone()));
     };
     authorize_locked_targets(&mut tx, &params.actor, std::slice::from_ref(&row)).await?;
+    // Keep the retained child's non-chore requirement stable until settlement.
+    super::replanning::validation::reject_first_proof_conflict(&mut tx, &[&params.node_id])
+        .await
+        .map_err(DataError::into_domain)?;
 
     let current_diff: String = row.try_get("difficulty").map_err(map_sqlx)?;
     let current_min: Option<String> = row.try_get("min_tier").map_err(map_sqlx)?;

@@ -6,6 +6,41 @@ use crate::{repo::nodes::member_quota::lease_now, DataError, PgRepositories};
 use pm_domain::*;
 use sqlx::Row;
 
+/// Called under the target locks. An active split incident protects the
+/// owning subtree even after a manual pause replaces its original reason.
+/// A replacement plan may resolve its own incident but cannot publish
+/// fresh work below a different ancestor still awaiting review.
+pub(super) async fn check_split_review(
+    db: &mut sqlx::PgConnection,
+    ids: &[String],
+    replacing: Option<&str>,
+) -> Result<(), DomainError> {
+    let pending: bool = sqlx::query_scalar(
+        "WITH RECURSIVE owners AS (
+            SELECT node_id,parent_node_id,task_id,version,status FROM nodes WHERE node_id=ANY($1)
+            UNION
+            SELECT p.node_id,p.parent_node_id,p.task_id,p.version,p.status
+            FROM owners c JOIN nodes p ON p.node_id=c.parent_node_id AND p.task_id=c.task_id
+         )
+         SELECT EXISTS(
+           SELECT 1 FROM owners o JOIN split_risk_incidents i
+             ON i.parent_node_id=o.node_id AND i.parent_version=o.version
+           WHERE o.status='NEEDS_REPLAN' AND o.node_id IS DISTINCT FROM $2
+         )",
+    )
+    .bind(ids)
+    .bind(replacing)
+    .fetch_one(db)
+    .await
+    .map_err(map_sqlx)?;
+    if pending {
+        return Err(DomainError::Conflict(
+            "REFLECTOR_PAUSED: replan the reported parent before resuming its subtree".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn set_node_dispatch(
     repo: &PgRepositories,
     params: &SetNodeDispatchDbParams,
@@ -43,6 +78,9 @@ pub(super) async fn set_node_dispatch(
     }
 
     authorize_locked_targets(&mut tx, &params.actor, &rows).await?;
+    if !params.paused {
+        check_split_review(&mut tx, &sorted_ids, None).await?;
+    }
 
     // Include lock waits in simulated fixture time. Production samples PostgreSQL.
     let checked_at = lease_now(&mut tx, params.now + started.elapsed().as_secs_f64())
@@ -122,7 +160,8 @@ pub(super) async fn force_release_node(
         .await
         .map_err(DataError::into_domain)?;
     let row = sqlx::query(
-        "SELECT n.status, n.lease_epoch, n.lease_expires_at, n.task_id \
+        "SELECT n.status, n.lease_epoch, n.lease_expires_at, n.task_id,
+                EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id) AS retained \
          FROM nodes n \
          WHERE n.node_id = $1 FOR UPDATE OF n",
     )
@@ -144,7 +183,11 @@ pub(super) async fn force_release_node(
     tx.commit().await.map_err(map_sqlx)?;
     Ok(ForceReleaseNodeResult {
         node_id: node_id.to_string(),
-        status: "OPEN".into(),
+        status: if row.try_get::<bool, _>("retained").map_err(map_sqlx)? {
+            "STAGED".into()
+        } else {
+            "OPEN".into()
+        },
         released: true,
         reason: reason.to_string(),
     })

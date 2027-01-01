@@ -386,7 +386,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "operation": input.operation,
                     "node_id": ctx.leaf.node_id,
                     "execution_class": "PROOF_REJECTED",
-                    "error_code": "COMPILE_ERROR",
+                    "error_code": super::trusted::reflector_code(&receipt_json).unwrap_or("COMPILE_ERROR"),
                     "retryable": false,
                     "error": "glue verification failed",
                     "errors": fields.errors,

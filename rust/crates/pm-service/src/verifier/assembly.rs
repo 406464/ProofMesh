@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub use glue::assemble_glue_obligation;
+pub(in crate::verifier) use glue::semantic_probe_enabled;
 pub use leaf::assemble_leaf_obligation;
 pub use leaf::assemble_leaf_obligation_for_channel;
 pub(super) use leaf::assemble_refutation_obligation;

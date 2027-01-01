@@ -88,6 +88,7 @@ impl TaskRepository for PgRepositories {
         // Status pills span the visible scope, independent of the selected status.
         let pill_row = sqlx::query(&catalogue_sql::pill_counts_sql(filter))
             .bind(&filter.managed_member)
+            .bind(now)
             .fetch_one(&mut *tx)
             .await?;
         let pill_counts = CatalogPillCounts {
@@ -307,7 +308,12 @@ impl TaskRepository for PgRepositories {
     ) -> Result<Option<NodeDetailRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let value = optional(&mut tx, sqlx::query(
-            "SELECT task_id, node_id, version, status, planner_guidance, pause_reason, pause_category, imports,
+            "SELECT task_id, node_id, version,
+                CASE WHEN (status='OPEN' OR (status='LEASED' AND
+                    lease_expires_at <= extract(epoch FROM statement_timestamp())::float8))
+                    AND EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id)
+                    THEN 'STAGED' ELSE status END AS status,
+                planner_guidance, pause_reason, pause_category, imports,
                 CASE WHEN status <> 'PRUNED' THEN statement ELSE '' END AS statement,
                 CASE WHEN status <> 'PRUNED' THEN depends_on ELSE '[]' END AS depends_on,
                 CASE WHEN status = 'VERIFIED' THEN verified_body END AS verified_body,
@@ -431,12 +437,13 @@ impl TaskRepository for PgRepositories {
         // The selectors never consume proof text, imports, edges or failure history.
         // Preserve the same effective lease status and ordering as the full overview.
         let mut tx = self.pool.begin_read_only().await?;
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "SELECT node_id, version, dispatch_paused, claimed_by, lease_epoch, lease_expires_at,
-                    CASE WHEN status = 'LEASED' AND lease_expires_at <= $2 THEN 'OPEN'
-                         ELSE status END AS status
+                    ",
+            crate::repo::rows::visible_node_status!("nodes", "lease_expires_at <= $2"),
+            " AS status
              FROM nodes WHERE task_id = $1 AND status != 'PRUNED' ORDER BY seq",
-        )
+        ))
         .bind(task_id)
         .bind(now)
         .fetch_all(&mut *tx)

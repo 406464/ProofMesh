@@ -15,6 +15,23 @@ import yaml
 from scripts import e2e_participant
 
 
+def test_reflector_worker_cases_are_opt_in_and_distinguish_guard_rejections():
+    baseline = list(e2e_participant.participant_lean_cases(False))
+    paired = list(e2e_participant.participant_lean_cases(True))
+    assert len(baseline) == 2
+    assert paired[:2] == baseline
+    lean, rejected, passed = paired[2:]
+    assert "pmReflectorV1" not in lean[0]
+    assert lean[2:] == (["Lean"], "failed", '"Lean" is not allowed')
+    assert rejected[0].endswith("\nend\npmReflectorV1 1 0\n")
+    assert rejected[2:] == (["Mathlib"], "failed", "REFLECTOR_EQUIVALENT_TO_PARENT")
+    assert passed[0].endswith("\nend\npmReflectorV1 2 0\n")
+    assert passed[2:] == (["Mathlib"], "passed", None)
+    for source, signature, imports, _, _ in paired:
+        assert f"{signature} := " in source
+        assert source.startswith("".join(f"import {module}\n" for module in imports))
+
+
 def test_production_requires_auto_close():
     root = Path(__file__).resolve().parents[1]
     workflow = yaml.load((root / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)

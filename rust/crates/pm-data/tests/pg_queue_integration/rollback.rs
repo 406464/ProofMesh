@@ -6,6 +6,10 @@ async fn commit_decomposition_child_conflict_rolls_back_prior_children_and_paren
     let t0 = 1_700_300_000.0;
     f.insert_task("t-dec").await;
     f.insert_task("t-dec-other").await;
+    sqlx::query("UPDATE tasks SET owner_planner='Ada' WHERE task_id='t-dec'")
+        .execute(f.pool.pool())
+        .await
+        .unwrap();
     // Use distinct non-implication statements so graph split passes reflector checks.
     sqlx::query("INSERT INTO nodes(node_id, task_id, statement, imports, difficulty, status) VALUES ('parent-p', 't-dec', 'theorem root_t : P → Q', '[\"Mathlib\"]', 'normal', 'OPEN')")
         .execute(f.pool.pool()).await.unwrap();
@@ -32,6 +36,8 @@ async fn commit_decomposition_child_conflict_rolls_back_prior_children_and_paren
         parent_node_id: "parent-p".into(),
         agent_id: "Ada:1".into(),
         member_key: "Ada".into(),
+        authenticated_member: Some("Ada".into()),
+        authenticated_admin: false,
         lease_epoch: Some(lp.lease_epoch),
         expected_version: Some(lp.version),
         glue_proof: "by constructor".into(),

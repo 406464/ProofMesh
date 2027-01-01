@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 // Keep token boundaries (f x is not fx), string literals and quoted names.
 // Only erase a declaration's name, comments and redundant outer grouping.
-pub(super) fn tokens(mut s: &str) -> Vec<&str> {
+pub(super) fn tokens(mut s: &str, normalize_arrow: bool) -> Vec<&str> {
     let mut out = Vec::new();
     while let Some(c) = s.chars().next() {
         if c.is_whitespace() {
@@ -11,6 +11,12 @@ pub(super) fn tokens(mut s: &str) -> Vec<&str> {
         }
         if s.starts_with("--") {
             s = s.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        // Normalize the Lean arrow token only, never a quoted name or literal.
+        if normalize_arrow && s.starts_with("->") {
+            out.push("→");
+            s = &s[2..];
             continue;
         }
         if let Some(rest) = s.strip_prefix("/-") {
@@ -80,8 +86,8 @@ pub(super) fn tokens(mut s: &str) -> Vec<&str> {
 
 // Conservative syntactic shape: rename simple binders and single-letter variables consistently.
 // Do not abstract numerals, qualified names, operators or arbitrary constants.
-pub(super) fn shape(s: &str) -> Vec<String> {
-    let t = tokens(s);
+pub(super) fn shape(s: &str, normalize_arrow: bool) -> Vec<String> {
+    let t = tokens(s, normalize_arrow);
     let binders: HashSet<_> = t
         .windows(3)
         .enumerate()

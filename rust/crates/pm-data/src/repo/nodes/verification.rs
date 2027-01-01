@@ -246,6 +246,10 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
     enqueue_points: bool,
 ) -> Result<(CommitVerifiedProofOutcome, f64), DataError> {
     let started = Instant::now();
+    // External settlement already locked the family outside its savepoint.
+    if accepted_job.is_none() {
+        super::first_proof_settle::lock_family(tx, &req.node_id, false).await?;
+    }
     let row = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at, verifying_job_id
          FROM nodes WHERE node_id = $1 FOR UPDATE",
@@ -320,6 +324,8 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             "concurrent node mutation during commit_verified_proof".into(),
         ));
     }
+
+    super::first_proof_settle::activate(repo, tx, req, accepted_job, now).await?;
 
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);

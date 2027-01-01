@@ -291,6 +291,23 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         );
                     }
                 }
+                if let Some((code, _)) =
+                    projection
+                        .client_message
+                        .split_once(':')
+                        .filter(|(code, _)| {
+                            !projection.redacted_for_client
+                                && code.starts_with("REFLECTOR_")
+                                && code.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')
+                        })
+                {
+                    return tool_ok(
+                        rpc_id,
+                        &json!({
+                            "ok":false, "code":code, "error":projection.client_message
+                        }),
+                    );
+                }
                 tool_error(rpc_id, projection.client_message)
             }
         }

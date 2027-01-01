@@ -2,23 +2,31 @@
 
 mod residual;
 mod syntax;
+mod topology;
+
+pub use topology::SplitPolicy;
 
 use residual::residual_goal_error;
 use std::collections::{HashMap, HashSet};
-use syntax::{shape, tokens};
 
 /// Count nodes in a consecutive run, including its first goal.
 pub const MAX_SAME_SHAPE: usize = 3;
 
 pub fn check_child(parent: &str, child: &str) -> Result<(), String> {
-    let goal = tokens(child);
+    // The early service check has no task policy. Leave stricter equality
+    // checks to the graph validation step where that policy is available.
+    check_child_with_policy(parent, child, false)
+}
+
+fn check_child_with_policy(parent: &str, child: &str, strict: bool) -> Result<(), String> {
+    let goal = syntax::tokens(child, strict);
     if matches!(
         goal.as_slice(),
         [] | ["True" | "False" | "⊤" | "⊥"] | ["_root_", ".", "True" | "False"]
     ) {
         return Err("REFLECTOR_EMPTY_GOAL: supply a substantive child proposition".into());
     }
-    if goal == tokens(parent) {
+    if goal == syntax::tokens(parent, strict) {
         return Err(
             "REFLECTOR_PARENT_COPY: prove directly or split into a different obligation".into(),
         );
@@ -33,6 +41,27 @@ pub fn check_split<'a>(
     children: &[&'a str],
     statements: &HashMap<&'a str, &'a str>,
     edges: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<(), String> {
+    check_split_with_policy(parent, children, statements, edges, true)
+}
+
+/// Preserve the pre-governance copy, same-shape and supplied-premise checks
+/// even when the stricter split policy is disabled.
+pub fn check_split_legacy<'a>(
+    parent: &'a str,
+    children: &[&'a str],
+    statements: &HashMap<&'a str, &'a str>,
+    edges: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<(), String> {
+    check_split_with_policy(parent, children, statements, edges, false)
+}
+
+fn check_split_with_policy<'a>(
+    parent: &'a str,
+    children: &[&'a str],
+    statements: &HashMap<&'a str, &'a str>,
+    edges: impl Iterator<Item = (&'a str, &'a str)>,
+    strict: bool,
 ) -> Result<(), String> {
     let mut up: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut down: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -49,11 +78,12 @@ pub fn check_split<'a>(
     let root = get(parent)?;
     let child_tokens: Vec<_> = children
         .iter()
-        .map(|&id| get(id).map(|statement| (id, tokens(statement))))
+        .map(|&id| get(id).map(|statement| (id, syntax::tokens(statement, strict))))
         .collect::<Result<_, _>>()?;
-    if let Some(error) = residual_goal_error(&tokens(root), &child_tokens) {
+    if let Some(error) = residual_goal_error(&syntax::tokens(root, strict), &child_tokens, strict) {
         return Err(error);
     }
+    let shape = |s: &str| syntax::shape(s, strict);
     let key = shape(root);
     let run = |start: &'a str, links: &HashMap<&'a str, Vec<&'a str>>| -> Result<usize, String> {
         let mut level = HashSet::from([start]);
@@ -76,7 +106,7 @@ pub fn check_split<'a>(
     let mut above = None;
     for &id in children {
         let child = get(id)?;
-        check_child(root, child)?;
+        check_child_with_policy(root, child, strict)?;
         if shape(child) == key {
             let levels = match above {
                 Some(n) => n,

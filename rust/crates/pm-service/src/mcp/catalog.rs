@@ -13,7 +13,11 @@ pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, inspect task failu
     prove directly with submit_proof if possible. Never copy the parent, use bare True/False/⊤/⊥ \
     as children, or extend a same-shape chain past three nodes including its start. \
     On REFLECTOR_* rejection, stop retrying that split and report the blocker. \
-    Renaming is not progress. This is a self-check, not a separate tool call.";
+    Renaming is not progress. This is a self-check, not a separate tool call.\n\
+    First proof (opt-in tasks only): unless exempt, retain a new non-chore child using keep_child_id in refinement \
+    or keep_hole and default_difficulty=normal/hard in skeleton. Use keep_fallback=rollback. \
+    Prove the retained child with submit_proof before the deadline (default 2 hours). Other new \
+    children stay STAGED until formal verification. Releasing or losing the lease rolls back the split.";
 
 pub(super) const PLANNER_REFLECTOR: &str = "Planner: before assigning or replanning a split, \
     compare each child with the parent and ancestors. State what becomes easier, which assumptions \
@@ -109,6 +113,7 @@ pub const INTERNAL_PLANNER_TOOLS: &[&str] = &[
 pub const INTERNAL_ADMIN_TOOLS: &[&str] = &["publish_global_notice", "revoke_global_notice"];
 
 pub const FAILURE_CLASSES: &[&str] = &[
+    "TAUTOLOGICAL_SPLIT",
     "STATEMENT_FALSE",
     "HYPOTHESIS_WEAK",
     "MISSING_HYPOTHESIS",

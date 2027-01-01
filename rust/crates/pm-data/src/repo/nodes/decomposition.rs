@@ -11,6 +11,7 @@
 //!   `KEEP_TIER_CHANGED`).
 
 mod graph;
+pub(crate) use graph::{split_policy, validate as validate_split};
 
 use super::{
     capped_expiry, check_receipt_replay, claim, current_schedule_policy, decode_claimed_lease,
@@ -26,6 +27,7 @@ use std::time::Instant;
 
 struct LockedDecompRow {
     task_id: String,
+    imports: String,
     status: String,
     version: i32,
     lease_epoch: i32,
@@ -53,7 +55,7 @@ pub(super) async fn commit_decomposition(
         req,
         &mut tx,
         || req.now + started.elapsed().as_secs_f64(),
-        true,
+        0,
     )
     .await?;
     tx.commit().await?;
@@ -71,7 +73,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     req: &CommitDecompositionRequest,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     settlement_time: impl FnOnce() -> f64,
-    enqueue_points: bool,
+    inlined_count: usize,
 ) -> Result<(CommitDecompositionOutcome, f64), DataError> {
     let mut request = req.clone();
     for child in &mut request.children {
@@ -126,6 +128,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             nid,
             LockedDecompRow {
                 task_id: row.try_get("task_id")?,
+                imports: row.try_get("imports")?,
                 status: row.try_get("status")?,
                 version: row.try_get("version")?,
                 lease_epoch: row.try_get("lease_epoch")?,
@@ -152,6 +155,12 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         return Err(DataError::NotFound(format!("node {}", req.parent_node_id)));
     };
 
+    // Hold the task before rereading planner exemptions and the live graph.
+    // A transfer may finish while waiting, so sample the lease clock afterwards.
+    sqlx::query("SELECT task_id FROM tasks WHERE task_id=$1 FOR UPDATE")
+        .bind(&parent.task_id)
+        .fetch_one(&mut **tx)
+        .await?;
     let now = crate::lease_clock::lease_now(&mut *tx, settlement_time()).await?;
     // 2. Check disconnect-replay receipt BEFORE lease status check so retries after
     //    DECOMPOSED transition replay cleanly.
@@ -250,8 +259,20 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         }
     }
 
-    graph::validate(tx, &parent.task_id, req, &unique_shared).await?;
-
+    // Match the service preflight order. A retained first-proof lease
+    // remains exclusive even for an otherwise malformed resplit.
+    let first_proof_deadline = super::first_proof::check(tx, req, "settlement")
+        .await?
+        .map(|window| now + window);
+    graph::validate(
+        tx,
+        &parent.task_id,
+        req,
+        &unique_shared,
+        false,
+        inlined_count,
+    )
+    .await?;
     let parent_imports = req.parent_imports.clone();
 
     // 6. Insert new children, shared edges, and transition parent to DECOMPOSED.
@@ -279,13 +300,19 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     let mut kept_child = None;
     let mut child_outcomes = Vec::with_capacity(req.children.len());
     for child in &req.children {
-        let (child_difficulty, child_min_tier, child_preferred_tier) = effective_child_routing(
+        let keep = req.keep_child_id.as_ref() == Some(&child.node_id);
+        let staged = first_proof_deadline.is_some() && !keep;
+        let (mut child_difficulty, child_min_tier, child_preferred_tier) = effective_child_routing(
             &parent.difficulty,
             parent.min_tier.as_deref(),
             parent.preferred_tier.as_deref(),
             child,
             single_new_obligation,
         );
+        // Preserve legacy routing only for privileged skeleton keep_hole.
+        if keep && first_proof_deadline.is_none() && req.operation == "submit_skeleton" {
+            child_difficulty = "hard".into();
+        }
         let imports_json = serde_json::to_string(&child.imports)
             .map_err(|e| DataError::Decode(format!("encode child imports: {e}")))?;
         let deps_json = serde_json::to_string(&child.depends_on)
@@ -305,6 +332,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             .bind(&child_preferred_tier)
             .bind(&hyp_json)
             .bind(&child.planner_guidance)
+            .bind(if staged { "STAGED" } else { "OPEN" })
+            .bind(if keep { first_proof_deadline } else { None })
             .fetch_optional(&mut **tx)
             .await?;
         if inserted.is_none() {
@@ -313,13 +342,13 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 child.node_id
             )));
         }
-        if req.keep_child_id.as_ref() == Some(&child.node_id) {
+        if keep {
             kept_child = Some((child, child_min_tier));
         }
         child_outcomes.push(DecomposedChildOutcome {
             node_id: child.node_id.clone(),
             hole_name: child.hole_name.clone(),
-            leaf_check: "UNVERIFIED".into(),
+            leaf_check: if staged { "STAGED" } else { "UNVERIFIED" }.into(),
         });
     }
 
@@ -342,6 +371,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         .bind(&req.parent_node_id)
         .bind(parent.lease_epoch)
         .bind(parent.version)
+        .bind(&req.member_key)
         .execute(&mut **tx)
         .await?;
     if updated_parent.rows_affected() != 1 {
@@ -361,7 +391,11 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     .execute(&mut **tx)
     .await?;
 
-    if enqueue_points {
+    // Both direct commits and external settlement run inside the same
+    // transaction as the graph mutation. A lost job CAS rolls back its
+    // savepoint. A retained batch earns no claim until activate succeeds,
+    // even if only the retained child survived automatic inlining.
+    if first_proof_deadline.is_none() {
         repo.enqueue_points_claim(
             tx,
             "DECOMP_ACCEPTED",
@@ -423,7 +457,9 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
 
         if let Some(reason) = soft_blocker {
             if req.keep_fallback == "rollback" {
-                let retry_hint = if req.operation == "submit_skeleton" {
+                let retry_hint = if first_proof_deadline.is_some() {
+                    "first proof required; resolve the blocker or retain another ready non-chore child"
+                } else if req.operation == "submit_skeleton" {
                     "retry without keep_hole or with keep_fallback=open"
                 } else {
                     "refinement rolled back; retry without keep_child_id"
@@ -442,7 +478,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 super::member_quota::check_locked_limit(tx, &req.member_key, limit, now).await?;
             }
 
-            let raw_expiry = now + req.lease_ttl_seconds.max(1.0);
+            let raw_expiry = (now + req.lease_ttl_seconds.max(1.0))
+                .min(first_proof_deadline.unwrap_or(f64::INFINITY));
             let lease_expires_at = capped_expiry(&policy, &parent.task_id, raw_expiry);
             let (initial_expiry, init_deadline) = claim::initial_claim_expiries(
                 now,
@@ -494,11 +531,14 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(None::<&str>)
                 .execute(&mut **tx)
                 .await?;
+            if let Some(deadline) = first_proof_deadline {
+                super::first_proof::register(tx, req, &lease, &parent.imports, deadline).await?;
+            }
             kept_claim = Some(lease);
         }
     }
 
-    // `graph::validate` already holds `tasks FOR UPDATE` in canonical
+    // The transaction already holds `tasks FOR UPDATE` in canonical
     // `nodes (asc) -> tasks` lock order. When this decomposition creates no new
     // open children (e.g., pure shared-child decomposition referencing terminal
     // children) and leaves zero non-terminal nodes in the task, bump
@@ -588,7 +628,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
 }
 
 const LOCK_NODES_FOR_DECOMPOSITION: &str = "
-SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_started_at, lease_expires_at,
+SELECT node_id, task_id, imports, status, version, lease_epoch, claimed_by, lease_started_at, lease_expires_at,
        depends_on, min_tier, difficulty, preferred_tier, model_id, model_family, harness, harness_version
 FROM nodes
 WHERE node_id = ANY($1)
@@ -607,8 +647,9 @@ SELECT EXISTS(
 const INSERT_CHILD_NODE: &str = "
 INSERT INTO nodes(
     node_id, task_id, parent_node_id, statement, imports, depends_on,
-    difficulty, min_tier, preferred_tier, hypothesis_changes, planner_guidance
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    difficulty, min_tier, preferred_tier, hypothesis_changes, planner_guidance,
+    status, session_deadline_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 ON CONFLICT (node_id) DO NOTHING
 RETURNING node_id";
 
@@ -633,7 +674,8 @@ SET status = 'DECOMPOSED',
     max_verify_attempts = NULL,
     token_budget = NULL,
     verify_attempts_used = 0,
-    contributor = $4
+    contributor = $4,
+    split_author_member = $8
 WHERE node_id = $5 AND lease_epoch = $6 AND version = $7";
 
 // Fail closed on an unrecognized `keep_fallback` instead of treating every

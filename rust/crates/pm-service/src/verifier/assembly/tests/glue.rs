@@ -45,6 +45,12 @@ fn assembles_glue_obligation_with_deps_shared_children_and_holes() {
     )
     .unwrap();
     assert!(assembled.source.starts_with("import Mathlib\n"));
+    // A prerequisite reused as a shared child counts only once. The new
+    // obligation starts after two distinct pre-existing binders.
+    assert_eq!(
+        assembled.source.ends_with("\npmReflectorV1 3 2\n"),
+        super::semantic_probe_enabled(&assembled.effective_imports)
+    );
     assert!(assembled.effective_imports.contains("Mathlib"));
     assert_eq!(
         assembled.signature,

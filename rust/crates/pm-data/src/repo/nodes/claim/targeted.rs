@@ -137,6 +137,19 @@ pub(in crate::repo::nodes) async fn lock_target(
         return Err(DataError::NotFound(format!("node {}", req.node_id)));
     };
 
+    // Includes administrative takeover, preemption and a lease whose
+    // ordinary TTL has elapsed before the first-proof sweeper runs.
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM first_proof_batches WHERE kept_node_id=$1)",
+    )
+    .bind(&req.node_id)
+    .fetch_one(&mut **tx)
+    .await?
+    {
+        return Err(DataError::Conflict(
+            "first-proof child reserved for the original splitter".into(),
+        ));
+    }
     let task_id: String = row.try_get("task_id")?;
     let task_row = sqlx::query(LOCK_TASK_FOR_CLAIM_SHARE)
         .bind(&task_id)

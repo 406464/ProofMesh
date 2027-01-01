@@ -17,6 +17,8 @@ pub(crate) async fn save_checkpoint(
 ) -> Result<SaveCheckpointOutcome, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
+    let first_proof = req.release
+        && crate::repo::first_proof_settle::lock_family(&mut tx, &req.node_id, false).await?;
 
     // Only KEEP_LEASE can extend quota. Take the claim gates before the node
     // lock that serializes receipt replay with the original execution.
@@ -148,11 +150,15 @@ pub(crate) async fn save_checkpoint(
             .await?;
     }
 
+    let pruned = first_proof
+        && crate::repo::first_proof_settle::rollback(&mut tx, &req.node_id, checked_at).await?;
     let outcome = SaveCheckpointOutcome {
         node_id: req.node_id.clone(),
         lease_epoch: current_epoch,
         version,
-        status: if req.release {
+        status: if pruned {
+            "PRUNED".into()
+        } else if req.release {
             "OPEN".into()
         } else {
             "LEASED".into()

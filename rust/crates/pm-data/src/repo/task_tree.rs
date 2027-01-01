@@ -65,12 +65,12 @@ pub struct TreeCursor {
 // This repeats the catalogue's definition of a leaf: shared children also
 // disqualify a parent. Count a shared node only once and use current-version
 // failures only, with a bounded lookup in cache_lookup.
-const OVERVIEW: &str = "
+const OVERVIEW: &str = concat!("
 WITH expired_leases AS MATERIALIZED (
     SELECT node_id FROM nodes WHERE status = 'LEASED' AND lease_expires_at <= $2
 ), scoped AS MATERIALIZED (
     SELECT n.node_id, n.parent_node_id, n.version, n.dispatch_paused,
-        CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
+        ", crate::repo::rows::visible_node_status!("n", "e.node_id IS NOT NULL"), " AS status
     FROM nodes n
     LEFT JOIN expired_leases e ON e.node_id = n.node_id
     WHERE n.task_id = $1 AND n.status <> 'PRUNED'
@@ -83,6 +83,7 @@ WITH expired_leases AS MATERIALIZED (
     SELECT count(*) AS all_count,
         (SELECT count(*) FROM nodes WHERE task_id = $1 AND status = 'PRUNED') AS pruned_nodes_count,
         count(*) FILTER (WHERE n.status='OPEN') AS open_count,
+        count(*) FILTER (WHERE n.status='STAGED') AS staged_count,
         count(*) FILTER (WHERE n.status='LEASED') AS leased_nodes,
         count(*) FILTER (WHERE n.status='VERIFYING') AS verifying_count,
         count(*) FILTER (WHERE n.status='VERIFIED') AS verified_count,
@@ -103,18 +104,21 @@ SELECT t.parent_task_id, t.catalogue_archived, t.task_id, t.module_name, t.statu
     t.priority, t.tags, t.dispatch_enabled, t.pause_reason, t.merge_mode,
     CASE WHEN t.status='ACTIVE' AND t.dispatch_enabled=1 THEN open_leaves ELSE 0 END AS open_nodes,
     totals.*
-FROM tasks t CROSS JOIN totals WHERE t.task_id=$1";
+FROM tasks t CROSS JOIN totals WHERE t.task_id=$1");
 
 // $1 = task, $2 = time, $3 = visible failure history. Apply these columns
 // only to the bounded page. The full statement and depends_on live on /nodes/:id.
 // Order the shared-child probe by the last key of (task_id, parent_id, child_id).
 // With most edges on one parent, an unordered LIMIT may scan node_edges per row.
-const NODE_FIELDS: &str = "
+const NODE_FIELDS: &str = concat!(
+    "
     n.node_id, n.task_id, n.seq, n.version,
     (SELECT p.node_id FROM nodes p WHERE p.task_id=$1 AND p.node_id=n.parent_node_id
         AND p.status <> 'PRUNED') AS parent_node_id,
     left(n.statement, 240) AS statement,
-    CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 THEN 'OPEN' ELSE n.status END AS status,
+    ",
+    crate::repo::rows::visible_node_status!("n", "n.lease_expires_at <= $2"),
+    " AS status,
     n.dispatch_paused, n.difficulty, n.min_tier, n.preferred_tier, n.claimed_by,
     n.lease_epoch, n.lease_expires_at, n.model_id, n.model_family, n.harness,
     CASE WHEN $3 THEN COALESCE((
@@ -128,7 +132,8 @@ const NODE_FIELDS: &str = "
         SELECT TRUE FROM node_edges e JOIN nodes c ON c.task_id=e.task_id AND c.node_id=e.child_id
         WHERE e.task_id=$1 AND e.parent_id=n.node_id AND c.status <> 'PRUNED'
         ORDER BY e.child_id LIMIT 1
-    ), FALSE) AS has_children";
+    ), FALSE) AS has_children"
+);
 
 pub(super) async fn overview(
     repo: &PgRepositories,
@@ -181,6 +186,12 @@ pub(super) async fn overview(
         ("NEEDS_REPLAN", row.try_get("needs_replan_nodes")?),
         ("PAUSED", row.try_get("paused_all")?),
     ]);
+    // Preserve the existing response shape when there is no escrowed work.
+    // STAGED is already included in ALL and total_leaves, never in OPEN.
+    let staged: i64 = row.try_get("staged_count")?;
+    if staged > 0 {
+        counts.insert("STAGED", staged);
+    }
     if history {
         counts.insert("FAILED_HISTORY", row.try_get("failed_count")?);
     }
@@ -261,9 +272,14 @@ async fn hidden_guidance_ids(
 
 macro_rules! text_match {
     () => {
-        "($5::text = '' OR strpos(lower(concat_ws(' ', n.node_id,
-        CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 THEN 'OPEN' ELSE n.status END,
-        n.statement, CASE WHEN n.status='LEASED' AND (n.lease_expires_at > $2 OR n.lease_expires_at IS NULL)
+        concat!(
+            "($5::text = '' OR strpos(lower(concat_ws(' ', n.node_id, ",
+            crate::repo::rows::visible_node_status!("n", "n.lease_expires_at <= $2"),
+            text_match!(fields)
+        )
+    };
+    (fields) => {
+        ", n.statement, CASE WHEN n.status='LEASED' AND (n.lease_expires_at > $2 OR n.lease_expires_at IS NULL)
                           THEN n.claimed_by END,
         n.contributor, CASE WHEN NOT (n.node_id=ANY($9::text[])) THEN n.planner_guidance END,
         n.pause_reason, n.pause_category)), lower($5)) > 0)"
@@ -279,8 +295,9 @@ const SEARCH_MATCH: &str = concat!(
         WHEN 'PAUSED' THEN n.dispatch_paused=1
         WHEN 'FAILED_HISTORY' THEN (SELECT TRUE FROM negative_cache c
             WHERE c.node_id=n.node_id AND c.version=n.version LIMIT 1)
-        ELSE (CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2
-                   THEN 'OPEN' ELSE n.status END) = $4
+        ELSE (",
+    crate::repo::rows::visible_node_status!("n", "n.lease_expires_at <= $2"),
+    ") = $4
     END
     AND ",
     text_match!()
@@ -314,6 +331,7 @@ fn search_page_sql(status: &str) -> &'static str {
         "OPEN" => concat!(
             "(SELECT n.seq, n.node_id FROM nodes n
               WHERE n.task_id=$1 AND n.status <> 'PRUNED' AND $4::text='OPEN' AND n.status='OPEN'
+                AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id)
                 AND (n.seq, n.node_id) > ($6, $7) AND ",
             text_match!(),
             " ORDER BY n.seq, n.node_id LIMIT $8)
@@ -321,10 +339,21 @@ fn search_page_sql(status: &str) -> &'static str {
              (SELECT n.seq, n.node_id FROM nodes n
               WHERE n.task_id=$1 AND n.status <> 'PRUNED' AND $4::text='OPEN'
                 AND n.status='LEASED' AND n.lease_expires_at <= $2
+                AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id)
                 AND (n.seq, n.node_id) > ($6, $7) AND ",
             text_match!(),
             " ORDER BY n.seq, n.node_id LIMIT $8)
              ORDER BY seq, node_id LIMIT $8"
+        ),
+        "STAGED" => concat!(
+            "SELECT n.seq, n.node_id FROM nodes n
+             WHERE n.task_id=$1 AND n.status <> 'PRUNED' AND $4::text='STAGED'
+               AND (n.status='STAGED' OR
+                    ((n.status='OPEN' OR (n.status='LEASED' AND n.lease_expires_at <= $2))
+                     AND n.node_id IN (SELECT kept_node_id FROM first_proof_batches)))
+               AND (n.seq, n.node_id) > ($6, $7) AND ",
+            text_match!(),
+            " ORDER BY n.seq, n.node_id LIMIT $8"
         ),
         "LEASED" => concat!(
             "SELECT n.seq, n.node_id FROM nodes n

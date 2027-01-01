@@ -39,6 +39,30 @@ fn diagnostic_view(receipt: &Value, formal: bool) -> std::borrow::Cow<'_, Value>
     std::borrow::Cow::Owned(view)
 }
 
+/// Only call on the decoded, authenticated receipt. A compiler diagnostic can
+/// echo arbitrary Lean input, including names that look like rejection codes.
+/// The verifier reserves the entire detail field for a canonical probe verdict.
+pub(super) fn reflector_code(receipt: &Value) -> Option<&str> {
+    if receipt["trusted"] != true
+        || receipt["outcome"] != "failed"
+        || receipt["failure_class"] != "proof_rejected"
+        || !receipt["capability"]
+            .as_str()
+            .is_some_and(is_lean_l1_capability)
+    {
+        return None;
+    }
+    receipt["detail"].as_str().filter(|code| {
+        matches!(
+            *code,
+            "REFLECTOR_EQUIVALENT_TO_PARENT"
+                | "REFLECTOR_DUPLICATE_CHILD"
+                | "REFLECTOR_TRIVIAL_CHILD"
+                | "REFLECTOR_UNUSED_CHILD"
+        )
+    })
+}
+
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     pub(super) async fn reconcile_trusted_mcp_job(
         &self,
@@ -581,6 +605,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "lean_error_digest": fields.digest,
                     "verifiable_fact": verifiable_fact,
                 });
+                if is_decomposition_operation(&job.operation) && trusted && outcome == "failed" {
+                    if let Some(code) = reflector_code(&receipt_json) {
+                        result_val["error_code"] = json!(code);
+                    }
+                }
                 if let Some(wid) = verifier_worker_id {
                     result_val["verifier_worker_id"] = json!(wid);
                 }

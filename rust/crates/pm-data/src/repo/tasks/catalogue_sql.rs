@@ -74,7 +74,7 @@ WITH expired_leases AS MATERIALIZED (
     ORDER BY t.task_id LIMIT $6 OFFSET $7
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
-        CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
+        ", crate::repo::rows::visible_node_status!("n", "e.node_id IS NOT NULL"), " AS status
     FROM nodes n
     JOIN matched_tasks mt ON mt.task_id = n.task_id
     LEFT JOIN expired_leases e ON e.node_id = n.node_id
@@ -146,14 +146,14 @@ LEFT JOIN LATERAL (
 ) jobs ON TRUE
 ORDER BY listed.task_id");
 
-pub(super) const SUMMARIES_LIVE: &str = "
+pub(super) const SUMMARIES_LIVE: &str = concat!("
 WITH expired_leases AS MATERIALIZED (
     SELECT node_id
     FROM nodes
     WHERE status = 'LEASED' AND lease_expires_at <= $1
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
-        CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
+        ", crate::repo::rows::visible_node_status!("n", "e.node_id IS NOT NULL"), " AS status
     FROM nodes n
     LEFT JOIN expired_leases e ON e.node_id = n.node_id
     WHERE n.status != 'PRUNED'
@@ -195,7 +195,7 @@ SELECT listed.*, coalesce(proposals.pending, 0) AS pending_replan_proposals,
     NULL::double precision AS recent_activity_at
 FROM listed
 LEFT JOIN proposals USING(task_id)
-ORDER BY listed.task_id";
+ORDER BY listed.task_id");
 
 macro_rules! catalog_filter_where {
     () => {
@@ -207,7 +207,10 @@ macro_rules! catalog_filter_where {
         SELECT 1 FROM nodes an
         WHERE an.task_id = t.task_id AND an.status != 'PRUNED'
           AND (an.status = 'NEEDS_REPLAN'
-               OR (an.dispatch_paused = 1 AND an.status IN ('OPEN', 'LEASED', 'NEEDS_REPLAN')))
+               OR (an.dispatch_paused = 1 AND an.status IN ('OPEN', 'LEASED')
+               AND (",
+            crate::repo::rows::visible_node_status!("an", "an.lease_expires_at <= $3"),
+            ") <> 'STAGED'))
     ))
     AND (NOT $6 OR EXISTS (
         SELECT 1 FROM nodes nr
@@ -260,7 +263,7 @@ pub(super) const CATALOG_FILTER_SUMMARIES: &str = concat!(
     LIMIT $10 OFFSET $11
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
-        CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
+        ", crate::repo::rows::visible_node_status!("n", "e.node_id IS NOT NULL"), " AS status
     FROM nodes n
     JOIN matched_tasks mt ON mt.task_id = n.task_id
     LEFT JOIN expired_leases e ON e.node_id = n.node_id
@@ -331,7 +334,10 @@ const CATALOG_PILL_COUNTS: &str = concat!(
     FROM nodes an
     WHERE an.status != 'PRUNED'
       AND (an.status = 'NEEDS_REPLAN'
-           OR (an.dispatch_paused = 1 AND an.status IN ('OPEN', 'LEASED', 'NEEDS_REPLAN')))
+           OR (an.dispatch_paused = 1 AND an.status IN ('OPEN', 'LEASED')
+               AND (",
+    crate::repo::rows::visible_node_status!("an", "an.lease_expires_at <= $2"),
+    ") <> 'STAGED'))
     GROUP BY an.task_id
 ), pending_props AS (
     SELECT DISTINCT rp.task_id
@@ -381,7 +387,7 @@ pub(super) const SUMMARIES_WITHOUT_ACTIVITY: &str = concat!(
     "
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
-        CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
+        ", crate::repo::rows::visible_node_status!("n", "e.node_id IS NOT NULL"), " AS status
     FROM nodes n
     JOIN matched_tasks mt ON mt.task_id = n.task_id
     LEFT JOIN expired_leases e ON e.node_id = n.node_id

@@ -1,5 +1,13 @@
 use super::*;
 
+fn tokens(s: &str) -> Vec<&str> {
+    syntax::tokens(s, true)
+}
+
+fn shape(s: &str) -> Vec<String> {
+    syntax::shape(s, true)
+}
+
 #[test]
 fn rejects_copies_but_preserves_tokens() {
     let parent = "theorem Demo.parent : f x = 3";
@@ -140,4 +148,117 @@ fn allows_conditional_implications_and_unsupplied_premises() {
         [("parent", "residual")].into_iter(),
     )
     .unwrap();
+}
+
+fn residual_check(parent: &str, lemma: &str, residual: &str) -> Result<(), String> {
+    let statements = HashMap::from([("p", parent), ("q", lemma), ("r", residual)]);
+    check_split(
+        "p",
+        &["q", "r"],
+        &statements,
+        [("p", "q"), ("p", "r")].into_iter(),
+    )
+}
+
+#[test]
+fn rejects_named_universal_and_padded_residuals() {
+    for residual in [
+        "(h : Q) → P",
+        "∀ (_ : Q), P",
+        "∀ h : Q, P",
+        "forall (hq : (Q)), (P)",
+        "Q -> P",
+        "True -> (h : Q) → (x = x → P)",
+        "∀ (_ : Q), (h : True) -> ((Q) → P)",
+        "∀ (h : Q) (_ : True), P",
+        "True → P",
+        "x = x → P",
+    ] {
+        let error = residual_check("P", "Q", residual).unwrap_err();
+        assert!(
+            error.starts_with("REFLECTOR_RESIDUAL_GOAL:"),
+            "{residual}: {error}"
+        );
+    }
+    let error = residual_check("P → R", "S → T", "(h : S -> T) → P -> R").unwrap_err();
+    assert!(error.starts_with("REFLECTOR_RESIDUAL_GOAL:"));
+}
+
+#[test]
+fn preserves_case_splits_dependencies_and_nontrivial_premises() {
+    for (parent, lemma, residual) in [
+        ("P", "(h : Q) → P", "∀ (_ : ¬ Q), P"),
+        ("P", "Q", "∀ (_ : Q), R → P"),
+        ("P", "Q", "Q → (x = y) → P"),
+        ("P", "Q", "Q → (x ≠ x) → P"),
+        ("P", "Q", "(h : Q) → R h → P"),
+        ("P h", "Q", "∀ (h : Q), P h"),
+        ("P", "Q", "(0 : Q) → P"),
+        ("P", "Q", "∀ x, Q → P"),
+        ("P", "Q", "∃ x, Q → P"),
+        ("P", "Q", "((h : Q] → P"),
+        ("P", "s = \"->\"", "(h : s = \"→\") → P"),
+        ("P", "«->»", "«→» → P"),
+    ] {
+        residual_check(parent, lemma, residual).unwrap_or_else(|e| panic!("{residual}: {e}"));
+    }
+}
+
+#[test]
+fn nested_implications_do_not_require_recursive_descent() {
+    let padded = format!("{}Q -> P{}", "True → (".repeat(4096), ")".repeat(4096));
+    let error = residual_check("P", "Q", &padded).unwrap_err();
+    assert!(error.starts_with("REFLECTOR_RESIDUAL_GOAL:"));
+}
+
+#[test]
+fn legacy_keeps_copy_shape_and_supplied_residual_guards() {
+    let statements = HashMap::from([
+        ("a", "P x"),
+        ("b", "P y"),
+        ("c", "P z"),
+        ("d", "P w"),
+        ("copy", "P x"),
+        ("empty", "True"),
+        ("q", "Q"),
+        ("r", "R"),
+        ("residual", "Q → (R → P x)"),
+    ]);
+    let links = [("a", "b"), ("b", "c"), ("c", "d")];
+    for (ids, code) in [
+        (&["copy"][..], "REFLECTOR_PARENT_COPY:"),
+        (&["empty"][..], "REFLECTOR_EMPTY_GOAL:"),
+        (&["b"][..], "REFLECTOR_SHAPE_LIMIT:"),
+        (&["missing"][..], "REFLECTOR_MISSING_NODE:"),
+        (&["q", "r", "residual"][..], "REFLECTOR_RESIDUAL_GOAL:"),
+    ] {
+        let error = check_split_legacy("a", ids, &statements, links.into_iter()).unwrap_err();
+        assert!(error.starts_with(code), "{error}");
+        if ids.len() == 3 {
+            assert!(error.contains("premise(s) [Q; R]"));
+        }
+    }
+    check_split_legacy("a", &["q", "residual"], &statements, links.into_iter()).unwrap();
+}
+
+#[test]
+fn legacy_does_not_apply_new_residual_forms_or_normalize_arrows() {
+    for (parent, child) in [
+        ("P", "Q -> P"),
+        ("P", "True → P"),
+        ("P", "Q → x = x → P"),
+        ("P", "(h : Q) → P"),
+        ("P", "∀ (h : Q), P"),
+        ("P → R", "Q → P → R"),
+        ("P → R", "P -> R"),
+    ] {
+        let statements = HashMap::from([("p", parent), ("q", "Q"), ("r", child)]);
+        let links = [("p", "q"), ("p", "r")];
+        check_split_legacy("p", &["q", "r"], &statements, links.into_iter())
+            .unwrap_or_else(|error| panic!("{child}: {error}"));
+        assert!(
+            check_split("p", &["q", "r"], &statements, links.into_iter()).is_err(),
+            "{child}"
+        );
+    }
 }

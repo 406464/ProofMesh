@@ -161,6 +161,16 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         if !FAILURE_CLASSES.contains(&failure_class) {
             return Err(DomainError::BadRequest("invalid failure_class".into()).into());
         }
+        // A caller-supplied agent prefix must never create a community vote.
+        if failure_class == "TAUTOLOGICAL_SPLIT"
+            && session
+                .auth
+                .member_id
+                .as_deref()
+                .is_none_or(|m| m.trim().is_empty())
+        {
+            return Err(DomainError::Forbidden("named_member_required".into()).into());
+        }
         let lease_epoch = optional_i32(args, "lease_epoch")?;
         let expected_version = optional_i32(args, "version")?;
         let release = args.get("release").and_then(Value::as_bool).unwrap_or(true);

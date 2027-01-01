@@ -233,18 +233,18 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
             )
             .await?
             {
-                repo.enqueue_points_claim(
-                    &mut sp,
-                    if outcome.status == "VERIFIED" {
-                        "PROOF_SOLVED"
-                    } else {
-                        "DECOMP_ACCEPTED"
-                    },
-                    &settled.node_id,
-                    &settled.member_id,
-                    settled_at,
-                )
-                .await?;
+                // The decomposition path handles its own points, including
+                // deferred first proofs. Fully inlined jobs are leaf proofs.
+                if outcome.status == "VERIFIED" {
+                    repo.enqueue_points_claim(
+                        &mut sp,
+                        "PROOF_SOLVED",
+                        &settled.node_id,
+                        &settled.member_id,
+                        settled_at,
+                    )
+                    .await?;
+                }
                 record_external_verification_run(&mut sp, &settled, &result_json, settled_at)
                     .await?;
                 sp.commit().await?;

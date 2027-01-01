@@ -36,7 +36,7 @@ async fn auto_close_through_mcp_and_lean() {
             "root",
             json!({
                 "mode":"skeleton", "keep_hole":"h",
-                "skeleton_proof":"by\n  have h : (4 = 2 + 2) ∧ True := by sorry\n  exact h.1.symm"
+                "skeleton_proof":"by\n  have h : (4 = 2 + 2) ∧ True := by sorry\n  have k : 3 = 3 := by sorry\n  exact h.1.symm"
             }),
             "VERIFIED",
             0,

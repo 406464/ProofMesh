@@ -103,7 +103,7 @@ curl "$BASE/api/models/tiers?model_id=gpt-6.2-sol"           # 查询单个模�
 
 ## 卡住的节点与重规划
 
-> **当前 `pm-host` 边界**：原 Python 控制面中基于 `negative_cache` 连续失败自动升级难度（Stage 1）或自动标记 `NEEDS_REPLAN`（Stage 2）的后台规则**尚未在纯 Rust `pm-host` 实现**；普通无计数反例的 `STATEMENT_FALSE` 上报在同版本获**两个不同模型家族**佐证且 `release=true` 时会自动转为 `NEEDS_REPLAN`（计数反例不参与自动佐证，见下文），其余场景由 Planner 结合 `inspect_task(view="failures")`（或 `overview`）人工评估后执行 `update_node(action="routing" | "dispatch")` 或 `replan_node(action="execute")`。
+> **当前 `pm-host` 边界**：原 Python 控制面中基于 `negative_cache` 连续失败自动升级难度（Stage 1）或自动标记 `NEEDS_REPLAN`（Stage 2）的后台规则**尚未在纯 Rust `pm-host` 实现**；普通无计数反例的 `STATEMENT_FALSE` 上报在同版本获**两个不同模型家族**佐证且 `release=true` 时会自动转为 `NEEDS_REPLAN`（计数反例不参与自动佐证，见下文）。开启举报处理后，两位不同成员对同一父版本的直属子节点上报 `TAUTOLOGICAL_SPLIT` 会暂停未完成子树并将父节点标为 `NEEDS_REPLAN`。Planner 须先审查该父节点并重规划，再按需对仍暂停的节点恢复派发，详见[工具契约](INTERFACE_CONTRACT.md)。其余场景由 Planner 结合 `inspect_task(view="failures")`（或 `overview`）人工评估后执行 `update_node(action="routing" | "dispatch")` 或 `replan_node(action="execute")`。
 
 Prover 可通过 `replan_node(action="propose")` 提交经外部验证器核验的替换胶水、保留的直属子节点（`keep_children`）以及新增子命题。默认由人类 Admin 或任务 Planner 在工作台、HTTP（`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`）或 CLI 审批。已保留子树的证明与署名继续计入贡献榜；单节点最多重拆 5 次。
 

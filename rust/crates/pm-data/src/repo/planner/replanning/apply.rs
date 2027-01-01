@@ -204,7 +204,8 @@ pub(crate) async fn apply_replan_decomposition(
     let plan = children::validate(&mut tx, req, &locked, deduped_children).await?;
     let pruned_actual = writes::prune(&mut tx, req, &plan).await?;
     let created_children = writes::insert_children(&mut tx, req, &locked.target, &plan).await?;
-    let new_version = writes::update_target(&mut tx, req, target_version).await?;
+    let new_version =
+        writes::update_target(&mut tx, req, target_version, actor.member_id.as_deref()).await?;
     writes::settle_proposals(&mut tx, req, &plan.cleanup_scope).await?;
 
     let budget = plan.budget;

@@ -19,6 +19,8 @@ mod points_quotes;
 mod projects;
 pub use points_outbox::{PendingPointsClaim, PointsRepository};
 mod rows;
+mod split_switches;
+use split_switches::split_switches;
 mod task_tree;
 mod tasks;
 mod telemetry;
@@ -33,6 +35,7 @@ pub use formal_compute::{FormalComputeRepository, FORMAL_RECEIPT_MISMATCH};
 /// Service policy evaluated against the locked node's task receipts for C/U claims.
 pub type SkeletonEligibility<'a> = dyn Fn(&SkeletonHoleReceipt) -> bool + Send + Sync + 'a;
 
+pub(crate) use nodes::first_proof_settle;
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;

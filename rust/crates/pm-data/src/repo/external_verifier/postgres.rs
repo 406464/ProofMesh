@@ -13,6 +13,16 @@ use serde_json::Value;
 
 #[async_trait]
 impl ExternalVerifierRepository for PgRepositories {
+    async fn preflight_first_proof(
+        &self,
+        req: &CommitDecompositionRequest,
+    ) -> Result<bool, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let required = crate::repo::nodes::first_proof::check(&mut tx, req, "admission").await?;
+        tx.commit().await?;
+        Ok(required.is_some())
+    }
+
     async fn load_leaf_verification_context(
         &self,
         node_id: &str,
@@ -26,6 +36,18 @@ impl ExternalVerifierRepository for PgRepositories {
         shared_child_ids: &[String],
     ) -> Result<Option<DecompositionVerificationContext>, DataError> {
         helpers::load_decomposition_verification_context(self, node_id, shared_child_ids).await
+    }
+
+    async fn preflight_split(
+        &self,
+        task_id: &str,
+        req: &CommitDecompositionRequest,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        crate::repo::nodes::validate_split(&mut tx, task_id, req, &req.shared_child_ids, true, 0)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn preflight_replan(&self, req: &ReplanPreflightRequest) -> Result<(), DataError> {

@@ -83,6 +83,7 @@ impl TaskTreeQuery {
                         value.as_str(),
                         "ALL"
                             | "OPEN"
+                            | "STAGED"
                             | "LEASED"
                             | "VERIFYING"
                             | "DECOMPOSED"
@@ -107,6 +108,14 @@ impl TaskTreeQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_is_a_task_wide_tree_filter() {
+        let status = ("status".into(), "STAGED".into());
+        let query = TaskTreeQuery::nodes(std::slice::from_ref(&status)).unwrap();
+        assert!(matches!(query, TaskTreeQuery::Nodes(p) if p.status == "STAGED"));
+        assert!(TaskTreeQuery::nodes(&[status, ("parent_node_id".into(), "p".into())]).is_err());
+    }
 
     #[test]
     fn rejects_ambiguous_or_unbounded_tree_requests() {

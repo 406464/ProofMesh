@@ -19,6 +19,9 @@ fn initialize_scopes_planner_advice_and_keeps_the_shared_split_check() {
         };
         let prompt = reply["result"]["instructions"].as_str().unwrap();
         assert!(prompt.contains("Reflector self-check"));
+        for field in ["keep_hole", "keep_child_id", "STAGED", "non-chore"] {
+            assert!(prompt.contains(field), "missing {field} for {role}");
+        }
         assert_eq!(prompt.contains(catalog::PLANNER_REFLECTOR), planner);
         let replan = tool_schema::definition("replan_node", &session);
         assert_eq!(

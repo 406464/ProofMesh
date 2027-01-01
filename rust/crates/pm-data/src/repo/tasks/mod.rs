@@ -460,10 +460,11 @@ WITH open_or_expired AS (
     SELECT task_id, node_id, version
     FROM nodes
     WHERE task_id = ANY($1::text[]) AND status = 'OPEN'
+      AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id)
     UNION ALL
     SELECT task_id, node_id, version
     FROM nodes
-    WHERE task_id = ANY($1::text[]) AND status = 'LEASED' AND lease_expires_at <= $2
+    WHERE task_id = ANY($1::text[]) AND status = 'LEASED' AND lease_expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id)
 )
 SELECT n.task_id, n.node_id, c.failure_class, count(*) AS count, max(c.id) AS latest_id
 FROM open_or_expired n
@@ -475,7 +476,7 @@ ORDER BY n.task_id, n.node_id COLLATE \"C\", c.failure_class COLLATE \"C\"";
 // Keep the shared row shape without transferring large statements for the batch.
 // Precompute shared_parents once (hitting nodes_active_summary) instead of a
 // per-row correlated EXISTS subquery; stays valid inside FROM ({NODES}) n.
-const NODES: &str = "
+const NODES: &str = concat!("
 WITH shared_parents AS (
     SELECT DISTINCT e.task_id, e.parent_id
     FROM node_edges e
@@ -484,11 +485,11 @@ WITH shared_parents AS (
 )
 SELECT n.task_id, n.node_id, n.parent_node_id, CASE WHEN $3 THEN n.statement ELSE '' END AS statement,
     n.imports, n.depends_on, n.version,
-    CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN' ELSE n.status END AS status, n.dispatch_paused,
+    ", crate::repo::rows::visible_node_status!("n", "n.lease_expires_at <= $1"), " AS status, n.dispatch_paused,
     n.difficulty, n.min_tier, n.preferred_tier, n.claimed_by, n.model_id, n.model_family, n.harness,
     n.lease_expires_at, n.lease_epoch, n.seq,
     (sp.parent_id IS NOT NULL) AS has_active_shared_children
 FROM nodes n
 LEFT JOIN shared_parents sp ON sp.task_id = n.task_id AND sp.parent_id = n.node_id
 WHERE n.task_id = ANY($2::text[])
-ORDER BY n.task_id, n.seq";
+ORDER BY n.task_id, n.seq");

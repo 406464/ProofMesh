@@ -29,6 +29,8 @@ mod contributions;
 mod external_job_storage;
 #[path = "pg_queue_integration/external_verifier_retention.rs"]
 mod external_verifier_retention;
+#[path = "pg_queue_integration/first_proof.rs"]
+mod first_proof;
 #[path = "pg_queue_integration/lease_extension.rs"]
 mod lease_extension;
 #[path = "pg_queue_integration/lock_order.rs"]

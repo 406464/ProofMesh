@@ -33,6 +33,8 @@
 mod child_ids;
 mod claim;
 mod decomposition;
+pub(super) mod first_proof;
+pub(crate) mod first_proof_settle;
 pub(super) mod member_quota;
 mod overview;
 mod postgres;
@@ -47,6 +49,7 @@ pub(super) use child_ids::lock_new_child_ids;
 pub(super) use decomposition::{
     effective_child_routing, execute_commit_decomposition_in_tx, has_single_unresolved_new_child,
 };
+pub(crate) use decomposition::{split_policy, validate_split};
 pub use prover_rpc::McpProverRepository;
 use receipts::{
     capped_expiry, current_schedule_policy, decode_claimed_lease, decode_json_vec,
