@@ -1,6 +1,7 @@
 //! Poll trusted MCP jobs and settle draft, proof, and decomposition results.
 
 use super::*;
+use crate::verifier::client::is_confirmed_unsent;
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     pub(super) async fn reconcile_trusted_mcp_job(
@@ -29,6 +30,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             if job.operation == "submit_proof" {
                 return self.reconcile_unconfirmed_proof(job, now).await;
             }
+            if job.operation == "verify_draft" {
+                return self.reconcile_unconfirmed_draft(job, now).await;
+            }
             return self
                 .complete_permanent_mcp_fault(
                     job,
@@ -51,10 +55,16 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
         // A missing status is not a negative receipt. In particular, do not
         // delete a staged same-host plan while a worker can still pick it up.
+        let unacknowledged = job.verifier_request_id.starts_with("pending-");
         let mut metrics = pm_domain::VerificationMetrics::default();
         let status = self
             .api
-            .observe_trusted_status(&request, job.operation == "submit_proof" || is_refutation)
+            .observe_trusted_status(
+                &request,
+                unacknowledged
+                    || matches!(job.operation.as_str(), "submit_proof" | "verify_draft")
+                    || is_refutation,
+            )
             .await
             .map(|(status, observed)| {
                 metrics = observed;
@@ -74,7 +84,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .await;
         }
         // Recover a lost enqueue acknowledgement before settling the result.
-        if status.is_ok() && job.verifier_request_id.starts_with("pending-") {
+        if status.is_ok() && unacknowledged {
             self.repo
                 .attach_external_job_request(
                     &job.job_id,
@@ -86,6 +96,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .map_err(DataError::into_domain)?;
         }
         match status {
+            Err(DomainError::NotFound(_))
+                if unacknowledged && is_decomposition_operation(&job.operation) =>
+            {
+                self.repo
+                    .touch_external_job(&job.job_id, now)
+                    .await
+                    .map_err(DataError::into_domain)?;
+                Ok(job.to_public())
+            }
             Ok(TrustedJobStatus::Pending { state }) => {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
                 let mut public = job.to_public();
@@ -456,6 +475,45 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .map_err(DataError::into_domain)?
                     .unwrap_or(job);
                 Ok(updated.to_public())
+            }
+            Err(err)
+                if unacknowledged
+                    && is_decomposition_operation(&job.operation)
+                    && is_confirmed_unsent(&err) =>
+            {
+                // The fallback may have replaced the inline request while
+                // probing. Fence this response by the exact envelope.
+                self.complete_permanent_mcp_fault(job, "decomposition request was not sent", now)
+                    .await
+            }
+            Err(err)
+                if unacknowledged
+                    && matches!(job.operation.as_str(), "verify_draft" | "submit_proof")
+                    && is_confirmed_unsent(&err) =>
+            {
+                // A persisted, request-bound pre-send rejection can arrive
+                // after a lost enqueue reply. The repository fences ACK races.
+                self.repo
+                    .abort_reserved_external_job(&job.job_id, &job.node_id, job.lease_epoch)
+                    .await
+                    .map_err(DataError::into_domain)?;
+                match self
+                    .repo
+                    .get_external_job(&job.job_id)
+                    .await
+                    .map_err(DataError::into_domain)?
+                {
+                    Some(current) => Ok(current.to_public()),
+                    None => Err(err),
+                }
+            }
+            Err(err) if job.operation == "verify_draft" => {
+                tracing::warn!(job_id = %job.job_id, error = %err, "draft status unconfirmed");
+                self.reconcile_unconfirmed_draft(
+                    job,
+                    now + reconcile_started.elapsed().as_secs_f64(),
+                )
+                .await
             }
             Err(err)
                 if job.operation == "submit_proof"

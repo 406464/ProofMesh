@@ -34,6 +34,20 @@ pub(super) fn corrupt_payload_fault(job: &ExternalVerificationJobRecord, message
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    /// Missing status can mean a delayed write or lost in-memory PMV state.
+    /// A retryable terminal fault would allow an implicit resubmission.
+    pub(super) async fn reconcile_unconfirmed_draft(
+        &self,
+        job: ExternalVerificationJobRecord,
+        now: f64,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        self.repo
+            .touch_external_job(&job.job_id, now)
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(job.to_public())
+    }
+
     /// A 404, transport failure or invalid receipt cannot win a race against
     /// a valid proof. A missing refutation also needs a durable window,
     /// but only a formal proof owns the node's verification lock.

@@ -437,3 +437,55 @@ async fn decomposition_rejects_oversized_encoded_body_before_reservation() {
     assert!(repo.0.lock().unwrap().jobs.is_empty());
     assert!(api.trusted_enqueues.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn confirmed_unsent_decomposition_releases_reservation_but_a_404_does_not() {
+    let unsent = DomainError::ServiceUnavailable(crate::verifier::client::UNSENT_UPSTREAM.into());
+    let timeout = DomainError::ServiceUnavailable("timeout".into());
+    let missing = DomainError::NotFound("still writing".into());
+    for (send, probe) in [
+        (unsent.clone(), missing.clone()),
+        (timeout.clone(), unsent.clone()),
+        (timeout.clone(), missing),
+    ] {
+        let repo = MemRepo::default();
+        repo.0.lock().unwrap().leaf = Some(sample_leaf());
+        let retained = matches!(probe, DomainError::NotFound(_)) && send == timeout;
+        let bridge = ExternalVerifierBridge::new(
+            repo.clone(),
+            Arc::new(race_tests::FailingApi {
+                enqueue_err: send,
+                poll_res: Err(probe),
+            }),
+        )
+        .with_glue_inline_wait(Duration::ZERO);
+        let input = sample_decomp_input("submit_refinement", Some("not-sent"), &"a".repeat(64));
+        assert!(matches!(
+            bridge.dispatch_mcp_decomposition(input).await,
+            Err(DomainError::ServiceUnavailable(_))
+        ));
+        if retained {
+            let id = repo.0.lock().unwrap().jobs.keys().next().unwrap().clone();
+            assert!(
+                bridge
+                    .poll_mcp_job(&id, 150.)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pending
+            );
+            let restarted = ExternalVerifierBridge::new(
+                repo.clone(),
+                Arc::new(race_tests::FailingApi {
+                    enqueue_err: timeout.clone(),
+                    poll_res: Err(unsent.clone()),
+                }),
+            );
+            assert_eq!(restarted.reconcile_pending_mcp_jobs(151.).await, 1);
+        }
+        let state = repo.0.lock().unwrap();
+        assert_eq!(state.aborted_jobs.len() + state.jobs.len(), 1);
+        assert!(state.jobs.values().all(|j| j.is_retryable_failure()));
+        assert!(state.committed_decomps.is_empty());
+    }
+}

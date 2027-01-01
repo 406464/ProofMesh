@@ -82,7 +82,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         .await
                         .map_err(DataError::into_domain)?;
                     self.import_metrics.record(ImportPath::Replan, profile);
-                    self.api.enqueue_trusted_lean(payload).await?;
+                    self.api.enqueue_resumable_primary_lean(payload).await?;
                     return match self
                         .api
                         .observe_trusted_status(&payload.request, false)
