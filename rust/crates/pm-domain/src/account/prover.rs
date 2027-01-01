@@ -43,8 +43,30 @@ pub struct ProverLeaseEntry {
     pub node_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemberWork {
+    pub task_ref: String,
+    pub node_ref: String,
+    /// None means the member's default identity, not a distinct device.
+    pub agent_ref: Option<String>,
+    pub claim_token_id: Option<String>,
+    pub phase: WorkPhase,
+    pub quota_occupied: bool,
+    pub expires_at: Option<f64>,
+    pub last_activity_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkPhase {
+    Solving,
+    Verifying,
+    Verified,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProverSnapshotRaw {
+    pub work: Vec<MemberWork>,
     pub instances: Vec<ProverInstanceRow>,
     pub active_leases: Vec<ProverLeaseEntry>,
     pub verifying: Vec<ProverVerificationEntry>,
@@ -67,6 +89,10 @@ pub struct ProverAgentView {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProverInstancesSnapshot {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pat_pings: std::collections::BTreeMap<String, f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<Vec<MemberWork>>,
     pub desired_count: usize,
     pub max_instances: i32,
     pub lease_limit: i64,

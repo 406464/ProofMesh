@@ -51,6 +51,10 @@ Rust Host 原生提供 `GET /api/health` 的身份、角色、版本与策略声
 
 `/api/me/agents` 快照保留 `agents`、`lease_limit` 和 `active_leases`。新增 `solving_count`（解题中）、`verifying_count`（含待确认和已提前归还）、`remaining_leases=max(0, lease_limit-active_leases)` 和 `verifying[]`（每项含 `node_id`、`claimed_by`、`quota_occupied`）。`active_leases` 等于解题数加仍占名额的验证数。已归还的作业只列在验证列表，实例的 `node_id` 可为空或指向新任务。工作台和节点查询用 `status="VERIFYING"` 表示受保护且暂不可领取，勿按原到期时间推算可领取性。详见 §3.2.3。
 
+登录成员请求 `GET /api/me/agents?activity=1` 时，Host 在同一份只读快照中附加 `work[]`。每项含成员范围内脱敏的 `task_ref`、`node_ref`、`agent_ref`（null 表示默认成员身份）、`phase`（solving / verifying / verified）、`quota_occupied`、`expires_at`（只有解题租约有值）、`last_activity_at`（通过时取结束时间）和 `claim_token_id`。后者仅用于与本人的 `/api/me/tokens` 行键关联，表示认领来源，不能据此认定后续操作使用同一 PAT。旧租约、非 PAT 认领及拆解保留的子节点可为空。verified 取最近一小时按节点去重的通过记录，不占名额。旧 Host 缺少 work 时不能推断没有任务。
+
+可选 `pat_pings` 为本成员的 PAT 行键到最近一次 MCP ping 服务端时间（Unix 秒）的映射，仅在内存 TTL 内返回。该请求必须带 RPC id。心跳不绑定具体 Agent，不更新租约。Host 重启或未观察到心跳时不能据此判定离线。活动响应禁用缓存。
+
 ### 2.3 管理与 Planner 控制（admin / planner）
 - `/api/admin/`（`AdminControl` 组，需 admin）：
   - `GET /api/admin/overview`、`GET/POST /api/admin/settings`、`GET /api/admin/tokens`、`POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`

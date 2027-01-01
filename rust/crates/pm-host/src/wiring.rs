@@ -420,7 +420,11 @@ where
         now: f64,
     ) -> Result<ProverInstancesSnapshot, DomainError> {
         let member = require_member_id(auth)?;
-        self.provers.snapshot(member, activity, now).await
+        let mut snapshot = self.provers.snapshot(member, activity, now).await?;
+        if activity {
+            snapshot.pat_pings = self.registry.live.pat_pings(member, now);
+        }
+        Ok(snapshot)
     }
 
     async fn prover_configure(

@@ -323,7 +323,7 @@ fn member_auth(member: &str, role: &str) -> AuthContext {
         trusted_verifier: false,
         instance_enabled: None,
         agent_id: None,
-        via_pat: false,
+        pat_id: None,
     }
 }
 
@@ -335,7 +335,7 @@ fn host_token_auth() -> AuthContext {
         trusted_verifier: true,
         instance_enabled: None,
         agent_id: None,
-        via_pat: false,
+        pat_id: None,
     }
 }
 
