@@ -178,7 +178,7 @@ fn caddy_http2_early_response_with_timeouts_does_not_panic() {
     fs::write(
         &caddyfile,
         format!(
-            "{{\n    admin off\n    auto_https off\n    servers :{} {{\n        timeouts {{\n            read_header 10s\n            read_body 3s\n            idle 10s\n        }}\n    }}\n}}\nhttps://localhost:{} {{\n    tls {} {}\n    reverse_proxy {}\n}}\n",
+            "{{\n    admin off\n    auto_https off\n    servers 127.0.0.1:{} {{\n        timeouts {{\n            read_header 10s\n            read_body 3s\n            idle 10s\n        }}\n    }}\n}}\nhttps://localhost:{} {{\n    bind 127.0.0.1\n    tls {} {}\n    reverse_proxy {}\n}}\n",
             proxy_addr.port(),
             proxy_addr.port(),
             certificate.display(),
@@ -187,15 +187,20 @@ fn caddy_http2_early_response_with_timeouts_does_not_panic() {
         ),
     )
     .unwrap();
-    let mut caddy_process = caddy()
-        .args(["run", "--adapter", "caddyfile", "--config"])
-        .arg(&caddyfile)
-        .env("XDG_CONFIG_HOME", dir.path().join("config"))
-        .env("XDG_DATA_HOME", dir.path().join("data"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    // Dropping a bare Child neither stops nor reaps the proxy. Own it before
+    // the first health assertion so a failing probe also releases TCP and UDP.
+    let mut server = CaddyServer(
+        caddy()
+            .args(["run", "--adapter", "caddyfile", "--config"])
+            .arg(&caddyfile)
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_DATA_HOME", dir.path().join("data"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let caddy_process = &mut server.0;
     let caddy_pid = caddy_process.id();
     let base_url = format!("https://localhost:{}", proxy_addr.port());
     wait_for_health(&format!("{base_url}/health"), "--http2", "2");

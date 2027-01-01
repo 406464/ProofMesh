@@ -125,7 +125,7 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
             .router
             .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(runtime.background.drain_on(shutdown_signal()))
     .await;
     runtime.background.shutdown().await;
     #[cfg(unix)]

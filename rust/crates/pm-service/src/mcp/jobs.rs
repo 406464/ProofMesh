@@ -1,5 +1,8 @@
+mod refutation;
+
 use super::*;
 use pm_domain::{SubmissionExternalJobSnapshot, SubmissionReceiptKey};
+use sha2::{Digest, Sha256};
 
 pub(super) fn job_readable(
     session: &McpSession,
@@ -214,12 +217,15 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord, now: f
             let error_code = if ok {
                 Value::Null
             } else {
-                // Replan stores more specific Host/queue failures than the
-                // legacy execution classes can express. Keep old rows readable.
+                // Preserve specific Host failures that the legacy execution
+                // class mapping would otherwise misreport as a compile error.
                 let code = map
                     .get("error_code")
                     .and_then(Value::as_str)
-                    .filter(|_| pm_domain::is_replan_verification_job(&job.operation))
+                    .filter(|code| {
+                        pm_domain::is_replan_verification_job(&job.operation)
+                            || (job.operation == "verify_refutation" && *code == "CORRUPT_PAYLOAD")
+                    })
                     .unwrap_or_else(|| {
                         crate::verifier::verification_error_code(
                             map.get("execution_class").and_then(Value::as_str),
@@ -260,6 +266,7 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord, now: f
             map.insert("peak_rss_mb".into(), peak_rss);
             map.insert("resource_limits".into(), resource_limits);
         }
+        project_probe_timeout(&job.operation, &job.status, job.pending, map);
     }
     let phase = if job.pending {
         match job.remote_state.as_deref() {
@@ -297,11 +304,12 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord, now: f
 }
 
 /// Delivery operation shared by HTTP (`POST /api/verification-jobs`) and MCP
-/// (`submit_proof` / `verify_draft`) (#876).
+/// (`submit_proof` with final, draft or refutation mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofDeliveryOperation {
     SubmitProof,
     VerifyDraft,
+    VerifyRefutation,
 }
 
 impl ProofDeliveryOperation {
@@ -309,6 +317,7 @@ impl ProofDeliveryOperation {
         match self {
             Self::SubmitProof => "submit_proof",
             Self::VerifyDraft => "verify_draft",
+            Self::VerifyRefutation => "verify_refutation",
         }
     }
 
@@ -316,8 +325,9 @@ impl ProofDeliveryOperation {
         match raw {
             "submit_proof" => Ok(Self::SubmitProof),
             "verify_draft" => Ok(Self::VerifyDraft),
+            "verify_refutation" => Ok(Self::VerifyRefutation),
             _ => Err(DomainError::BadRequest(
-                "operation must be verify_draft or submit_proof".into(),
+                "operation must be verify_draft, verify_refutation or submit_proof".into(),
             )),
         }
     }
@@ -333,6 +343,8 @@ pub struct ProofDeliveryCommand {
     pub proof_body: String,
     pub helpers: String,
     pub imports: Option<Vec<String>>,
+    pub verifier_channel: pm_domain::VerifierChannel,
+    pub modules: Option<Vec<pm_domain::PmevRawModuleInput>>,
     pub auto_narrow_init: bool,
     pub agent_id: Option<String>,
     pub lease_epoch: Option<i32>,
@@ -349,8 +361,57 @@ pub(super) fn decode_proof_delivery_command(
     operation: ProofDeliveryOperation,
     args: &Value,
 ) -> Result<ProofDeliveryCommand, NativeToolError> {
+    if operation == ProofDeliveryOperation::VerifyRefutation {
+        refutation::check_arguments(args)?;
+    }
     let node_id = required_str(args, "node_id")?.to_string();
-    let proof_body = required_str(args, "proof_body")?.to_string();
+    let has_modules_field = args.get("modules").is_some_and(|v| !v.is_null());
+    if has_modules_field && operation != ProofDeliveryOperation::VerifyDraft {
+        return Err(DomainError::BadRequest("multi-file modules are draft-only".into()).into());
+    }
+    let raw_channel = match args.get("verifier_channel") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()),
+        Some(_) => {
+            return Err(DomainError::BadRequest("verifier_channel must be a string".into()).into());
+        }
+    };
+    let verifier_channel =
+        pm_domain::VerifierChannel::parse_optional(raw_channel, has_modules_field)?;
+    let modules = if has_modules_field {
+        let arr = args
+            .get("modules")
+            .and_then(Value::as_array)
+            .ok_or_else(|| DomainError::BadRequest("modules must be an array".into()))?;
+        if arr.is_empty() || arr.len() > pm_domain::MAX_PMEV_DAG_MODULES {
+            return Err(DomainError::BadRequest(format!(
+                "modules must contain between 1 and {} entries",
+                pm_domain::MAX_PMEV_DAG_MODULES
+            ))
+            .into());
+        }
+        let mut parsed_modules = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let parsed: pm_domain::PmevRawModuleInput = serde_json::from_value(item.clone())
+                .map_err(|err| {
+                    DomainError::BadRequest(format!("invalid modules[{idx}] entry: {err}"))
+                })?;
+            parsed_modules.push(parsed);
+        }
+        Some(parsed_modules)
+    } else {
+        None
+    };
+
+    let proof_body = if modules.is_some() {
+        match args.get("proof_body") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err((-32602, "proof_body must be a string".into()).into()),
+        }
+    } else {
+        required_str(args, "proof_body")?.to_string()
+    };
     let helpers = optional_str(args, "helpers").unwrap_or("").to_string();
     let imports = if args.get("imports").is_some_and(|v| !v.is_null()) {
         Some(optional_str_list(args, "imports")?)
@@ -358,9 +419,13 @@ pub(super) fn decode_proof_delivery_command(
         None
     };
     let auto_narrow_init = optional_bool(args, "auto_narrow_init")?.unwrap_or(false);
-    if auto_narrow_init && (operation != ProofDeliveryOperation::VerifyDraft || imports.is_some()) {
+    if auto_narrow_init
+        && (operation != ProofDeliveryOperation::VerifyDraft
+            || imports.is_some()
+            || modules.is_some())
+    {
         return Err(DomainError::BadRequest(
-            "auto_narrow_init requires a draft with imports omitted".into(),
+            "auto_narrow_init requires a single-file draft with imports omitted".into(),
         )
         .into());
     }
@@ -381,6 +446,8 @@ pub(super) fn decode_proof_delivery_command(
         proof_body,
         helpers,
         imports,
+        verifier_channel,
+        modules,
         auto_narrow_init,
         agent_id,
         lease_epoch,
@@ -459,6 +526,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "output_tokens",
             "imports",
             "auto_narrow_init",
+            "verifier_channel",
+            "modules",
         ];
         if obj.keys().any(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
             return Err(DomainError::BadRequest(
@@ -490,7 +559,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 "verifier role restricted to worker endpoints".into(),
             ));
         }
-        self.read_verification_job(session, job_id, clock)
+        self.read_verification_job(session, job_id, clock, false)
             .await
             .map_err(native_error_to_domain)
     }
@@ -502,6 +571,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         job_id: &str,
         clock: DispatchClock,
+        include_refutation_source: bool,
     ) -> Result<Value, NativeToolError> {
         // Authorize against the stored DB row FIRST before triggering any
         // outbound external verifier poll or state settlement.
@@ -512,6 +582,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
         authorize_verification_job(session, &stored)?;
+        if include_refutation_source {
+            return self.read_refutation_evidence(&stored, clock.now()).await;
+        }
         let job = if stored.pending {
             if let Some(verifier) = &self.config.external_verifier {
                 verifier
@@ -645,8 +718,22 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         cmd: ProofDeliveryCommand,
         clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
-        check_scoped_fragment(&cmd.proof_body, "proof_body", false)?;
-        check_scoped_fragment(&cmd.helpers, "helpers", true)?;
+        if cmd.modules.is_none() {
+            match cmd.verifier_channel {
+                pm_domain::VerifierChannel::Default => {
+                    check_scoped_fragment(&cmd.proof_body, "proof_body", false)?;
+                    check_scoped_fragment(&cmd.helpers, "helpers", true)?;
+                }
+                pm_domain::VerifierChannel::Pmev => {
+                    skeleton::check_pmev_single_file_fragment(
+                        &cmd.proof_body,
+                        "proof_body",
+                        false,
+                    )?;
+                    skeleton::check_pmev_single_file_fragment(&cmd.helpers, "helpers", true)?;
+                }
+            }
+        }
         let validated_imports = match cmd.imports {
             Some(ref list) => Some(validate_module_names(list)?),
             None => None,
@@ -657,10 +744,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .member_id
             .clone()
             .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
-        validate_paired_submission(cmd.lease_epoch, cmd.submission_id.as_deref(), false)?;
+        let refutation = cmd.operation == ProofDeliveryOperation::VerifyRefutation;
+        validate_paired_submission(cmd.lease_epoch, cmd.submission_id.as_deref(), refutation)?;
         let explicit_submission = cmd.lease_epoch.is_some();
 
-        if cmd.operation == ProofDeliveryOperation::VerifyDraft
+        if cmd.operation != ProofDeliveryOperation::SubmitProof
             && (cmd.input_tokens.is_some()
                 || cmd.output_tokens.is_some()
                 || cmd.tokens_used.is_some())
@@ -668,23 +756,93 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             return Err(DomainError::BadRequest("token counts require submit_proof".into()).into());
         }
 
-        let mut payload = json!({
-            "proof_body": cmd.proof_body,
-            "helpers": cmd.helpers,
-        });
-        if let Some(ref imports) = validated_imports {
-            payload["imports"] = json!(imports);
-        }
-        if cmd.auto_narrow_init {
-            payload["auto_narrow_init"] = json!(true);
-        }
-        if cmd.operation == ProofDeliveryOperation::SubmitProof {
+        let tokens_triple = if cmd.operation == ProofDeliveryOperation::SubmitProof {
             let (inp, outp, tot) =
                 validate_token_usage(cmd.tokens_used, cmd.input_tokens, cmd.output_tokens)?;
-            payload["tokens"] = json!([inp, outp, tot]);
-        }
+            Some([inp, outp, tot])
+        } else {
+            None
+        };
 
-        let request_digest = submission_payload_digest(&payload);
+        let (payload, request_digest) = if let Some(ref raw_modules) = cmd.modules {
+            let mod_digests: Vec<Value> = raw_modules
+                .iter()
+                .map(|m| {
+                    let meta_bytes = serde_json::to_vec(&(&m.imports, &m.deps, &m.signatures))
+                        .unwrap_or_default();
+                    json!({
+                        "module_name": m.module_name,
+                        "path": m.path,
+                        "role": m.role,
+                        "code_sha256": hex::encode(Sha256::digest(m.code.as_bytes())),
+                        "code_bytes": m.code.len(),
+                        "meta_sha256": hex::encode(Sha256::digest(&meta_bytes)),
+                        "is_root": m.is_root,
+                    })
+                })
+                .collect();
+            let mut compact = json!({
+                "verifier_channel": "pmev",
+                "is_multifile": true,
+                "proof_body_sha256": hex::encode(Sha256::digest(cmd.proof_body.as_bytes())),
+                "helpers_sha256": hex::encode(Sha256::digest(cmd.helpers.as_bytes())),
+                "modules_digest": mod_digests,
+            });
+            if let Some(ref imports) = validated_imports {
+                compact["imports"] = json!(imports);
+            }
+            if let Some(toks) = tokens_triple {
+                compact["tokens"] = json!(toks);
+            }
+            let digest = submission_payload_digest(&compact);
+            (compact, digest)
+        } else if cmd.verifier_channel == pm_domain::VerifierChannel::Pmev {
+            let raw_len = cmd.proof_body.len().saturating_add(cmd.helpers.len());
+            let mut payload = if raw_len > 65_536 {
+                json!({
+                    "verifier_channel": "pmev",
+                    "proof_body_in_zst": true,
+                    "proof_body_sha256": hex::encode(Sha256::digest(cmd.proof_body.as_bytes())),
+                    "proof_body_bytes": cmd.proof_body.len(),
+                    "helpers_sha256": hex::encode(Sha256::digest(cmd.helpers.as_bytes())),
+                    "helpers_bytes": cmd.helpers.len(),
+                })
+            } else {
+                json!({
+                    "verifier_channel": "pmev",
+                    "proof_body": cmd.proof_body,
+                    "helpers": cmd.helpers,
+                })
+            };
+            if let Some(ref imports) = validated_imports {
+                payload["imports"] = json!(imports);
+            }
+            if cmd.auto_narrow_init {
+                payload["auto_narrow_init"] = json!(true);
+            }
+            if let Some(toks) = tokens_triple {
+                payload["tokens"] = json!(toks);
+            }
+            let digest = submission_payload_digest(&payload);
+            (payload, digest)
+        } else {
+            let mut payload = json!({
+                "proof_body": cmd.proof_body,
+                "helpers": cmd.helpers,
+            });
+            if let Some(ref imports) = validated_imports {
+                payload["imports"] = json!(imports);
+            }
+            if cmd.auto_narrow_init {
+                payload["auto_narrow_init"] = json!(true);
+            }
+            if let Some(toks) = tokens_triple {
+                payload["tokens"] = json!(toks);
+            }
+            let digest = submission_payload_digest(&payload);
+            (payload, digest)
+        };
+
         let (job, import_hint) = if let Some(verifier) = &self.config.external_verifier {
             verifier
                 .dispatch_mcp_proof_with_hints(
@@ -694,6 +852,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         proof_body: cmd.proof_body,
                         helpers: cmd.helpers,
                         imports: validated_imports,
+                        verifier_channel: cmd.verifier_channel,
+                        modules: cmd.modules,
                         agent_id,
                         member_id,
                         authenticated_member: session.auth.member_id.clone(),
@@ -710,6 +870,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     cmd.auto_narrow_init,
                 )
                 .await?
+        } else if refutation {
+            return Err(DomainError::ServiceUnavailable(
+                "refutation requires the trusted external Lean verifier".into(),
+            )
+            .into());
         } else {
             let job = self
                 .repo
@@ -750,6 +915,7 @@ const SUBMISSION_STATUS_OPERATIONS: &[&str] = &[
     "submit_skeleton",
     "submit_proof",
     "verify_draft",
+    "verify_refutation",
 ];
 
 fn child_node_ids_from_list(value: &Value) -> Vec<String> {
@@ -764,6 +930,58 @@ fn child_node_ids_from_list(value: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Presentation only. The verifier's probe budget and transport failures share
+/// a settlement class. Neither that class nor elapsed time identifies the cause.
+fn project_probe_timeout(
+    operation: &str,
+    status: &str,
+    pending: bool,
+    result: &mut serde_json::Map<String, Value>,
+) {
+    let field = |name: &str| result.get(name).unwrap_or(&Value::Null);
+    let exact_budget_marker = |value: &Value| {
+        value.as_str().is_some_and(|text| {
+            // At the diagnostic cap a non-whitespace suffix may have been lost.
+            text.chars().count() < 4096 && text.trim() == "probe exceeded its time budget"
+        })
+    };
+    if pending
+        || status != "DONE"
+        || !matches!(operation, "submit_proof" | "verify_draft")
+        || field("ok") != false
+        || field("verified") != false
+        || field("outcome") != "infra_fault"
+        || field("failure_class") != "timeout"
+        || field("compiler_checked") != false
+        || field("execution_class") != "TRANSPORT"
+        || !exact_budget_marker(field("diagnostic"))
+        || result
+            .get("diagnostic_truncated")
+            .is_some_and(|v| v != false)
+        || result.get("verifiable_fact").is_some_and(|v| v != "")
+        || result
+            .get("warning_count")
+            .is_some_and(|v| v.as_u64() != Some(0))
+    {
+        return;
+    }
+    // Older rows echoed the diagnostic as one error. Newer rows may keep
+    // non-compiler diagnostics out of the error list.
+    if let Some(errors) = result.get("errors") {
+        match errors.as_array().map(Vec::as_slice) {
+            Some([]) => {}
+            Some([only]) if exact_budget_marker(only) => {}
+            _ => return,
+        }
+    }
+    result.insert("legacy_error_code".into(), json!("TRANSPORT_TIMEOUT"));
+    result.insert("error_code".into(), json!("VERIFIER_EXECUTION_TIMEOUT"));
+    result.insert(
+        "error".into(),
+        json!("Lean 验证执行超时，尚未判定证明是否正确。"),
+    );
 }
 
 /// Pure evidence mapping for the read-only submission-key lookup (`#870`).
@@ -826,7 +1044,11 @@ pub(super) fn project_submission_status(
                 };
                 ("succeeded", Some(ids), job_result.unwrap_or(Value::Null))
             } else {
-                ("failed", None, job_result.unwrap_or(Value::Null))
+                let mut result = job_result.unwrap_or(Value::Null);
+                if let Some(map) = result.as_object_mut() {
+                    project_probe_timeout(&job.operation, &job.status, job.pending, map);
+                }
+                ("failed", None, result)
             }
         }
         Some(job) if job.verifier_request_id.starts_with("pending-") => {
@@ -845,6 +1067,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         args: &Value,
     ) -> Result<Value, NativeToolError> {
+        if optional_bool(args, "include_refutation_source")?.unwrap_or(false) {
+            return Err(DomainError::BadRequest(
+                "include_refutation_source requires a job_id lookup".into(),
+            )
+            .into());
+        }
         if args.get("job_id").is_some_and(|v| !v.is_null()) {
             return Err(DomainError::BadRequest(
                 "provide either job_id or submission_id lookup, not both".into(),
@@ -854,7 +1082,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let operation = required_str(args, "operation")?;
         if !SUBMISSION_STATUS_OPERATIONS.contains(&operation) {
             return Err(DomainError::BadRequest(
-                "operation must be one of: submit_refinement, submit_skeleton, submit_proof, verify_draft"
+                "operation must be one of: submit_refinement, submit_skeleton, submit_proof, verify_draft, verify_refutation"
                     .into(),
             )
             .into());

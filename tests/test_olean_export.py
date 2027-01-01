@@ -115,12 +115,17 @@ def test_closure_and_determinism(tmp_path, mode, args, want):
         assert result["artifact_layout"] == "single-olean-v1"
         assert [m["module_name"] for m in result["modules"]] == ["Demo." + n for n in want]
         assert len(result["shards"]) == len(want)
+        bindings = {m["rel_path"]: m["shard_asset"] for m in result["modules"]}
+        assert all(m["rel_path"] == m["path"] for m in result["modules"])
         for s in result["shards"]:
             path = tmp_path / dest / s["asset_name"]
             assert path.stat().st_size == s["size_bytes"] <= 512
             assert sha(path.read_bytes()) == s["sha256"]
             with tarfile.open(path) as archive:
-                assert all(m.uid == m.gid == m.mtime == 0 and m.isfile() for m in archive)
+                for m in archive:
+                    assert m.uid == m.gid == m.mtime == 0 and m.isfile()
+                    assert bindings.pop(m.name) == s["asset_name"]
+        assert not bindings
     for f in (tmp_path / "first").iterdir():
         assert f.read_bytes() == (tmp_path / "again" / f.name).read_bytes()
 
@@ -293,3 +298,86 @@ def test_native_export_verify_and_readonly_v2(tmp_path):
     assert before and before == entries()
     assert cached["modules"] == build["modules"]
     assert cached["shards"] == build["shards"]
+
+
+def test_exact_allowlist_file_is_closed_and_publisher_compatible(tmp_path):
+    from scripts import publish_github_oleans as pub
+    from test_publish_oleans import Server
+
+    review = fixture(tmp_path)
+    review["project_id"] = "demo-project"
+    names = tmp_path / "names"
+    names.write_bytes(b"Demo.B\r\nDemo.C\n")
+    result = export(tmp_path, review, "allowlist", "--allowlist-file", names, "--shard-bytes", "3100")
+    assert [m["module_name"] for m in result["modules"]] == ["Demo.A", "Demo.B", "Demo.C", "Demo.Shared"]
+    assert result["project_id"] == "demo-project"
+    assert len(result["shards"]) == 3
+    root = tmp_path / "out"
+    doc, assets = pub.preflight(root, sha((root / INDEX).read_bytes()), approval=tmp_path / "review.json",
+                                approval_pin=sha(canonical(review)), expected_slice="allowlist")
+    assert doc == result and len(assets) == 4
+    server = Server()
+    registration = pub.publish(root, sha((root / INDEX).read_bytes()), "allowlist", policy="project_members",
+                                approval=tmp_path / "review.json", approval_pin=sha(canonical(review)),
+                                expected_slice="allowlist", send=server)
+    assert registration["project_id"] == "demo-project" and server.downloads == [1, 2, 3, 4]
+    assert registration["toolchain"] == result["lean_toolchain"]
+    assert all(registration[k] == result[k] for k in ("env_fingerprint_sha256", "lake_manifest_sha256",
+                                                       "task_id", "merge_version", "module_count", "slice"))
+    assert json.loads(pub.base64.b64decode(server.index)) == registration
+
+
+@pytest.mark.parametrize("names,reason", [
+    (b"", "empty"), (b"Demo.A\nDemo.A", "duplicate"), (b"Demo.A\n\n", "invalid"),
+    (b"Demo", "unknown"), (b"Demo.B\nDemo.Root", "excluded"), (b"Demo.Audit", "excluded"),
+    (b"Demo.B\n../Demo.C", "invalid"), (b"Demo.\xff", "allowlist"),
+])
+def test_allowlist_file_rejects_whole_export(tmp_path, names, reason):
+    review = fixture(tmp_path)
+    path = tmp_path / "names"
+    path.write_bytes(names)
+    export(tmp_path, review, "allowlist", "--allowlist-file", path, fail=reason)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "oversized", "directory"])
+def test_allowlist_file_must_be_regular_and_bounded(tmp_path, kind):
+    review = fixture(tmp_path)
+    path = tmp_path / "names"
+    if kind == "symlink":
+        target = tmp_path / "target"
+        target.write_bytes(b"Demo.A\n")
+        try:
+            path.symlink_to(target)
+        except OSError as error:
+            pytest.skip(f"symlink unavailable: {error}")
+    elif kind == "oversized":
+        with path.open("wb") as file:
+            file.truncate(16 * 1024 * 1024 + 1)
+    else:
+        path.mkdir()
+    export(tmp_path, review, "allowlist", "--allowlist-file", path, fail="regular allowlist")
+
+
+def test_fail_before_reading_cache_for_invalid_project_or_toolchain(tmp_path):
+    review = fixture(tmp_path)
+    review["project_id"] = " "
+    export(tmp_path, review, "base", fail="approval does not match")
+    del review["project_id"]
+    review["lean_toolchain"] = "anonymous/toolchain"
+    (tmp_path / "project/lean-toolchain").write_text(review["lean_toolchain"], encoding="utf-8")
+    export(tmp_path, review, "base", fail="approval does not match")
+
+
+@pytest.mark.parametrize("bad", ["size_bytes", "schema", "olean_sha256", "key", "missing"])
+def test_cache_metadata_must_match_the_artifact(tmp_path, bad):
+    review = fixture(tmp_path)
+    for path in (tmp_path / "cache").rglob("*.meta.json"):
+        meta = json.loads(path.read_bytes())
+        if meta["module_name"] == "Demo.Shared":
+            if bad == "missing":
+                path.unlink()
+            else:
+                meta[bad] = 1 if bad in ("schema", "size_bytes") else sha(b"mismatch")
+                path.write_bytes(canonical(meta))
+            break
+    export(tmp_path, review, "allowlist", "--modules", "Demo.B", fail="cache")

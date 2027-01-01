@@ -39,6 +39,19 @@ impl fmt::Display for GitHubApiError {
 
 impl std::error::Error for GitHubApiError {}
 
+impl GitHubApiError {
+    // Emit only bounded labels. An upstream URL, response body or callback
+    // parameter can contain a short-lived credential.
+    fn report(&self, stage: &'static str) {
+        tracing::warn!(
+            event = "github_login_unavailable",
+            stage,
+            reason = ?self,
+            "GitHub login upstream failed"
+        );
+    }
+}
+
 pub(super) fn validate_next(next: &str) -> Result<(), DomainError> {
     let path = next.split(['?', '#']).next().unwrap_or_default();
     if next.len() > 8192
@@ -293,9 +306,17 @@ impl<R: AccountAdminRepository + AuthRepository> WebFlow for GitHubWebService<R>
             .api
             .identify(&self.secret, &self.callback(), code, &verifier)
             .await
-            .ok()
-            .filter(|p| p.id > 0 && !p.login.is_empty())
-            .ok_or_else(|| DomainError::ServiceUnavailable("GitHub login unavailable".into()))?;
+            .and_then(|p| {
+                if p.id > 0 && !p.login.is_empty() {
+                    Ok(p)
+                } else {
+                    Err(GitHubApiError::InvalidProfile)
+                }
+            })
+            .map_err(|error| {
+                error.report("oauth_callback");
+                DomainError::ServiceUnavailable("GitHub login unavailable".into())
+            })?;
         let token = self
             .account
             .create_web_session_with_registration(

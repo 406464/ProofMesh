@@ -49,7 +49,9 @@ fn stable_shards_with_hard_limit() {
         modules.push(Module {
             module_name: name.into(),
             approval_kind: "L1".into(),
+            rel_path: path.clone(),
             path,
+            shard_asset: String::new(),
             size_bytes: data.len() as u64,
             source_sha256: sha256_hex(b"source"),
             olean_sha256: sha256_hex(data.as_bytes()),
@@ -57,11 +59,20 @@ fn stable_shards_with_hard_limit() {
             cache_key: sha256_hex(name.as_bytes()),
         });
     }
-    let a = pack::write(root, &root.join("first"), &modules, 512).unwrap();
-    let b = pack::write(root, &root.join("second"), &modules, 512).unwrap();
+    let a = pack::write(root, &root.join("first"), &mut modules, 512).unwrap();
+    let b = pack::write(root, &root.join("second"), &mut modules, 512).unwrap();
     assert_eq!(a, b);
     assert_eq!(a.len(), 2);
-    assert!(pack::write(root, &root.join("bad"), &modules, 1).is_err());
+    for (module, shard) in modules.iter().zip(&a) {
+        assert_eq!(module.rel_path, module.path);
+        assert_eq!(module.shard_asset, shard["asset_name"]);
+    }
+    let joined = pack::write(root, &root.join("joined"), &mut modules, 4096).unwrap();
+    assert_eq!(joined.len(), 1);
+    assert!(modules
+        .iter()
+        .all(|m| m.shard_asset == "part-0001.olean.tar.gz"));
+    assert!(pack::write(root, &root.join("bad"), &mut modules, 1).is_err());
     save(root, "A.olean", b"stale").unwrap();
-    assert!(pack::write(root, &root.join("other"), &modules, 512).is_err());
+    assert!(pack::write(root, &root.join("other"), &mut modules, 512).is_err());
 }

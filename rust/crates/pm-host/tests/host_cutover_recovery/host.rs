@@ -42,7 +42,7 @@ pub(super) fn host_command(dsn: &str, schema: &str) -> Command {
 
 impl Host {
     pub(super) async fn start(dsn: &str, schema: &str, verifier_url: &str) -> Self {
-        Self::start_on(dsn, schema, verifier_url, None).await
+        Self::start_on(dsn, schema, verifier_url, None, None).await
     }
 
     async fn start_on(
@@ -50,6 +50,7 @@ impl Host {
         schema: &str,
         verifier_url: &str,
         mut first_addr: Option<SocketAddr>,
+        background_lock: Option<&std::path::Path>,
     ) -> Self {
         let secret = generate_entity_id("host").expect("generate Host token suffix");
         let member_tokens = format!("Plan:Plan-{secret}:planner;{MEMBER}:Ada-{secret}:prover");
@@ -71,9 +72,20 @@ impl Host {
                 "test-receipt-key-890-0123456789abcdef",
             )
             .env("PM_VERIFY_WORKER_ID", "recovery-stub")
-            .env("PROOFMESH_RUST_MEMBER_TOKENS", member_tokens)
+            .env("PROOFMESH_RUST_MEMBER_TOKENS", &member_tokens)
             .env("RUST_LOG", "warn")
             .stdout(Stdio::null());
+
+        if let Some(lock) = background_lock {
+            command
+                .env("PROOFMESH_RUST_BACKGROUND_TASKS", "1")
+                .env("PROOFMESH_RUST_BACKGROUND_LOCK_FILE", lock)
+                .env("PROOFMESH_RUST_ROUTES", "health,mcp,live,metrics")
+                .env(
+                    "PROOFMESH_RUST_MEMBER_TOKENS",
+                    format!("{member_tokens};Ops:Ops-{secret}:admin"),
+                );
+        }
 
         let client = Client::builder()
             .no_proxy()
@@ -262,8 +274,113 @@ async fn startup_retries_an_occupied_port() {
     super::run_fixture(|dsn, _pool, schema, verifier_url| async move {
         let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = occupied.local_addr().unwrap();
-        let host = Host::start_on(&dsn, &schema, &verifier_url, Some(addr)).await;
+        let host = Host::start_on(&dsn, &schema, &verifier_url, Some(addr), None).await;
         assert_ne!(host.addr, addr);
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn standby_writers_take_over_while_an_accepted_request_drains() {
+    use std::io::{BufRead, BufReader, Write};
+
+    async fn leader_runs(host: &Host) -> u64 {
+        let metrics = host
+            .client
+            .get(format!("http://{}/metrics", host.addr))
+            .bearer_auth(format!("Ops-{}", host.secret))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        metrics
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(' ')?;
+                name.ends_with("_rust_reclaim_runs_total{outcome=\"leader\"}")
+                    .then(|| value.parse().unwrap())
+            })
+            .expect("reclaimer leadership metric")
+    }
+
+    async fn wait_for_writer(host: &Host) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while leader_runs(host).await == 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("background writer did not take over within 5 seconds");
+    }
+
+    super::run_fixture(|dsn, _pool, schema, verifier_url| async move {
+        let lock = tempfile::NamedTempFile::new().unwrap();
+        let path = lock.path().canonicalize().unwrap();
+        let mut active = Host::start_on(&dsn, &schema, &verifier_url, None, Some(&path)).await;
+        wait_for_writer(&active).await;
+        let standby = Host::start_on(&dsn, &schema, &verifier_url, None, Some(&path)).await;
+        assert_eq!(leader_runs(&standby).await, 0);
+
+        // The 100 Continue confirms Axum has accepted this request. Withhold its
+        // body until a real sweep has completed on the other process.
+        let socket = std::net::TcpStream::connect(active.addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut stream = BufReader::new(socket);
+        let body = r#"{"jsonrpc":"2.0","method":"tools/list","id":890}"#;
+        write!(
+            stream.get_mut(),
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\
+             Content-Type: application/json\r\nExpect: 100-continue\r\n\
+             Connection: close\r\nContent-Length: {}\r\n\r\n",
+            active.token(MEMBER),
+            body.len()
+        )
+        .unwrap();
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(stream.read_line(&mut head).unwrap() > 0);
+        }
+        assert!(head.starts_with("HTTP/1.1 100 "));
+
+        let started = Instant::now();
+        // SAFETY: the child is still owned by this fixture and has not been reaped.
+        assert_eq!(
+            unsafe { libc::kill(active.child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        wait_for_writer(&standby).await;
+        assert!(active.child.try_wait().unwrap().is_none());
+        eprintln!(
+            "standby_writer_handoff_ms={}",
+            started.elapsed().as_millis()
+        );
+
+        stream.get_mut().write_all(body.as_bytes()).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 "));
+        let (_, payload) = reply.split_once("\r\n\r\n").unwrap();
+        let result: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(result["id"], 890);
+        assert!(!result["result"]["tools"].as_array().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(status) = active.child.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("drained Host did not exit");
     })
     .await;
 }

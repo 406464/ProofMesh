@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Verify an approved slice locally. Only --publish performs GitHub writes."""
+"""Verify an approved slice locally. Only --publish performs GitHub writes.
+
+Upload assets to a new immutable release and write its text index on the
+separate olean-manifests branch. Requires v1 rel_path and shard_asset fields.
+Use --policy project_members only with a project_id in the pinned approval.
+"""
 import argparse
 import base64
 import gzip
@@ -12,12 +17,16 @@ from pathlib import Path
 import re
 import sys
 import tarfile
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 PRIVATE = "ProofMesh-org/proofmesh-olean-cache"
 PUBLIC = "ProofMesh-org/pmev-packs-pilot"
 MANIFEST = "olean-manifest.v1.json"
 CAP = 180 * 1024**2
+INDEX_BRANCH = "olean-manifests"
+CDN = {"objects.githubusercontent.com", "release-assets.githubusercontent.com"}
+POLICIES = ("planners_only", "active_claimers", "project_members")
+DEVICE = re.compile(r"CON|PRN|AUX|NUL|(?:LPT|COM)[0-9]", re.I)
 SHA = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
@@ -35,9 +44,19 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def unique_keys(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "ambiguous JSON object")
+    return result
+
+
+def regular_path(file):
+    return file.is_file() and not any(p.is_symlink() for p in (file, *file.absolute().parents))
+
+
 def asset_bytes(root, name):
     file = root / name
-    require(not file.is_symlink() and file.is_file() and 0 < file.stat().st_size <= CAP, "bad asset")
+    require(regular_path(file) and 0 < file.stat().st_size <= CAP, "bad asset")
     return file.read_bytes()
 
 
@@ -67,11 +86,12 @@ def regular_files(blob):
 def check_approval(doc, approval, approval_pin, expected_slice):
     """Bind the compiler output to a separately pinned review outside its writable directory."""
     require(approval and approval_pin and expected_slice, "review, review pin and slice required")
-    require(approval.is_file() and not approval.is_symlink(), "invalid review file")
+    require(regular_path(approval), "invalid review file")
     raw = approval.read_bytes()
     require(sha(raw) == approval_pin == doc["approval_sha256"], "review pin mismatch")
-    review = json.loads(raw)
-    require(doc["slice"] == expected_slice and type(review["merge_version"]) is int and
+    review = json.loads(raw, object_pairs_hook=unique_keys)
+    require(doc.get("project_id") == review.get("project_id") and doc["slice"] == expected_slice
+            and type(review["merge_version"]) is int and
             all(doc[k] == review[k] for k in ("task_id", "merge_version", "lean_toolchain",
                                                "manifest_sha256", "dag_sha256", "lake_manifest_sha256")),
             "wrong reviewed snapshot")
@@ -91,26 +111,37 @@ def preflight(root, pin, *, approval=None, approval_pin=None, expected_slice=Non
     require(not any(p.is_symlink() for p in (root, *root.parents)), "symlinked input")
     raw = asset_bytes(root, MANIFEST)
     require(sha(raw) == pin, "manifest pin mismatch")
-    doc = json.loads(raw)
-    require(doc["schema_version"] == 1 and doc.get("artifact_layout") == "single-olean-v1"
+    doc = json.loads(raw, object_pairs_hook=unique_keys)
+    project = doc.get("project_id")
+    require(project is None or (isinstance(project, str) and project.strip() and project.isprintable()
+                                and len(project.encode("utf-8")) <= 512), "invalid project")
+    require(type(doc["schema_version"]) is int and doc["schema_version"] == 1
+            and doc.get("artifact_layout") == "single-olean-v1"
             and doc["slice"] in ("base", "allowlist", "frozen-ancestors")
             and type(doc["merge_version"]) is int and 0 <= doc["merge_version"] <= 2147483647
-            and 0 < len(doc["task_id"].encode("utf-8")) <= 512 and doc["task_id"].isprintable()
+            and doc["task_id"].strip() and len(doc["task_id"].encode("utf-8")) <= 512 and doc["task_id"].isprintable()
             and re.fullmatch(r"leanprover/lean4:v[0-9][0-9A-Za-z.+-]{0,90}", doc["lean_toolchain"]),
             "invalid snapshot")
     for k in ("env_fingerprint_sha256", "lake_manifest_sha256", "approval_sha256", "dag_sha256", "manifest_sha256"):
         require(SHA.fullmatch(doc[k]) and doc[k] != "0" * 64, "invalid digest")
     modules = doc["modules"]
-    require(0 < len(modules) == doc["module_count"] <= 100000 and 1 <= len(doc["shards"]) <= 63, "bad counts")
+    require(type(doc["module_count"]) is int and 0 < len(modules) == doc["module_count"] <= 100000
+            and 1 <= len(doc["shards"]) <= 63, "bad counts")
     paths = set()
+    previous = ""
     for mod in modules:
         name = mod["module_name"]
-        require(NAME.fullmatch(name) and not {"audit", "root"}.intersection(name.lower().split("."))
-                and name.lower() not in paths and mod["path"] == name.replace(".", "/") + ".olean",
+        parts = name.split(".")
+        require(NAME.fullmatch(name) and len(name) <= 4089 and len(parts) <= 128
+                and all(len(p) <= 249 and not DEVICE.fullmatch(p) for p in parts)
+                and not {"audit", "root"}.intersection(name.lower().split("."))
+                and name.lower() not in paths and previous < mod["path"] == name.replace(".", "/") + ".olean"
+                and mod.get("rel_path") == mod["path"] and type(mod["size_bytes"]) is int,
                 "invalid or excluded module")
         if doc["slice"] == "base":
             require(mod.get("approval_kind") == "BASE"
                     and re.fullmatch(r"(?:Shared|Contract|Vendor\w*)", name.split(".")[-1]), "not base")
+        previous = mod["path"]
         paths.add(name.lower())
         for field in ("olean_sha256", "deps_merkle_sha256", "source_sha256", "cache_key"):
             require(SHA.fullmatch(mod[field]), "invalid module digest")
@@ -122,14 +153,16 @@ def preflight(root, pin, *, approval=None, approval_pin=None, expected_slice=Non
         name = f"part-{number:04}.olean.tar.gz"
         require(shard["asset_name"] == name, "invalid shard path")
         data = asset_bytes(root, name)
-        require(sha(data) == shard["sha256"] and len(data) == shard["size_bytes"], "shard mismatch")
+        require(type(shard["size_bytes"]) is int and len(data) == shard["size_bytes"]
+                and sha(data) == shard["sha256"], "shard mismatch")
         assets.append(dict(asset_name=name, size_bytes=len(data), sha256=sha(data)))
         start = index
         for path, size, read in regular_files(data):
             total += size
             require(total <= 8 * 1024**3 and index < len(modules), "oversized archive")
             mod = modules[index]
-            require(path == mod["path"] and size == mod["size_bytes"], "unexpected member")
+            require(path == mod["path"] and size == mod["size_bytes"] and mod.get("shard_asset") == name,
+                    "unexpected member or shard")
             digest = hashlib.sha256()
             while size:
                 chunk = read(min(size, 1024**2))
@@ -143,19 +176,59 @@ def preflight(root, pin, *, approval=None, approval_pin=None, expected_slice=Non
     require(sum(a["size_bytes"] for a in assets) <= 8 * 1024**3, "snapshot too large")
     return doc, assets
 
-def api(method, path, payload=None, *, missing=False):
+
+def verify_bytes(response, asset):
+    require(response.status == 200, "asset download failed")
+    digest = hashlib.sha256()
+    remaining = asset["size_bytes"]
+    while chunk := response.read(min(1024**2, remaining + 1)):
+        remaining -= len(chunk)
+        require(remaining >= 0, "oversized asset")
+        digest.update(chunk)
+    require(remaining == 0 and digest.hexdigest() == asset["sha256"], "asset bytes differ")
+
+
+def verify_download(response, asset, token):
+    """GitHub can stream the asset directly or issue one private CDN redirect."""
+    if response.status != 302:
+        return verify_bytes(response, asset)
+    links = response.headers.get_all("Location", [])
+    require(len(links) == 1, "missing or duplicate asset redirect")
+    link = links[0]
+    require(0 < len(link) <= 8192 and link.isascii() and link.isprintable()
+            and not any(c in link for c in (" ", "#", "\\"))
+            and token not in link and token not in unquote(link), "unsafe asset redirect")
+    target = urlsplit(link)
+    require(target.scheme == "https" and target.netloc in CDN and target.query
+            and target.path.startswith("/") and target.path != "/" and not target.path.startswith("//")
+            and "%" not in target.path and not any(p in (".", "..") for p in target.path.split("/")),
+            "untrusted asset redirect")
+    conn = http.client.HTTPSConnection(target.netloc, timeout=300)
+    try:
+        # Do not reuse the API connection or pass its Authorization header.
+        conn.request("GET", target.path + "?" + target.query)
+        verify_bytes(conn.getresponse(), asset)
+    finally:
+        conn.close()
+
+
+def api(method, path, payload=None, *, missing=False, verify=None):
     upload = isinstance(payload, bytes)
     token = os.environ.get("PM_CACHE_PUBLISH_TOKEN")
     require(token, "missing publish credential")
     headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2026-03-10", "User-Agent": "pm-olean-publisher",
                "Content-Type": "application/octet-stream" if upload else "application/json"}
+    if verify is not None:
+        headers["Accept"] = "application/octet-stream"
     if not upload and payload is not None:
         payload = json.dumps(payload).encode()
     conn = http.client.HTTPSConnection("uploads.github.com" if upload else "api.github.com", timeout=300)
     try:
         conn.request(method, path, payload, headers)
         response = conn.getresponse()
+        if verify is not None:
+            return verify_download(response, verify, token)
         if missing and response.status == 404:
             return None
         require(response.status in (200, 201), f"GitHub {method} failed ({response.status})")
@@ -183,18 +256,30 @@ def publish(root, pin, tag, public=False, policy="planners_only", *,
     doc, assets = preflight(root, pin, approval=approval, approval_pin=approval_pin, expected_slice=expected_slice)
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", tag)
             and not tag.endswith((".", ".lock")) and ".." not in tag, "invalid tag")
-    require(policy in ("planners_only", "active_claimers"), "invalid task policy")
-    require(not public or (doc["slice"] == "base" and policy == "planners_only"), "only base may be public")
+    project = doc.get("project_id")
+    require(policy in POLICIES and (policy != "project_members" or project), "missing approved project")
+    require(not public or (doc["slice"] == "base" and policy == "planners_only" and project is None),
+            "only base without a private project may be public")
     repo = PUBLIC if public else PRIVATE
     prefix = "/repos/" + repo
     tc = doc["lean_toolchain"].replace("/", "-").replace(":", "-")
     scope = "base" if public else "task-" + sha(doc["task_id"].encode())
     path = f"{prefix}/contents/manifests/{quote(tc)}/{scope}/{tag}.json"
     metadata = send("GET", prefix)
-    require(metadata["full_name"] == repo and metadata["private"] is (not public), "wrong target repository")
+    require(metadata["full_name"] == repo and metadata["private"] is (not public)
+            and metadata["visibility"] == ("public" if public else "private"), "wrong target repository")
     require(send("GET", prefix + "/immutable-releases")["enabled"] is True, "enable immutable releases first")
-    for url in (path, prefix + "/git/ref/tags/" + tag, prefix + "/releases/tags/" + tag):
+    # The protected default branch hosts the workflow. Only write JSON to the data branch.
+    require(metadata["default_branch"] != INDEX_BRANCH and tag != INDEX_BRANCH, "index branch must be separate")
+    ref = prefix + "/git/ref/heads/"
+    index = send("GET", ref + INDEX_BRANCH, missing=True)
+    read_path = path + "?ref=" + INDEX_BRANCH
+    for url in (path, read_path, prefix + "/git/ref/tags/" + tag, prefix + "/releases/tags/" + tag):
         require(send("GET", url, missing=True) is None, "target already exists")
+    if index is None:
+        base = send("GET", ref + quote(metadata["default_branch"]))["object"]["sha"]
+        require(re.fullmatch(r"[0-9a-f]{40}", base), "invalid base commit")
+        send("POST", prefix + "/git/refs", dict(ref="refs/heads/" + INDEX_BRANCH, sha=base))
     draft = send("POST", prefix + "/releases", dict(tag_name=tag, name=tag, draft=True, make_latest="false"))
     require(draft["draft"] is True and draft["tag_name"] == tag and type(draft["id"]) is int, "unexpected draft")
     release = prefix + "/releases/" + str(draft["id"])
@@ -212,6 +297,7 @@ def publish(root, pin, tag, public=False, policy="planners_only", *,
         require(remote["id"] == asset_id and remote["name"] == name and remote["state"] == "uploaded"
                 and remote["size"] == len(blob) and remote["digest"] == "sha256:" + asset["sha256"],
                 "asset read-back mismatch")
+        send("GET", prefix + "/releases/assets/" + str(asset_id), verify=asset)
     check_release(send("GET", release), tag, assets, draft=True)
     send("PATCH", release, dict(draft=False, make_latest="false"))
     check_release(send("GET", release), tag, assets, draft=False)
@@ -219,13 +305,16 @@ def publish(root, pin, tag, public=False, policy="planners_only", *,
     snapshot_id = "gh-" + sha(f"{repo}@{tag}".encode("ascii"))
     registration = dict(snapshot_id=snapshot_id, github_repo=repo, release_tag=tag, assets=assets,
                         scope_kind="base" if public else "task", visibility="public" if public else "private",
-                        task_id=None if public else doc["task_id"], project_id=None, access_policy=policy,
+                        task_id=None if public else doc["task_id"], project_id=project, access_policy=policy,
                         toolchain=doc["lean_toolchain"], total_bytes=sum(a["size_bytes"] for a in assets))
     for k in ("merge_version", "lake_manifest_sha256", "env_fingerprint_sha256", "slice", "module_count"):
         registration[k] = doc[k]
     raw = (json.dumps(registration, indent=2, sort_keys=True) + "\n").encode()
-    send("PUT", path, dict(message=f"Index {tag}", content=base64.b64encode(raw).decode()))
-    stored = send("GET", path)
+    added = send("PUT", path, dict(message=f"Index {tag}", branch=INDEX_BRANCH,
+                                   content=base64.b64encode(raw).decode()))
+    commit = added["commit"]["sha"]
+    require(re.fullmatch(r"[0-9a-f]{40}", commit), "invalid index commit")
+    stored = send("GET", path + "?ref=" + commit)
     require(stored["encoding"] == "base64" and base64.b64decode(stored["content"]) == raw, "index mismatch")
     return registration
 
@@ -238,7 +327,7 @@ def main():
     parser.add_argument("--approval-sha256", dest="approval_pin")
     parser.add_argument("--slice", dest="expected_slice", choices=["base", "allowlist", "frozen-ancestors"])
     parser.add_argument("--tag")
-    parser.add_argument("--policy", default="planners_only", choices=["planners_only", "active_claimers"])
+    parser.add_argument("--policy", default="planners_only", choices=POLICIES)
     parser.add_argument("--publish", action="store_true")
     parser.add_argument("--public-base", action="store_true", help="explicit opt-in for reviewed public content")
     args = parser.parse_args()
@@ -246,7 +335,7 @@ def main():
     if args.publish:
         require(args.tag, "--tag required")
         publish(args.directory, args.manifest_sha256, args.tag, args.public_base, args.policy, **review)
-        print("Release and manifest verified")
+        print(f"Release and manifest verified on {INDEX_BRANCH}")
     else:
         doc, assets = preflight(args.directory, args.manifest_sha256, **review)
         print(f"Offline checks passed: {doc['module_count']} modules, {len(assets)} assets")

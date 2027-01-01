@@ -23,15 +23,26 @@ pub(super) async fn prover_snapshot_raw(
     }
     let prefix = format!("{member_id}:");
     let lease_rows = sqlx::query(
-        "SELECT claimed_by, node_id, job_id IS NOT NULL AS verifying, released FROM proof_quota \
-             WHERE quota_until > $1 \
-               AND (claimed_by = $2 OR strpos(claimed_by, $3) = 1)",
+        "SELECT q.claimed_by, q.node_id, n.task_id, q.job_id IS NOT NULL AS verifying,
+                q.released, CASE WHEN q.job_id IS NULL THEN q.quota_until END AS expires_at,
+                c.claim_token_id, c.last_activity_at
+           FROM proof_quota q JOIN nodes n USING (node_id)
+           LEFT JOIN LATERAL (
+               SELECT claim_token_id, last_activity_at FROM contribution_sessions
+               WHERE node_id = n.node_id AND lease_epoch = n.lease_epoch
+                 AND member_key = $2 AND agent_id = q.claimed_by AND $4
+               ORDER BY session_id DESC LIMIT 1
+           ) c ON true
+          WHERE q.quota_until > $1 AND (q.claimed_by = $2 OR strpos(q.claimed_by, $3) = 1)
+          ORDER BY n.task_id, n.node_id",
     )
     .bind(now)
     .bind(member_id)
     .bind(&prefix)
+    .bind(activity)
     .fetch_all(&mut *tx)
     .await?;
+    let mut work = Vec::new();
     let mut active_leases = Vec::new();
     let mut verifying = Vec::new();
     for row in lease_rows {
@@ -40,7 +51,16 @@ pub(super) async fn prover_snapshot_raw(
             node_id: row.try_get("node_id")?,
         };
         let occupied = !row.try_get::<bool, _>("released")?;
-        if row.try_get("verifying")? {
+        let verifying_job = row.try_get("verifying")?;
+        if activity {
+            let phase = if verifying_job {
+                WorkPhase::Verifying
+            } else {
+                WorkPhase::Solving
+            };
+            work.push(work_entry(&row, member_id, phase, occupied)?);
+        }
+        if verifying_job {
             verifying.push(ProverVerificationEntry {
                 claimed_by: entry.claimed_by.clone(),
                 node_id: entry.node_id.clone(),
@@ -54,11 +74,13 @@ pub(super) async fn prover_snapshot_raw(
     let mut solved_last_hour = BTreeMap::new();
     if activity {
         let solved_rows = sqlx::query(
-            "SELECT agent_id, COUNT(DISTINCT node_id) AS cnt \
-                 FROM contribution_sessions \
-                 WHERE member_key = $1 AND outcome = 'VERIFIED' \
-                   AND ended_at > $2 AND ended_at <= $3 \
-                 GROUP BY agent_id",
+            "SELECT * FROM (
+                SELECT DISTINCT ON (node_id) agent_id AS claimed_by, task_id, node_id,
+                       claim_token_id, ended_at AS last_activity_at, NULL::float8 AS expires_at
+                  FROM contribution_sessions
+                 WHERE member_key = $1 AND outcome = 'VERIFIED' AND ended_at > $2 AND ended_at <= $3
+                 ORDER BY node_id, ended_at DESC, session_id DESC
+             ) recent ORDER BY last_activity_at DESC, node_id",
         )
         .bind(member_id)
         .bind(now - 3600.0)
@@ -66,19 +88,40 @@ pub(super) async fn prover_snapshot_raw(
         .fetch_all(&mut *tx)
         .await?;
         for r in solved_rows {
-            let agent_id: String = r.try_get("agent_id")?;
-            let cnt: i64 = r.try_get("cnt")?;
-            solved_last_hour.insert(agent_id, cnt);
+            let agent: String = r.try_get("claimed_by")?;
+            *solved_last_hour.entry(agent).or_default() += 1;
+            work.push(work_entry(&r, member_id, WorkPhase::Verified, false)?);
         }
     }
     tx.commit().await?;
     Ok(ProverSnapshotRaw {
+        work,
         instances,
         active_leases,
         verifying,
         solved_last_hour,
     })
 }
+
+fn work_entry(
+    row: &sqlx::postgres::PgRow,
+    member: &str,
+    phase: WorkPhase,
+    quota_occupied: bool,
+) -> Result<MemberWork, DataError> {
+    let agent: &str = row.try_get("claimed_by")?;
+    Ok(MemberWork {
+        task_ref: row.try_get("task_id")?,
+        node_ref: row.try_get("node_id")?,
+        agent_ref: (agent != member).then(|| agent.to_owned()),
+        claim_token_id: row.try_get("claim_token_id")?,
+        phase,
+        quota_occupied,
+        expires_at: row.try_get("expires_at")?,
+        last_activity_at: row.try_get("last_activity_at")?,
+    })
+}
+
 pub(super) async fn prover_configure(
     repo: &PgRepositories,
     member_id: &str,

@@ -49,7 +49,7 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
     // counts as activity, even when the verifier response is ambiguous.
     let node = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at, lease_member_key,
-                session_deadline_at, max_verify_attempts, verify_attempts_used
+                session_deadline_at, max_verify_attempts, verify_attempts_used, depends_on
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
     .bind(&req.node_id)
@@ -80,7 +80,21 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
     let verify_attempts_used: i32 = node.try_get("verify_attempts_used")?;
 
     let replan = pm_domain::is_replan_verification_job(&req.operation);
-    let checked_at = lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?;
+    let refutation = req.operation == "verify_refutation";
+    if refutation {
+        // A missing dependency is omitted by the leaf loader. It must not
+        // silently turn a conditional refutation into unconditional evidence.
+        let payload: serde_json::Value = serde_json::from_str(&req.payload_json)
+            .map_err(|e| DataError::Decode(e.to_string()))?;
+        let ids = super::super::helpers::decode_str_vec(node.try_get("depends_on")?)?;
+        if !req.explicit_submission || payload["scope"]["dependency_ids"] != serde_json::json!(ids)
+        {
+            return Err(DataError::Conflict(
+                "incomplete or changed refutation scope for leased task".into(),
+            ));
+        }
+    }
+    let mut checked_at = lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?;
     if replan {
         if version != req.node_version
             || node.try_get::<&str, _>("task_id")? != req.task_id
@@ -129,8 +143,7 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
         }
     } else if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
-        || !lease_expires_at.is_some_and(|exp| exp > checked_at)
-        || (formal
+        || ((formal || refutation)
             && (req.verifier_target != "trusted"
                 || node
                     .try_get::<Option<&str>, _>("lease_member_key")?
@@ -144,16 +157,88 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
             req.operation
         )));
     }
-    if !replan && session_deadline_at.is_some_and(|deadline| deadline <= checked_at) {
-        return Err(DataError::Conflict(
-            "lease session deadline has passed".into(),
+    let check_deadlines = |now: f64| {
+        if !replan && !lease_expires_at.is_some_and(|exp| exp > now) {
+            return Err(DataError::Conflict(format!(
+                "stale or inactive lease for {}",
+                req.operation
+            )));
+        }
+        if !replan && session_deadline_at.is_some_and(|deadline| deadline <= now) {
+            return Err(DataError::Conflict(
+                "lease session deadline has passed".into(),
+            ));
+        }
+        Ok(())
+    };
+    check_deadlines(checked_at)?;
+    let verifier_channel = if req.verifier_channel.is_empty() {
+        "default"
+    } else {
+        req.verifier_channel.as_str()
+    };
+    if !matches!(verifier_channel, "default" | "pmev") {
+        return Err(DataError::InvalidInput(
+            "verifier_channel must be \"default\" or \"pmev\"".into(),
         ));
+    }
+    if req.is_pmev_large_job() {
+        let (max_member_large, max_global_dag) = repo.pmev_inflight_limits();
+        // Serialize concurrent PMEV large-job admissions AFTER holding `nodes FOR UPDATE`
+        // so READ COMMITTED counts are strictly race-free and AB-BA deadlock is impossible.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pmev_grayscale_inflight_gate'))")
+            .execute(&mut *tx)
+            .await?;
+        let member_inflight: i64 = sqlx::query_scalar(
+            "SELECT count(*)
+             FROM external_verification_jobs
+             WHERE pending = TRUE
+               AND verifier_channel = 'pmev'
+               AND member_id = $1
+               AND COALESCE((payload_meta->>'is_large_job')::boolean, FALSE)",
+        )
+        .bind(&req.member_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if member_inflight >= max_member_large {
+            return Err(DataError::TooManyRequests(format!(
+                "{}: member {} already has {} in-flight PMEV large job(s) (limit {})",
+                pm_domain::PMEV_INFLIGHT_LIMIT_CODE,
+                req.member_id,
+                member_inflight,
+                max_member_large
+            )));
+        }
+        if req.is_pmev_multifile() {
+            let global_dag_inflight: i64 = sqlx::query_scalar(
+                "SELECT count(*)
+                 FROM external_verification_jobs
+                 WHERE pending = TRUE
+                   AND verifier_channel = 'pmev'
+                   AND COALESCE((payload_meta->>'is_multifile')::boolean, FALSE)",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if global_dag_inflight >= max_global_dag {
+                return Err(DataError::TooManyRequests(format!(
+                    "{}: cluster already has {} in-flight PMEV multi-file DAG job(s) (limit {})",
+                    pm_domain::PMEV_INFLIGHT_LIMIT_CODE,
+                    global_dag_inflight,
+                    max_global_dag
+                )));
+            }
+        }
+        // The node lock keeps both deadlines stable, but the quota gate can
+        // outlive either of them. Use the post-wait clock for the insert too.
+        checked_at = lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?;
+        check_deadlines(checked_at)?;
     }
     let insert_sql = format!(
         "INSERT INTO external_verification_jobs (
             job_id, operation, node_id, task_id, node_version, lease_epoch,
             agent_id, member_id, authenticated_member, instance_session,
             submission_id, explicit_submission, request_digest, payload_json,
+            verifier_channel, payload_zst, payload_meta,
             verifier_target, verifier_request_id, verifier_request_json,
             status, pending, result_json, created_at, updated_at, lease_extension_until
          ) VALUES (
@@ -161,7 +246,8 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
             $7, $8, $9, $10,
             $11, $12, $13, $14,
             $15, $16, $17,
-            'QUEUED', TRUE, NULL, $18, $18, $19
+            $18, $19, $20,
+            'QUEUED', TRUE, NULL, $21, $21, $22
          )
          ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id)
          DO NOTHING
@@ -182,6 +268,9 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
         .bind(req.explicit_submission)
         .bind(&req.request_digest)
         .bind(&req.payload_json)
+        .bind(verifier_channel)
+        .bind(&req.payload_zst)
+        .bind(&req.payload_meta)
         .bind(&req.verifier_target)
         .bind(&req.verifier_request_id)
         .bind(&req.verifier_request_json)
@@ -200,7 +289,7 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
             .execute(&mut *tx)
             .await?;
         }
-        if req.operation == "verify_draft" {
+        if pm_domain::charges_verification_attempt(&req.operation) {
             if max_verify_attempts.is_some_and(|max| verify_attempts_used >= max) {
                 return Err(DataError::Conflict(
                     "max_verify_attempts budget exhausted for this lease".into(),

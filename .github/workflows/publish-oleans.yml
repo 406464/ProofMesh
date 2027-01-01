@@ -14,9 +14,17 @@ on:
         description: Comma-separated module prefixes (allowlist only)
         type: string
         default: ''
+      min_fanout:
+        description: Minimum downstream count (frozen-ancestors only)
+        type: string
+        default: ''
+      max_depth:
+        description: Maximum dependency depth (frozen-ancestors only)
+        type: string
+        default: ''
       policy:
         type: choice
-        options: [planners_only, active_claimers]
+        options: [planners_only, active_claimers, project_members]
         default: planners_only
       tag:
         type: string
@@ -64,6 +72,8 @@ jobs:
           IMAGE: ghcr.io/proofmesh-org/proofmesh-lake-merge@${{ vars.PM_LAKE_MERGE_DIGEST }}
           KIND: ${{ inputs.slice }}
           PREFIXES: ${{ inputs.module_prefixes }}
+          FANOUT: ${{ inputs.min_fanout }}
+          DEPTH: ${{ inputs.max_depth }}
           REF: ${{ inputs.project_ref }}
         run: |
           set -euo pipefail
@@ -74,11 +84,17 @@ jobs:
           else
             test -z "$PREFIXES"
           fi
+          if [[ "$KIND" == frozen-ancestors ]]; then
+            [[ -z "$FANOUT" || "$FANOUT" =~ ^[1-9][0-9]{0,8}$ ]]
+            [[ -z "$DEPTH" || "$DEPTH" =~ ^[0-9]{1,9}$ ]]
+          else
+            [[ -z "$FANOUT" && -z "$DEPTH" ]]
+          fi
           mkdir "$RUNNER_TEMP/out"
           docker run --rm --network=none --cap-drop ALL --read-only --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" --pids-limit 512 --memory 10g --tmpfs /tmp:mode=1777 \
             -v "$PWD/reviewed:/input:ro" -v "$RUNNER_TEMP/out:/output:rw" \
-            -e PIN -e KIND -e PREFIXES --entrypoint /bin/sh "$IMAGE" -eu -c '
+            -e PIN -e KIND -e PREFIXES -e FANOUT -e DEPTH --entrypoint /bin/sh "$IMAGE" -eu -c '
               cmp /project/lake-manifest.json /input/lake-manifest.json
               cmp /project/lean-toolchain /input/lean-toolchain
               set -- export-cache-slice --project-dir /input --out-dir /output/slice \
@@ -86,9 +102,14 @@ jobs:
                 --lean-bin /opt/lean/bin/lean --lean-path "$(cat /opt/proofmesh/lake-merge-lean-path)" \
                 --sandbox direct-unsafe
               if [ -n "$PREFIXES" ]; then set -- "$@" --module-prefix "$PREFIXES"; fi
+              if [ -n "$FANOUT" ]; then set -- "$@" --min-fanout "$FANOUT"; fi
+              if [ -n "$DEPTH" ]; then set -- "$@" --max-depth "$DEPTH"; fi
               exec /opt/proofmesh/pm-lake-merge "$@"
             ' > "$RUNNER_TEMP/compile.log" 2>&1
-          sha=$(sha256sum "$RUNNER_TEMP/out/slice/olean-manifest.v1.json" | cut -d" " -f1)
+          manifest="$RUNNER_TEMP/out/slice/olean-manifest.v1.json"
+          [[ ! -L "$RUNNER_TEMP/out/slice" && -f "$manifest" && ! -L "$manifest" ]]
+          [[ "$(stat -c %s "$manifest")" -le 188743680 ]]
+          sha=$(sha256sum "$manifest" | cut -d" " -f1)
           python3 -I scripts/publish_github_oleans.py "$RUNNER_TEMP/out/slice" --manifest-sha256 "$sha" \
             --approval reviewed/approval.json --approval-sha256 "$PIN" --slice "$KIND"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"

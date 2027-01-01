@@ -5,6 +5,9 @@ use pm_service::verifier::assembly::multi_file::{
     MultiFileManifestSummary, MULTI_FILE_FORMAT_VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
 
 // v1 stores one .olean per source. With our fixed Lean flags (no --setup),
 // only the header's first token can enable multi-part module output. Check
@@ -72,6 +75,26 @@ pub(super) fn valid_name(name: &str) -> bool {
                 && part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                 && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         })
+}
+
+// One exact module per line. Do not treat a typo or an empty review as a prefix.
+fn read_allowlist(path: &Path) -> Result<BTreeSet<String>, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("allowlist: {e}"))?;
+    if !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+        return Err("expected a regular allowlist file up to 16 MiB".into());
+    }
+    let file = fs::File::open(path).map_err(|e| format!("allowlist: {e}"))?;
+    let mut names = BTreeSet::new();
+    for line in BufReader::new(file).lines() {
+        let name = line.map_err(|e| format!("allowlist: {e}"))?;
+        if !valid_name(&name) || !names.insert(name) || names.len() > 100_000 {
+            return Err("invalid, duplicate or excessive allowlist entries".into());
+        }
+    }
+    if names.is_empty() {
+        return Err("empty allowlist file".into());
+    }
+    Ok(names)
 }
 
 pub(super) fn plan<'a>(
@@ -151,7 +174,9 @@ pub(super) fn plan<'a>(
     let mut selected = BTreeSet::new();
     let mode = req_flag(flags, "--slice")?;
     if mode != "allowlist"
-        && (flags.contains_key("--module-prefix") || flags.contains_key("--modules"))
+        && (flags.contains_key("--module-prefix")
+            || flags.contains_key("--modules")
+            || flags.contains_key("--allowlist-file"))
         || mode != "frozen-ancestors"
             && (flags.contains_key("--max-depth") || flags.contains_key("--min-fanout"))
     {
@@ -160,31 +185,44 @@ pub(super) fn plan<'a>(
     match mode {
         "base" => selected.extend(nodes.keys().copied().filter(|n| base(n))),
         "allowlist" => {
-            for key in ["--module-prefix", "--modules"] {
-                if let Some(list) = flags.get(key) {
-                    for pat in list.split(',') {
-                        if !valid_name(pat) {
-                            return Err("expected dotted module names".into());
+            let mut exact = if let Some(file) = flags.get("--allowlist-file") {
+                read_allowlist(Path::new(file))?
+            } else {
+                BTreeSet::new()
+            };
+            if let Some(list) = flags.get("--modules") {
+                exact.extend(list.split(',').map(str::to_owned));
+            }
+            for name in exact {
+                let (&n, m) = nodes
+                    .get_key_value(name.as_str())
+                    .ok_or_else(|| format!("unknown module {name}"))?;
+                if forbidden(n) || m.is_audit {
+                    return Err(format!("excluded target {n}"));
+                }
+                selected.insert(n);
+            }
+            if let Some(list) = flags.get("--module-prefix") {
+                for pat in list.split(',') {
+                    if !valid_name(pat) {
+                        return Err("expected dotted module names".into());
+                    }
+                    let mut found = false;
+                    for (&n, m) in nodes.range(pat..).take_while(|(n, _)| n.starts_with(pat)) {
+                        if n != pat && !n[pat.len()..].starts_with('.') {
+                            continue;
                         }
-                        let mut found = false;
-                        for &n in nodes.keys() {
-                            if n == pat
-                                || (key == "--module-prefix"
-                                    && n.strip_prefix(pat).is_some_and(|s| s.starts_with('.')))
-                            {
-                                if forbidden(n) || nodes[n].is_audit {
-                                    if n == pat || key == "--modules" {
-                                        return Err(format!("excluded target {n}"));
-                                    }
-                                    continue;
-                                }
-                                found = true;
-                                selected.insert(n);
+                        if forbidden(n) || m.is_audit {
+                            if n == pat {
+                                return Err(format!("excluded target {n}"));
                             }
+                            continue;
                         }
-                        if !found {
-                            return Err(format!("unknown or excluded module {pat}"));
-                        }
+                        found = true;
+                        selected.insert(n);
+                    }
+                    if !found {
+                        return Err(format!("unknown or excluded module {pat}"));
                     }
                 }
             }

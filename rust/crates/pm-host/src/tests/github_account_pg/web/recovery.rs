@@ -167,3 +167,116 @@ async fn check_recovery(mut config: HostConfig, fixture: PgPoolConfig) {
     assert_eq!(account["roles"], json!(["draft_verifier", "prover"]));
     assert_eq!(account["devices"], json!([]));
 }
+
+#[tokio::test]
+async fn github_upstream_outage_recovers_without_restarting_or_reusing_codes() {
+    with_schema(check_outage).await;
+}
+
+async fn check_outage(mut config: HostConfig, fixture: PgPoolConfig) {
+    use super::{DeviceGrant, GitHubApiError, GitHubProfile, GitHubWebApi};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Upstream {
+        unavailable: AtomicBool,
+        healthy: TestGitHubApi,
+    }
+
+    #[async_trait::async_trait]
+    impl GitHubWebApi for Upstream {
+        async fn device_code(&self) -> Result<DeviceGrant, GitHubApiError> {
+            if self.unavailable.load(Ordering::SeqCst) {
+                return Err(GitHubApiError::Unavailable);
+            }
+            self.healthy.device_code().await
+        }
+
+        async fn identify(
+            &self,
+            secret: &str,
+            callback: &str,
+            code: &str,
+            verifier: &str,
+        ) -> Result<GitHubProfile, GitHubApiError> {
+            if self.unavailable.load(Ordering::SeqCst) {
+                return Err(GitHubApiError::Unavailable);
+            }
+            self.healthy
+                .identify(secret, callback, code, verifier)
+                .await
+        }
+    }
+
+    let pool = migrated_pool(fixture).await;
+    config.github_login = true;
+    config.open_registration = true;
+    config.github_origin = Some("https://host.test".into());
+    config.github_client_id = Some("fixture".into());
+    config.github_client_secret = Some("fixture".into());
+    config.routes.insert(pm_router::RouteGroup::Runtime);
+    let upstream = Arc::new(Upstream {
+        unavailable: AtomicBool::new(true),
+        healthy: TestGitHubApi {
+            id: 1472,
+            login: "newcomer".into(),
+        },
+    });
+    let base = spawn(
+        build_host_router_with_github(&config, upstream.clone())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let device = || {
+        client
+            .post(format!("{base}/auth/github/device/start"))
+            .json(&json!({"roles":["prover"]}))
+    };
+    let callback = |flow: &StartedGitHubFlow| {
+        client
+            .get(format!("{base}/auth/github/callback"))
+            .query(&[("state", &flow.state), ("code", &flow.code_challenge)])
+            .header("cookie", format!("{STATE}={}", flow.state))
+            .header("accept", "application/json")
+    };
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM github_members), (SELECT count(*) FROM github_sessions),
+                (SELECT count(*) FROM github_device_flows)",
+        )
+        .fetch_one(pool.pool())
+    };
+
+    // A local bootstrap flag and a 302 do not exercise the upstream exchange.
+    assert_eq!(
+        expect(client.get(format!("{base}/api/web/bootstrap")), 200).await["github_enabled"],
+        true
+    );
+    let failed = start(&client, format!("{base}{START}")).await;
+    for request in [device(), callback(&failed)] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 503);
+        assert!(!response.headers().contains_key("set-cookie"));
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap(),
+            json!({"error":"GitHub login unavailable"})
+        );
+    }
+    assert_eq!(counts().await.unwrap(), (0, 0, 0));
+
+    upstream.unavailable.store(false, Ordering::SeqCst);
+    expect(callback(&failed), 403).await;
+    let grant = expect(device(), 200).await;
+    assert_eq!(grant["user_code"], "ABCD-1234");
+    assert_ne!(grant["device_code"], "private-upstream");
+    let fresh = start(&client, format!("{base}{START}")).await;
+    let accepted = callback(&fresh).send().await.unwrap();
+    assert_eq!(accepted.status(), 302);
+    assert!(accepted.headers().contains_key("set-cookie"));
+    assert_eq!(counts().await.unwrap(), (1, 1, 1));
+}

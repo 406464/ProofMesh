@@ -1,4 +1,29 @@
 #[test]
+fn scoped_fragment_reports_utf8_byte_limit_and_actual_size() {
+    let limit = super::MAX_PROOF_BYTES;
+    let mut fragment = "by trivial -- ∀".to_owned();
+    fragment.push_str(&"x".repeat(limit - fragment.len()));
+    check_scoped_fragment(&fragment, "proof_body", false).unwrap();
+
+    fragment.push('x');
+    assert!(fragment.chars().count() < limit);
+    for (field, allow_empty) in [
+        ("proof_body", false),
+        ("glue_proof", false),
+        ("helpers", true),
+    ] {
+        let err = check_scoped_fragment(&fragment, field, allow_empty).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains(field), "{message}");
+        assert!(
+            message.contains(&format!("{} UTF-8 bytes", limit + 1)),
+            "{message}"
+        );
+        assert!(message.contains(&format!("{limit} bytes")), "{message}");
+    }
+}
+
+#[test]
 fn check_scoped_fragment_enforces_frame_stack_and_executor_guards() {
     for valid in [
         "by trivial",

@@ -5,6 +5,7 @@
 
 pub mod account;
 pub mod dispatch;
+pub mod formal_compute;
 pub mod github;
 pub mod health;
 pub mod live;
@@ -13,6 +14,7 @@ pub mod metrics;
 pub mod model_tiers;
 pub mod multi_merge;
 pub mod planner;
+pub mod profiles;
 pub mod projects;
 pub mod proposals;
 pub mod runtime;
@@ -79,6 +81,8 @@ pub fn endpoint_directory() -> &'static Value {
             "verifiers": "/api/verifiers",
             "me_agents": "/api/me/agents",
             "me_tokens": "/api/me/tokens",
+            "me_profile": "/api/me/profile",
+            "contributor_profile": "/api/profiles/{member_id}",
             "verification_jobs": "/api/verification-jobs",
             "admin_overview": "/api/admin/overview",
             "admin_settings": "/api/admin/settings",

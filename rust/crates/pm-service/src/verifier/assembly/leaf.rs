@@ -1,17 +1,94 @@
 use super::*;
 
+/// Negate the whole frozen proposition, including all its binders. Keep the
+/// dependency hypotheses outside the negation and the original import policy.
+pub(in crate::verifier) fn assemble_refutation_obligation(
+    ctx: &LeafVerificationContext,
+    proof_body: &str,
+) -> Result<AssembledLeanLeaf, DomainError> {
+    let visible = visible_lean_source(proof_body)?;
+    if visible.split_whitespace().next() != Some("by")
+        || crate::mcp::skeleton::contains_placeholder_token(proof_body)?
+    {
+        return Err(DomainError::BadRequest(
+            "refutation requires a complete by proof without placeholders".into(),
+        ));
+    }
+    let stmt = normalize_statement(&ctx.statement, "node statement")?;
+    let mut negated = ctx.clone();
+    negated.statement = if stmt.starts_with("theorem ") {
+        let parsed = parse_theorem_statement(&stmt)
+            .ok_or_else(|| DomainError::BadRequest("invalid theorem statement syntax".into()))?;
+        format!("theorem {} : ¬ {}", parsed.name, parsed.type_expr())
+    } else {
+        format!("¬ {}", proposition_term(&stmt))
+    };
+    assemble_leaf(
+        &negated,
+        proof_body,
+        "",
+        None,
+        VerifierChannel::Default,
+        true,
+    )
+}
+
 /// Assembles a standalone Lean 4 leaf verification file for an MCP
-/// `submit_proof` / `verify_draft` request.
+/// `submit_proof` / `verify_draft` request on the default (`2 MiB`) channel.
 pub fn assemble_leaf_obligation(
     ctx: &LeafVerificationContext,
     proof_body: &str,
     helpers: &str,
     submitted_imports: Option<&[String]>,
 ) -> Result<AssembledLeanLeaf, DomainError> {
-    check_scoped_fragment(proof_body, "proof_body", false)?;
-    check_scoped_fragment(helpers, "helpers", true)?;
-    if !ctx.shared_prelude.trim().is_empty() {
-        check_scoped_fragment(&ctx.shared_prelude, "shared_prelude", true)?;
+    assemble_leaf_obligation_for_channel(
+        ctx,
+        proof_body,
+        helpers,
+        submitted_imports,
+        VerifierChannel::Default,
+    )
+}
+
+/// Assembles a standalone Lean 4 leaf verification file parameterized by
+/// [`VerifierChannel`]:
+/// - [`VerifierChannel::Default`]: `2 MiB` (`MAX_MERGED_SOURCE_BYTES`) with
+///   strict single-file fragment checks (100% zero regression).
+/// - [`VerifierChannel::Pmev`]: `8 MiB` (`MAX_PMEV_SINGLE_FILE_BYTES`) with
+///   isolated multi-file scope tolerance (`GRAYSCALE_CONTRACT v1`).
+pub fn assemble_leaf_obligation_for_channel(
+    ctx: &LeafVerificationContext,
+    proof_body: &str,
+    helpers: &str,
+    submitted_imports: Option<&[String]>,
+    channel: VerifierChannel,
+) -> Result<AssembledLeanLeaf, DomainError> {
+    assemble_leaf(ctx, proof_body, helpers, submitted_imports, channel, false)
+}
+
+fn assemble_leaf(
+    ctx: &LeafVerificationContext,
+    proof_body: &str,
+    helpers: &str,
+    submitted_imports: Option<&[String]>,
+    channel: VerifierChannel,
+    refutation: bool,
+) -> Result<AssembledLeanLeaf, DomainError> {
+    match channel {
+        VerifierChannel::Default => {
+            check_scoped_fragment(proof_body, "proof_body", false)?;
+            check_scoped_fragment(helpers, "helpers", true)?;
+            if !ctx.shared_prelude.trim().is_empty() {
+                check_scoped_fragment(&ctx.shared_prelude, "shared_prelude", true)?;
+            }
+        }
+        VerifierChannel::Pmev => {
+            check_pmev_single_file_fragment(proof_body, "proof_body", false)?;
+            check_pmev_single_file_fragment(helpers, "helpers", true)?;
+            if !ctx.shared_prelude.trim().is_empty() {
+                check_pmev_single_file_fragment(&ctx.shared_prelude, "shared_prelude", true)?;
+            }
+        }
     }
 
     let (effective_imports, allowed_imports) = leaf_imports(ctx, submitted_imports)?;
@@ -120,6 +197,9 @@ pub fn assemble_leaf_obligation(
     };
 
     let has_helpers = !helpers.trim().is_empty();
+    // Check conditional refutations against the complete implication chain
+    // elaborated independently of the local hypothesis names.
+    let needs_contract = has_helpers || (refutation && !dep_entries.is_empty());
     let contract_name = if use_root_section {
         "proofMeshRootFrozenContract"
     } else {
@@ -136,10 +216,14 @@ pub fn assemble_leaf_obligation(
                 "helpers must not declare `pmResult` because whole-task merge reserves `theorem pmResult` when the root theorem is named `goal`".into(),
             ));
         }
+    }
+    if needs_contract {
         let mut contract_parts: Vec<String> = dep_entries.into_iter().map(|(_, ty)| ty).collect();
         contract_parts.push(explicit_prop_type);
         let contract = contract_parts.join(" → ");
         source.push_str(&frozen_contract(contract_name, &contract));
+    }
+    if has_helpers {
         source.push_str("section ProofMeshHelpers\n");
         let clean_helpers = normalize_sublemma_hygiene(helpers);
         source.push_str(&clean_helpers);
@@ -157,7 +241,10 @@ pub fn assemble_leaf_obligation(
     }
 
     if has_helpers {
-        source.push_str("end ProofMeshHelpers\nexample : ");
+        source.push_str("end ProofMeshHelpers\n");
+    }
+    if needs_contract {
+        source.push_str("example : ");
         source.push_str(contract_name);
         source.push_str(" := @");
         source.push_str(&theorem_name);
@@ -172,9 +259,17 @@ pub fn assemble_leaf_obligation(
         source.push_str("\nend\n");
     }
 
-    if source.len() > MAX_MERGED_SOURCE_BYTES {
+    let max_source_bytes = match channel {
+        VerifierChannel::Default => MAX_MERGED_SOURCE_BYTES,
+        VerifierChannel::Pmev => pm_domain::MAX_PMEV_SINGLE_FILE_BYTES,
+    };
+    if source.len() > max_source_bytes {
+        let label = match channel {
+            VerifierChannel::Default => "the single-node assembled source limit of 2 MiB",
+            VerifierChannel::Pmev => "8 MiB PMEV grayscale single-file limit",
+        };
         return Err(DomainError::BadRequest(format!(
-            "assembled Lean obligation ({} bytes) exceeds 2 MiB merge limit ({MAX_MERGED_SOURCE_BYTES} bytes); shorten proof_body/helpers or decompose further",
+            "assembled Lean obligation ({} UTF-8 bytes) exceeds {label} ({max_source_bytes} bytes). Shorten the proof or helpers, or decompose further",
             source.len()
         )));
     }

@@ -12,6 +12,7 @@ mod model_tiers;
 pub use model_tiers::{ModelTierRow, TierSnapshot};
 pub mod notify;
 pub mod pool;
+pub mod profiles;
 pub mod reclaim;
 pub mod repo;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};

@@ -177,6 +177,85 @@ async fn confirmed_rejection_stays_terminal_after_a_missing_poll() {
 }
 
 #[tokio::test]
+async fn probe_timeout_job_and_submission_agree_without_changing_settlement() {
+    let probe = "probe exceeded its time budget";
+    for (operation, detail, expected) in [
+        ("submit_proof", probe, "VERIFIER_EXECUTION_TIMEOUT"),
+        ("verify_draft", probe, "VERIFIER_EXECUTION_TIMEOUT"),
+        ("submit_proof", "request timed out", "TRANSPORT_TIMEOUT"),
+        (
+            "verify_draft",
+            "draft verification lease expired",
+            "TRANSPORT_TIMEOUT",
+        ),
+    ] {
+        let Some(r) = rig().await else { return };
+        r.task("timeout-task").await;
+        r.open_node("timeout-task", "timeout").await;
+        let lease = r.claim("timeout", "Ada:1", "Ada", T0, 600.0).await;
+        let service = r.mcp_service();
+        let ada = prover_session("Ada", "1");
+        let mut args = mcp_submit_args(
+            "timeout",
+            "Ada:1",
+            "by decide",
+            Some(lease.lease_epoch),
+            Some("test"),
+        );
+        if operation == "verify_draft" {
+            args["mode"] = json!("draft");
+        }
+        let submitted = assert_tool_ok_json(
+            &mcp_call_tool(&service, &ada, "submit_proof", args, T0 + 1.).await,
+        );
+        let id = submitted["job_id"].as_str().unwrap();
+        if operation == "verify_draft" {
+            assert_eq!(r.verify_attempts_used("timeout").await, 1);
+            r.api
+                .set_draft_completed("infra_fault", Some("timeout"), detail);
+        } else {
+            *r.api.poll_result.lock().unwrap() = TrustedJobStatus::Completed {
+                outcome: "infra_fault".into(),
+                trusted: false,
+                verified: false,
+                failure_class: Some("timeout".into()),
+                receipt_json: json!({"worker_id": "w-test-1", "detail": detail}),
+            };
+        }
+        let public = service
+            .get_verification_job_http(&ada, id, T0 + 3.)
+            .await
+            .unwrap();
+        assert_eq!(public["result"]["error_code"], expected);
+        let key = json!({
+            "operation": operation, "node_id": "timeout", "agent_id": "Ada:1",
+            "lease_epoch": lease.lease_epoch, "submission_id": "test"
+        });
+        let history = assert_tool_ok_json(
+            &mcp_call_tool(&service, &ada, "get_verification_job", key, T0 + 4.).await,
+        );
+        assert_eq!(history["status"], "failed");
+        if expected == "VERIFIER_EXECUTION_TIMEOUT" {
+            for key in ["error_code", "legacy_error_code", "error"] {
+                assert_eq!(public["result"][key], history["result"][key]);
+            }
+        } else {
+            assert!(public["result"].get("legacy_error_code").is_none());
+            assert!(history["result"].get("error_code").is_none());
+        }
+        if operation == "verify_draft" {
+            assert_eq!(r.verify_attempts_used("timeout").await, 0);
+        }
+        let job = r.repo.get_external_job(id).await.unwrap().unwrap();
+        let stored: Value = serde_json::from_str(job.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(stored["execution_class"], "TRANSPORT");
+        assert_eq!(stored["retryable"], true);
+        assert!(stored.get("error_code").is_none());
+        r.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn external_verifier_compacted_replay_preserves_result_digest_and_budget() {
     for op in ["verify_draft", "submit_proof"] {
         let Some(r) = rig().await else { return };

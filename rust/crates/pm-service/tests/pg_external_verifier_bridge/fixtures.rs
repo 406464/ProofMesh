@@ -77,10 +77,9 @@ async fn rig() -> Option<BridgeRig> {
 async fn rig_with_connections(max_connections: u32) -> Option<BridgeRig> {
     let (pool, repo, cleanup) = fixture(max_connections).await?;
     let api = RecordingTrustedApi::new();
-    let bridge = Arc::new(ExternalVerifierBridge::new(
-        repo.clone(),
-        Arc::new(api.clone()),
-    ));
+    let bridge = Arc::new(
+        ExternalVerifierBridge::new(repo.clone(), Arc::new(api.clone())).with_pmev_admission(true),
+    );
     Some(BridgeRig {
         pool,
         repo,

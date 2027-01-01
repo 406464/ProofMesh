@@ -7,9 +7,14 @@ use crate::repo::nodes::execute_commit_verified_proof_in_tx;
 use crate::{DataError, PgRepositories};
 use pm_domain::{
     format_decomposition_job_result, format_verified_proof_job_result, CommitDecompositionRequest,
-    CommitVerifiedProofRequest, ExternalVerificationJobRecord,
+    ExternalVerificationJobRecord,
 };
+use sha2::{Digest, Sha256};
 use sqlx::Acquire;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 async fn fetch_job_unlocked(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -31,6 +36,7 @@ async fn update_pending_job(
         "UPDATE external_verification_jobs
          SET status = 'DONE',
              pending = FALSE,
+             payload_zst = NULL,
              result_json = $2,
              updated_at = $3
          WHERE job_id = $1 AND pending = TRUE
@@ -49,15 +55,19 @@ async fn update_pending_job(
 
 /// Savepoint-fenced leaf-proof settlement following the strictly acyclic lock
 /// order `nodes (asc) -> tasks -> external_verification_jobs`.
-pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_complete_job(
+pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_complete_job<'a>(
     repo: &PgRepositories,
-    commit_req: &CommitVerifiedProofRequest,
+    proof: impl Into<super::VerifiedProof<'a>>,
     job_id: &str,
     submission_id: &str,
     verifier_worker_id: Option<&str>,
     metrics: &pm_domain::VerificationMetrics,
     now: f64,
 ) -> Result<ExternalVerificationJobRecord, DataError> {
+    let super::VerifiedProof {
+        request: commit_req,
+        receipt,
+    } = proof.into();
     let started = std::time::Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     // Keep the node lock across rollback of a rejected proof. The conflict
@@ -65,14 +75,39 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
     lock_job_node(&mut tx, job_id).await?;
     let job = fetch_job_unlocked(&mut tx, job_id).await?;
     if !job.pending {
+        if let Some(receipt) = receipt {
+            super::record_late_formal(&mut tx, &job, receipt).await?;
+        }
         tx.commit().await?;
         return Ok(job);
     }
+    crate::repo::formal_compute::verify_decision(&mut tx, &job, receipt, true, verifier_worker_id)
+        .await?;
     let payload: serde_json::Value = serde_json::from_str(&job.payload_json)
         .map_err(|_| DataError::Decode("invalid proof payload".into()))?;
+    let body_matches = match payload
+        .get("proof_body")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(stored_body) => stored_body == commit_req.proof_body,
+        None => payload
+            .get("proof_body_sha256")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|digest| digest == sha256_hex(commit_req.proof_body.as_bytes())),
+    };
+    let helpers_matches = match payload.get("helpers").and_then(serde_json::Value::as_str) {
+        Some(stored_helpers) => stored_helpers == commit_req.helpers,
+        None => match payload
+            .get("helpers_sha256")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(digest) => digest == sha256_hex(commit_req.helpers.as_bytes()),
+            None => commit_req.helpers.is_empty(),
+        },
+    };
     if job.operation != "submit_proof"
-        || payload["proof_body"].as_str() != Some(commit_req.proof_body.as_str())
-        || payload["helpers"].as_str().unwrap_or_default() != commit_req.helpers
+        || !body_matches
+        || !helpers_matches
         || payload
             .get("imports")
             .is_some_and(|v| v != &serde_json::json!(commit_req.imports))
@@ -104,13 +139,14 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
         false,
     )
     .await;
+    let req = Some(job.verifier_request_json.as_str());
     match commit_res {
         Ok((outcome, settled_at)) => {
             let result_json =
                 format_verified_proof_job_result(Ok(&outcome), submission_id, verifier_worker_id);
             let result_json = metrics.attach_json(result_json);
             if let Some(settled) =
-                update_pending_job(&mut sp, job_id, None, &result_json, settled_at).await?
+                update_pending_job(&mut sp, job_id, req, &result_json, settled_at).await?
             {
                 repo.enqueue_points_claim(
                     &mut sp,
@@ -141,7 +177,7 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
                 format_verified_proof_job_result(Err(&msg), submission_id, verifier_worker_id);
             let result_json = metrics.attach_json(result_json);
             if let Some(settled) =
-                update_pending_job(&mut tx, job_id, None, &result_json, checked_at).await?
+                update_pending_job(&mut tx, job_id, req, &result_json, checked_at).await?
             {
                 end_failed_proof(&mut tx, &settled, checked_at).await?;
                 record_external_verification_run(&mut tx, &settled, &result_json, checked_at)

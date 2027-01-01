@@ -167,6 +167,14 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/verifiers", read_route!(routes::live::verifiers_pool))
             .route("/api/dispatch/queue", read_route!(routes::dispatch::queue));
     }
+    if state.profiles().is_some() {
+        app = app
+            .route("/api/me/profile", any(routes::profiles::mine))
+            .route(
+                "/api/profiles/{member_id}",
+                read_route_with_path!(routes::profiles::visitor),
+            );
+    }
     if routes.contains(&RouteGroup::ModelsTiers) {
         app = app.route(
             RouteGroup::ModelsTiers.path(),
@@ -374,6 +382,17 @@ pub fn build_router(state: AppState) -> Router {
             "/internal/verifiers/quarantine",
             post_route!(routes::account::internal_verifier_quarantine),
         );
+        if state.formal_compute.is_some() {
+            app = app
+                .route(
+                    "/api/internal/verifiers/formal/permit",
+                    post_route!(routes::formal_compute::permit),
+                )
+                .route(
+                    "/api/internal/verifiers/formal/decide",
+                    post_route!(routes::formal_compute::decide),
+                );
+        }
     }
     if state.multi_merge().is_some() {
         app = app
