@@ -68,7 +68,7 @@ async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
     let cfg = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", &db.dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", db.schema.as_deref().unwrap()),
-        ("PROOFMESH_CAPABILITIES", "tasks,admin-control"),
+        ("PROOFMESH_CAPABILITIES", "tasks,planner,admin-control"),
         ("PROOFMESH_RUST_BACKGROUND_TASKS", "false"),
         ("PROOFMESH_RUST_MEMBER_TOKENS", &tokens),
         ("PROOFMESH_TOKEN", HOST),
@@ -168,7 +168,7 @@ async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
     check(grant("leased", MEMBER), 503).await;
     check(grant("leased", OTHER), 403).await;
     check(grant("initial", MEMBER), 403).await;
-    signed_grants(&cfg, &pool).await;
+    signed_grants(&cfg, &pool, &origin).await;
     let mut obsolete = leased.clone();
     obsolete["snapshot_id"] = json!("obsolete");
     check(register(&obsolete).bearer_auth(ADMIN), 200).await;
@@ -263,7 +263,7 @@ async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
 
 // Reuse the migrated database and real authorization service. Only the GitHub
 // API origin and its credential are replaced by an isolated HTTP fixture.
-async fn signed_grants(cfg: &HostConfig, pool: &pm_data::PgPoolHandle) {
+async fn signed_grants(cfg: &HostConfig, pool: &pm_data::PgPoolHandle, policy_origin: &str) {
     use super::{
         runtime_info, token_config, HealthExtras, RegistryService, ServiceRegistry, TierConfig,
     };
@@ -331,6 +331,72 @@ async fn signed_grants(cfg: &HostConfig, pool: &pm_data::PgPoolHandle) {
     for token in [DRAFT, OTHER, THIRD, HOST] {
         check(grant(token), 403).await;
     }
+    unowned_task_membership(policy_origin, &origin).await;
+}
+
+// Both routers use the same migrated database. The cache router only replaces
+// GitHub's asset redirect with a loopback fixture.
+async fn unowned_task_membership(policy_origin: &str, cache_origin: &str) {
+    let client = Client::builder().no_proxy().build().unwrap();
+    let policy = |token: &str, body: Value| {
+        client
+            .post(format!("{policy_origin}/api/tasks/demo/policy"))
+            .bearer_auth(token)
+            .json(&body)
+    };
+    let list = || {
+        client
+            .get(format!(
+                "{cache_origin}/api/olean-cache/snapshots?task_id=demo"
+            ))
+            .bearer_auth(THIRD)
+    };
+    let grant = || {
+        client
+            .post(format!(
+                "{cache_origin}/api/olean-cache/snapshots/initial/grant"
+            ))
+            .bearer_auth(THIRD)
+            .json(&json!({}))
+    };
+    let status =
+        |request: RequestBuilder| async move { request.send().await.unwrap().status().as_u16() };
+
+    assert_eq!(
+        status(policy(OWNER, json!({"owner_planner":null}))).await,
+        200
+    );
+    assert_eq!(status(policy(THIRD, json!({"priority":1}))).await, 200);
+    for body in [
+        json!({"owner_planner":"Third"}),
+        json!({"co_planners":["Third"]}),
+    ] {
+        assert_eq!(status(policy(THIRD, body)).await, 403);
+        assert_eq!(check(list(), 200).await["snapshots"], json!([]));
+        check(grant(), 403).await;
+    }
+
+    assert_eq!(
+        status(policy(ADMIN, json!({"owner_planner":"Third"}))).await,
+        200
+    );
+    assert!(check(list(), 200).await["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["snapshot_id"] == "initial"));
+    assert_eq!(
+        check(grant(), 200).await["assets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        status(policy(THIRD, json!({"owner_planner":"Plan"}))).await,
+        200
+    );
+    check(grant(), 403).await;
 }
 
 #[tokio::test]
