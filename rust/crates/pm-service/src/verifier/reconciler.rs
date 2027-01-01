@@ -7,6 +7,7 @@ mod delivery;
 mod diagnostics;
 mod dispatch;
 mod fault;
+mod followup;
 mod implicit;
 mod leaf;
 mod merge;
@@ -16,13 +17,16 @@ mod trusted;
 pub use merge::{MergeSweep, PENDING_POLL_MIN_INTERVAL as MERGE_POLL_MIN_INTERVAL};
 
 use super::{
+    assembly::package_pmev_dag_modules,
     client::{
-        extract_peak_rss_mb, is_same_host_plan_size_rejection, is_valid_verifier_identifier,
-        ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
+        check_pmev_dag_body_size, check_pmev_lean_body_size, extract_peak_rss_mb,
+        is_same_host_plan_size_rejection, is_valid_verifier_identifier, ExternalVerifierApi,
+        TrustedJobStatus, VerifierDagPayload, VerifierLeanPayload, VerifierRequestEnvelope,
     },
     import_hints::assemble_with_hint,
-    is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
-    McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
+    is_lean_l1_capability, is_lean_verified_proof_capability, ExternalVerifierRuntime,
+    McpDecompositionDispatchInput, McpDecompositionOutcome, McpProofDispatchInput,
+    ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
 use crate::metrics::{ImportPath, ImportProfile, LeanImportMetrics};
 use async_trait::async_trait;
@@ -30,15 +34,69 @@ use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
     CommitDecompositionRequest, CommitVerifiedProofRequest, CreateExternalVerificationJobRequest,
     DomainError, ExternalVerificationJobRecord, ImplicitSubmission, PublicVerificationJobRecord,
-    SubmissionReceiptKey,
+    SubmissionReceiptKey, VerifierChannel, MAX_DEFAULT_SINGLE_FILE_BYTES, PMEV_DAG_L2_CAPABILITY,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
+const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+const MAX_DECODED_ZST_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+const INLINE_PROOF_JSON_THRESHOLD_BYTES: usize = 65_536;
+
+/// Ephemeral zstd-compressed payload stored in `external_verification_jobs.payload_zst`
+/// while `pending = TRUE` and wiped (`payload_zst = NULL`) atomically on settlement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum PmevZstEnvelope {
+    SingleFile {
+        lean_payload: VerifierLeanPayload,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_proof_body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_helpers: Option<String>,
+    },
+    Dag {
+        dag_payload: VerifierDagPayload,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_proof_body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_helpers: Option<String>,
+    },
+}
+
+pub(crate) fn encode_pmev_zst(envelope: &PmevZstEnvelope) -> Result<Vec<u8>, DomainError> {
+    let raw = serde_json::to_vec(envelope)
+        .map_err(|e| DomainError::Internal(format!("serialize PMEV zst payload: {e}")))?;
+    zstd::encode_all(std::io::Cursor::new(raw), ZSTD_COMPRESSION_LEVEL)
+        .map_err(|e| DomainError::Internal(format!("compress PMEV zst payload: {e}")))
+}
+
+pub(crate) fn decode_pmev_zst(compressed: &[u8]) -> Result<PmevZstEnvelope, DomainError> {
+    let decoder = zstd::Decoder::new(std::io::Cursor::new(compressed))
+        .map_err(|e| DomainError::Internal(format!("init PMEV zst decoder: {e}")))?;
+    let mut limited = decoder.take((MAX_DECODED_ZST_PAYLOAD_BYTES + 1) as u64);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| DomainError::Internal(format!("decompress PMEV zst payload: {e}")))?;
+    if out.len() > MAX_DECODED_ZST_PAYLOAD_BYTES {
+        return Err(DomainError::Internal(
+            "decompressed PMEV zst payload exceeded 32 MiB safety bound".into(),
+        ));
+    }
+    serde_json::from_slice(&out)
+        .map_err(|e| DomainError::Internal(format!("parse PMEV zst payload: {e}")))
+}
+
 // Allow the verifier HTTP call (15s timeout) to finish before crash recovery.
 const DISPATCH_TIMEOUT_SECS: f64 = 30.0;
+// Explicit PMEV enqueue may take 50s, followed by a status probe. A draft
+// must not be retired by a racing 404 while the original call is in flight.
+const PMEV_DISPATCH_TIMEOUT_SECS: f64 = 90.0;
 // Bounded inline wait for decomposition glue verification before returning a
 // retryable pending response (`decompose_node` contract). Kept well below
 // `pm-router`'s 30s hard request timeout so slow enqueue + poll never loses
@@ -127,9 +185,11 @@ fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
 /// Bridges `ExternalVerifierRepository` (PG16) and `ExternalVerifierApi`
 /// (unified `pm-verifier-server`).
 pub struct ExternalVerifierBridge<R> {
+    formal: Option<super::client::formal::FormalDispatch>,
     repo: R,
     api: Arc<dyn ExternalVerifierApi>,
     import_metrics: Arc<LeanImportMetrics>,
+    pmev_admission: bool,
     glue_inline_wait: Duration,
     delivery_project: Option<String>,
 }
@@ -137,12 +197,37 @@ pub struct ExternalVerifierBridge<R> {
 impl<R> ExternalVerifierBridge<R> {
     pub fn new(repo: R, api: Arc<dyn ExternalVerifierApi>) -> Self {
         Self {
+            formal: None,
             repo,
             api,
             import_metrics: Arc::default(),
+            pmev_admission: false,
             glue_inline_wait: DEFAULT_GLUE_INLINE_WAIT,
             delivery_project: None,
         }
+    }
+
+    /// Only controls new explicit PMEV reservations, never polling or recovery.
+    pub fn with_pmev_admission(mut self, enabled: bool) -> Self {
+        self.pmev_admission = enabled;
+        self
+    }
+
+    pub fn with_formal_compute(
+        mut self,
+        config: Option<&crate::formal_compute::FormalComputeConfig>,
+        trusted: Option<&super::TrustedVerifierConfig>,
+    ) -> Result<Self, String> {
+        if let Some(cfg) = config {
+            self.formal = Some(super::client::formal::FormalDispatch::new(
+                &cfg.project_id,
+                &cfg.center_id,
+                &cfg.worker_id,
+                &cfg.reviewer_member,
+                trusted.ok_or("formal compute requires a configured verifier")?,
+            )?);
+        }
+        Ok(self)
     }
 
     pub fn with_import_metrics(mut self, metrics: Arc<LeanImportMetrics>) -> Self {
@@ -207,8 +292,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .external_job_clock_now(now)
                 .await
                 .map_err(DataError::into_domain)?;
-            if checked_now - job.created_at <= DISPATCH_TIMEOUT_SECS {
-                let _ = self.repo.touch_external_job(&job.job_id, now).await;
+            let grace = if job.verifier_channel == "pmev" {
+                PMEV_DISPATCH_TIMEOUT_SECS
+            } else {
+                DISPATCH_TIMEOUT_SECS
+            };
+            if checked_now - job.created_at <= grace {
+                let _ = self.repo.rotate_external_job(&job.job_id, now).await;
                 return Ok(job.to_public());
             }
         }
@@ -240,14 +330,62 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if self.delivery_project.is_some() {
             return 0;
         }
-        let sweep_started = std::time::Instant::now();
-        let Ok(jobs) = self.repo.list_pending_jobs_for_reconciliation(64).await else {
+        let jobs = if self.api.router_notifications() {
+            self.repo.list_pending_routed_jobs().await
+        } else {
+            self.repo.list_pending_jobs_for_reconciliation(64).await
+        };
+        let Ok(jobs) = jobs else {
             tracing::warn!("failed to list pending external verification jobs");
             return 0;
         };
+        if !self.api.router_notifications() && self.formal.is_some() {
+            let (count, _) = tokio::join!(
+                self.sweep_jobs(jobs, now, should_stop),
+                self.sweep_followups(false, now, should_stop),
+            );
+            return count;
+        }
+        if !self.api.router_notifications() {
+            return self.sweep_jobs(jobs, now, should_stop).await;
+        }
+        // Preserve a dedicated primary-proof lane. A stalled draft pool or
+        // unresponsive notification endpoint must not block the first poll.
+        let mut lanes = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for job in jobs {
+            let lane = match (job.operation.as_str(), job.verifier_channel.as_str()) {
+                ("submit_proof", "default") => 0,
+                ("verify_draft", "default") => 1,
+                (_, "pmev") => 2,
+                _ => 3,
+            };
+            lanes[lane].push(job);
+        }
+        let [primary, drafts, pmev, other] = lanes;
+        let (a, b, c, d, _, _) = tokio::join!(
+            self.sweep_jobs(primary, now, should_stop),
+            self.sweep_jobs(drafts, now, should_stop),
+            self.sweep_jobs(pmev, now, should_stop),
+            self.sweep_jobs(other, now, should_stop),
+            self.sweep_followups(true, now, should_stop),
+            self.sweep_followups(false, now, should_stop),
+        );
+        a + b + c + d
+    }
+
+    async fn sweep_jobs(
+        &self,
+        jobs: Vec<ExternalVerificationJobRecord>,
+        now: f64,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> usize {
+        let sweep_started = std::time::Instant::now();
         let mut settled = 0;
         for job in jobs {
-            if should_stop() {
+            if should_stop()
+                || (self.api.router_notifications()
+                    && sweep_started.elapsed() > Duration::from_secs(3))
+            {
                 break;
             }
             let job_id = job.job_id.clone();
@@ -264,7 +402,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     );
                     let touch_at =
                         (now + sweep_started.elapsed().as_secs_f64()).max(prev_updated_at + 1.0);
-                    if let Err(touch_err) = self.repo.touch_external_job(&job_id, touch_at).await {
+                    if let Err(touch_err) = self.repo.rotate_external_job(&job_id, touch_at).await {
                         tracing::warn!(
                             job_id = %job_id,
                             error = %touch_err,

@@ -50,6 +50,8 @@ pub enum DomainError {
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
+    TooManyRequests(String),
+    #[error("{0}")]
     ServiceUnavailable(String),
     #[error("{0}")]
     Internal(String),
@@ -146,6 +148,7 @@ mod tests {
 mod account;
 pub mod assembly;
 pub mod checkpoint;
+mod compute_permit;
 pub mod error_boundary;
 pub mod event_stream;
 mod external_verifier;
@@ -163,6 +166,7 @@ mod replan_budget;
 pub mod runtime_meta;
 pub use account::*;
 pub use checkpoint::*;
+pub use compute_permit::*;
 pub use error_boundary::*;
 pub use external_verifier::*;
 pub use metrics::*;
@@ -194,6 +198,9 @@ mod record_tests {
         );
     }
 }
+
+pub mod pmev_grayscale;
+pub use pmev_grayscale::*;
 
 mod task_tree;
 pub use task_tree::{TaskTreeQuery, TreePageQuery};

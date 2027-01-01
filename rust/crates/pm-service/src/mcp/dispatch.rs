@@ -239,7 +239,23 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 // are logged server-side (inside the active `pm_req` span with
                 // request_id) and never returned to MCP callers (#807 / #876).
                 let projection = pm_domain::project_client_error(&err);
-                if projection.redacted_for_client {
+                if !projection.redacted_for_client {
+                    for (code, retryable) in pm_domain::PMEV_STRUCTURED_ERROR_CODES {
+                        if let Some(rest) = projection.client_message.strip_prefix(code) {
+                            let detail = pm_domain::clean_pmev_structured_detail(rest);
+                            return tool_ok(
+                                rpc_id,
+                                &json!({
+                                    "ok": false,
+                                    "error": code,
+                                    "error_code": code,
+                                    "retryable": retryable,
+                                    "message": if detail.is_empty() { code } else { detail },
+                                }),
+                            );
+                        }
+                    }
+                } else {
                     tracing::error!(
                         target: "proofmesh.mcp",
                         kind = ?projection.kind,

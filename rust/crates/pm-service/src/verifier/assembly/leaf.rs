@@ -23,18 +23,47 @@ pub(in crate::verifier) fn assemble_refutation_obligation(
     } else {
         format!("¬ {}", proposition_term(&stmt))
     };
-    assemble_leaf(&negated, proof_body, "", None, true)
+    assemble_leaf(
+        &negated,
+        proof_body,
+        "",
+        None,
+        VerifierChannel::Default,
+        true,
+    )
 }
 
 /// Assembles a standalone Lean 4 leaf verification file for an MCP
-/// `submit_proof` / `verify_draft` request.
+/// `submit_proof` / `verify_draft` request on the default (`2 MiB`) channel.
 pub fn assemble_leaf_obligation(
     ctx: &LeafVerificationContext,
     proof_body: &str,
     helpers: &str,
     submitted_imports: Option<&[String]>,
 ) -> Result<AssembledLeanLeaf, DomainError> {
-    assemble_leaf(ctx, proof_body, helpers, submitted_imports, false)
+    assemble_leaf_obligation_for_channel(
+        ctx,
+        proof_body,
+        helpers,
+        submitted_imports,
+        VerifierChannel::Default,
+    )
+}
+
+/// Assembles a standalone Lean 4 leaf verification file parameterized by
+/// [`VerifierChannel`]:
+/// - [`VerifierChannel::Default`]: `2 MiB` (`MAX_MERGED_SOURCE_BYTES`) with
+///   strict single-file fragment checks (100% zero regression).
+/// - [`VerifierChannel::Pmev`]: `8 MiB` (`MAX_PMEV_SINGLE_FILE_BYTES`) with
+///   isolated multi-file scope tolerance (`GRAYSCALE_CONTRACT v1`).
+pub fn assemble_leaf_obligation_for_channel(
+    ctx: &LeafVerificationContext,
+    proof_body: &str,
+    helpers: &str,
+    submitted_imports: Option<&[String]>,
+    channel: VerifierChannel,
+) -> Result<AssembledLeanLeaf, DomainError> {
+    assemble_leaf(ctx, proof_body, helpers, submitted_imports, channel, false)
 }
 
 fn assemble_leaf(
@@ -42,12 +71,24 @@ fn assemble_leaf(
     proof_body: &str,
     helpers: &str,
     submitted_imports: Option<&[String]>,
+    channel: VerifierChannel,
     refutation: bool,
 ) -> Result<AssembledLeanLeaf, DomainError> {
-    check_scoped_fragment(proof_body, "proof_body", false)?;
-    check_scoped_fragment(helpers, "helpers", true)?;
-    if !ctx.shared_prelude.trim().is_empty() {
-        check_scoped_fragment(&ctx.shared_prelude, "shared_prelude", true)?;
+    match channel {
+        VerifierChannel::Default => {
+            check_scoped_fragment(proof_body, "proof_body", false)?;
+            check_scoped_fragment(helpers, "helpers", true)?;
+            if !ctx.shared_prelude.trim().is_empty() {
+                check_scoped_fragment(&ctx.shared_prelude, "shared_prelude", true)?;
+            }
+        }
+        VerifierChannel::Pmev => {
+            check_pmev_single_file_fragment(proof_body, "proof_body", false)?;
+            check_pmev_single_file_fragment(helpers, "helpers", true)?;
+            if !ctx.shared_prelude.trim().is_empty() {
+                check_pmev_single_file_fragment(&ctx.shared_prelude, "shared_prelude", true)?;
+            }
+        }
     }
 
     let (effective_imports, allowed_imports) = leaf_imports(ctx, submitted_imports)?;
@@ -218,9 +259,17 @@ fn assemble_leaf(
         source.push_str("\nend\n");
     }
 
-    if source.len() > MAX_MERGED_SOURCE_BYTES {
+    let max_source_bytes = match channel {
+        VerifierChannel::Default => MAX_MERGED_SOURCE_BYTES,
+        VerifierChannel::Pmev => pm_domain::MAX_PMEV_SINGLE_FILE_BYTES,
+    };
+    if source.len() > max_source_bytes {
+        let label = match channel {
+            VerifierChannel::Default => "the single-node assembled source limit of 2 MiB",
+            VerifierChannel::Pmev => "8 MiB PMEV grayscale single-file limit",
+        };
         return Err(DomainError::BadRequest(format!(
-            "assembled Lean obligation ({} UTF-8 bytes) exceeds the single-node assembled source limit of 2 MiB ({MAX_MERGED_SOURCE_BYTES} bytes). Shorten the proof or helpers, or decompose further",
+            "assembled Lean obligation ({} UTF-8 bytes) exceeds {label} ({max_source_bytes} bytes). Shorten the proof or helpers, or decompose further",
             source.len()
         )));
     }

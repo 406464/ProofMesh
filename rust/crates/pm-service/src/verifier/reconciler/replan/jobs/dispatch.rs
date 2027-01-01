@@ -90,6 +90,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     verifier_request_json: request_json.clone(),
                     lease_ttl_seconds: 0.0,
                     now: input.now + started.elapsed().as_secs_f64(),
+                    ..Default::default()
                 })
                 .await
                 .map_err(DataError::into_domain)?;
@@ -246,6 +247,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             self.import_metrics.record(ImportPath::Replan, profile);
             match self.api.enqueue_trusted_lean(payload).await {
                 Ok(_) => {}
+                Err(err) if reservation.inserted && is_confirmed_unsent(&err) => {
+                    let fault = unsent_replan_fault(&payload.request.request_id);
+                    return self
+                        .complete_mcp_fault(job, &fault.to_string(), now)
+                        .await
+                        .map(Some);
+                }
                 Err(err @ (DomainError::BadRequest(_) | DomainError::Conflict(_))) => {
                     let mut fault = replan_fault(
                         &payload.request.request_id,
