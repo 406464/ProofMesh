@@ -161,6 +161,7 @@ mod external_verifier;
 pub mod lean_diagnostics;
 mod metrics;
 pub mod multi_merge;
+pub mod olean;
 mod planner;
 pub mod planner_flow;
 pub mod profiles;

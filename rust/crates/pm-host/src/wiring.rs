@@ -777,6 +777,7 @@ struct WiredServices {
     planner_flow: Option<Arc<pm_service::planner_flow::PlannerFlow>>,
     profiles: Option<Arc<pm_service::profiles::ProfileService>>,
     points: Option<Arc<pm_service::points::PointsRuntime>>,
+    olean: Option<Arc<pm_service::olean::OleanService>>,
     projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     web: Option<Arc<dyn WebFlow>>,
     read: Arc<dyn ReadService>,

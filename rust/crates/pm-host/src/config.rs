@@ -150,6 +150,8 @@ pub struct HostConfig {
     /// `None` when neither is set; setting only one is a configuration error.
     pub github_client_id: Option<String>,
     pub github_client_secret: Option<String>,
+    pub olean_cache_token: Option<String>,
+    pub olean_grants_per_hour: u32,
     pub public_dashboard: bool,
     pub host_token: Option<String>,
     pub member_tokens: Vec<StaticMemberToken>,
@@ -745,6 +747,15 @@ impl HostConfig {
             github_origin,
             github_client_id,
             github_client_secret,
+            olean_cache_token: lookup("PROOFMESH_OLEAN_CACHE_TOKEN")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
+            olean_grants_per_hour: lookup("PROOFMESH_OLEAN_GRANTS_PER_HOUR")
+                .unwrap_or_else(|| "30".into())
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=10000).contains(n))
+                .ok_or_else(|| "PROOFMESH_OLEAN_GRANTS_PER_HOUR must be in 1..=10000".to_owned())?,
             public_dashboard: match lookup("PROOFMESH_RUST_PUBLIC_DASHBOARD")
                 .map(|value| value.trim().to_lowercase())
             {

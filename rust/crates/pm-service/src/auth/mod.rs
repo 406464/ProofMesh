@@ -57,6 +57,8 @@ pub enum ReadRoute {
     ModelTiers,
     SiteNotices,
     Notices,
+    /// Named cache readers, including trusted verifiers. Service checks scope.
+    OleanCache,
     Tasks,
     /// Public and member read-only browsing on `/api/v4/projects` (#969).
     ProjectsRead,

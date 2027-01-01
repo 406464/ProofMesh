@@ -191,6 +191,21 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/notices", read_route!(routes::live::agent_notices));
     }
     let has_tasks_read = routes.contains(&RouteGroup::Tasks);
+    if has_tasks_read {
+        app = app.route(
+            "/api/olean-cache/snapshots",
+            read_route!(routes::olean::list),
+        );
+    }
+    // Reserving a grant writes the quota table. Never expose it in core-read.
+    if has_tasks_read
+        && (routes.contains(&RouteGroup::Mcp) || routes.contains(&RouteGroup::AdminControl))
+    {
+        app = app.route(
+            "/api/olean-cache/snapshots/{snapshot_id}/grant",
+            post_route_with_path!(routes::olean::grant),
+        );
+    }
     let has_planner = routes.contains(&RouteGroup::Planner);
     if has_tasks_read && has_planner {
         app = app.route(
@@ -375,6 +390,18 @@ pub fn build_router(state: AppState) -> Router {
                 read_route!(routes::account::admin_overview),
             )
             .route("/api/admin/settings", any(routes::account::admin_settings))
+            .route(
+                "/api/admin/olean-cache/snapshots",
+                post_route!(routes::olean::register),
+            )
+            .route(
+                "/api/admin/olean-cache/snapshots/{snapshot_id}/revoke",
+                post_route_with_path!(routes::olean::revoke),
+            )
+            .route(
+                "/api/admin/olean-cache/tasks/{task_id}/access",
+                post_route_with_path!(routes::olean::set_task_access),
+            )
             .route(
                 "/api/admin/model-tiers",
                 read_route!(routes::model_tiers::admin_model_tiers),

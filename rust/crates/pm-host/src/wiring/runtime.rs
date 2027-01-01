@@ -495,6 +495,11 @@ async fn build_with_github(
                 )) as Arc<dyn pm_service::formal_compute::FormalComputeApi>
             });
             let projects = Arc::new(projects_svc);
+            let olean = Arc::new(pm_service::olean::OleanService::github(
+                Arc::new(repositories.clone()),
+                config.olean_cache_token.clone(),
+                config.olean_grants_per_hour,
+            )?);
             let profiles = Arc::new(pm_service::profiles::ProfileService::new(Arc::new(
                 repositories.clone(),
             )));
@@ -513,6 +518,7 @@ async fn build_with_github(
             WiredServices {
                 profiles: Some(profiles),
                 points: Some(points),
+                olean: Some(olean),
                 projects: Some(projects),
                 web,
                 read,
@@ -530,6 +536,7 @@ async fn build_with_github(
         None if config.allow_unwired => WiredServices {
             profiles: None,
             points: None,
+            olean: None,
             projects: None,
             web: None,
             read: Arc::new(UnwiredReadService),
@@ -562,6 +569,7 @@ async fn build_with_github(
             .flatten()
     });
     let state = AppState::new(wired.read)
+        .with_olean(wired.olean)
         .with_projects(wired.projects)
         .with_profiles(wired.profiles)
         .with_github_web(wired.web)

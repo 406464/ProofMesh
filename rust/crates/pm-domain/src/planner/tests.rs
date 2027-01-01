@@ -70,7 +70,16 @@ fn ownership_check_matches_assert_can_manage_task() {
         Err(DomainError::Forbidden(_))
     ));
     assert!(check_can_manage_task(&other_planner, None, &[], false).is_ok());
-    assert!(check_can_manage_task(&other_planner, None, &[], true).is_ok());
+    assert!(matches!(
+        check_can_manage_task(&other_planner, None, &[], true),
+        Err(DomainError::Forbidden(_))
+    ));
+    assert!(matches!(
+        check_can_manage_task(&co, None, &["bob".into()], true),
+        Err(DomainError::Forbidden(_))
+    ));
+    assert!(check_can_manage_task(&admin, None, &[], true).is_ok());
+    assert!(check_can_manage_task(&host_token, None, &[], true).is_ok());
 
     let prover = PlannerActor {
         role: "prover".into(),

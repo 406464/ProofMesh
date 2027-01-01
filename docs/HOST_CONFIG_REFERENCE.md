@@ -27,6 +27,29 @@
 - **内部 Verifier 隔离回调（`POST /internal/verifiers/quarantine`）**：当配置 `PM_VERIFY_QUARANTINE_TOKEN` 时自动挂载，供统一 `pm-verifier-server` 上报负向金丝雀异常时即时隔离对应 PAT。反向代理不得公网暴露 `/internal/*`。
 - **根路径安装器跳转（`/install.sh`、`/install.ps1`）**：随 `runtime` 路由组（属 `core-read` 默认组）挂载，返回 HTTP `307` 重定向至 `/client/v3/install.sh` 与 `/client/v3/install.ps1`。
 
+### Lean 缓存快照
+
+执行数据库迁移后，`tasks` 路由组挂载 `GET /api/olean-cache/snapshots`。可按 `task_id`、`project_id` 筛选。响应仅列出当前具名成员可访问的快照元数据，不含资产 URL。纯草稿验证器、受限实例、匿名调用和无成员身份的 Host 令牌均不能读取或换签。
+
+启用 `tasks` 并同时启用 `mcp` 或 `admin-control` 后可向 `POST /api/olean-cache/snapshots/{snapshot_id}/grant` 提交 JSON 空对象。默认的 `core-read` 不提供写入额度记录的换签接口。每次申请一份快照消耗一份成员额度，向 GitHub 请求前即预留。拒绝访问和缺少配置不消耗额度。上游失败仍计一次，以免重复触发换签。额度耗尽时返回 429 和 `Retry-After`。公开基座使用固定的 GitHub Release 链接，私有快照只接受指向 `objects.githubusercontent.com` 或 `release-assets.githubusercontent.com` 的 HTTPS 302 预签链接，其他响应一律返回 502。客户端下载时不得向 GitHub 转发成员凭据。
+
+仅 `admin-control` 提供管理员登记接口 `POST /api/admin/olean-cache/snapshots`，接收 [Registration](../rust/crates/pm-domain/src/olean.rs) 对应的 JSON。登记前由管理员核对已发布的仓库、标签、资产编号以及实测长度和摘要。登记只验证元数据结构，不主动下载或验证二进制。快照编号不可复用。登记不修改任务策略。`admin-control` 另提供两项管理员操作。
+
+- `POST /api/admin/olean-cache/tasks/{task_id}/access` 接收 `{"olean_access":"active_claimers"}`。任务默认 `planners_only`。需要向证明者开放时，管理员显式选择 `active_claimers` 或 `project_members`。前者只额外允许持有效租约的成员，后者只额外允许对应项目成员。两种条件互不代替，快照也必须声明相同策略。登记更严格的 `planners_only` 切片不影响同题其他切片，放宽任务策略也不会把这种切片开放给普通证明者。
+- `POST /api/admin/olean-cache/snapshots/{snapshot_id}/revoke` 接收 `{}`。吊销适用于任务、独立项目和基座快照。可重复调用。对应任务或项目存续期间，吊销记录和原编号保留，后续登记或重新开放任务均不能恢复该编号。重规划前先逐一吊销作废快照并核对列表，再登记新版本。仅收紧任务策略会暂停对应成员的访问，恢复原策略后未吊销的快照仍可访问。公开基座的 GitHub 公共链接不会因此失效。
+
+访问规则如下。
+
+- 任务没有负责人时，只有管理员或未绑定成员的 Host 令牌可指派首任负责人或修改共同规划者。具名规划者仍可调整这类任务的优先级等非成员字段。任务已有负责人时，负责人也可调整成员。
+- 私有任务允许管理员、受信验证器、该题负责人及共同规划者。任务缺少负责人时，规划者仍须有明确的共同规划关系，或另有符合该切片策略的证明者资格。独立项目快照默认只向项目内的规划者、管理员及受信验证器开放。若该快照声明 `project_members`，同时允许项目内具备证明者资格的成员。收紧独立项目快照时，先吊销原编号，再使用新编号登记更严格的切片。
+- 若管理员为具名证明者开放 `active_claimers` 或 `project_members`，换签时检查对应题目的活跃租约或登记项目的成员关系。规划者也可凭相同的证明者资格获取其不负责的任务快照。签发前再次检查。回收资格可阻止新换签，已发放的 GitHub 链接在过期前仍可能有效。
+- 发回短链前重新核对成员凭据和角色。快照数据库仅保存元数据与编号。应用日志记录换签成员、快照编号与链接解析结果，不记录短链、凭据或上游响应体。
+- v1 登记需要一个 `olean-manifest.v1.json` 及 1 至 63 个从 `part-0001.olean.tar.gz` 起连续编号的分片。每件上限 180 MiB，含清单合计上限 8 GiB。客户端安装还要检查清单内的单文件布局声明。
+- 同一 Host 最多并发请求 16 个私有链接。每份快照通常并发 4 个，超过 32 件且首个请求占位后仍有至少 8 个空位时可并发 8 个。每完成一个请求就补一个，返回顺序与登记一致。
+- 私有快照先等待本机首个请求空位，3 秒内没有空位则返回 502，不扣额度。获得空位后预留一份额度，上游失败仍计一次。排队、预留和解析链接共用 25 秒预算，每个上游请求最多 8 秒。单片链接失效后重新申请整份快照也遵守此规则。
+- 若等待数据库额度行锁时请求超时，解锁后预留会回滚。若数据库已经收到提交指令，超时或断线仍可能扣除一次额度，具体以数据库记录为准。
+- 大快照可能耗时超过首个活动截止时间。持租约者应先用 `save_checkpoint` 保存真实工作进展并确认租约仍有效，再开始下载。单独续租不能替代首次活动。试点时需用授权测试仓验证真实 302、完整清单和超过 10 分钟的慢网续签，记录分片数与实际额度消耗。
+
 ### 维护模式（`host_maintenance`）边界
 
 - 开启维护模式后，**仅 `POST /api/admin/maintenance` 保持豁免**（且仍校验 Admin 权限，非 Admin 返回 `403`）。
@@ -69,6 +92,8 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | 否 | `config.rs` | 启用 GitHub 登录与会话读取 |
 | `PROOFMESH_GITHUB_CLIENT_ID` | 无 | 否 | `config.rs` | GitHub App Client ID（须与 Secret 成对配置） |
 | `PROOFMESH_GITHUB_CLIENT_SECRET` | 无 | 是（已脱敏） | `config.rs` | GitHub App Client Secret（成对配置） |
+| `PROOFMESH_OLEAN_CACHE_TOKEN` | 无 | 是（仅记录是否配置） | `config.rs` | 私有缓存仓专用令牌，仅授予单仓 Contents 只读。未配置时私有快照换签返回 503，公开基座不依赖令牌。 |
+| `PROOFMESH_OLEAN_GRANTS_PER_HOUR` | `30` | 否 | `config.rs` | 单个具名成员每个 UTC 整点小时的换签额度，取值 1 至 10000。各实例共享 PostgreSQL 计数。 |
 | `PROOFMESH_OPEN_REGISTRATION` | 始终默认 `false`（无域名例外） | 否 | `config.rs` | 是否开放 GitHub 自助注册；必须显式设置 `1`/`true` 才开放，staging/prod 升级前须先行写入 env |
 | `PROOFMESH_TRUST_PROXY_HOPS` | `0`（模板 `1`） | 否 | `config.rs` | 反向代理可信跳数（限流与来源 IP 解析） |
 | `PROOFMESH_RUST_BACKEND` | `lean` | 否 | `config.rs` | 验证后端标识（`lean` 或 `mock`） |

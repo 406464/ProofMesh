@@ -3,6 +3,7 @@ use super::*;
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
 pub struct AppState {
+    pub(super) olean: Option<Arc<pm_service::olean::OleanService>>,
     profiles: Option<Arc<pm_service::profiles::ProfileService>>,
     pub(super) service: Arc<dyn ReadService>,
     pub(super) projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
@@ -61,6 +62,11 @@ impl AppState {
         self.points.as_ref()
     }
 
+    pub fn with_olean(mut self, service: Option<Arc<pm_service::olean::OleanService>>) -> Self {
+        self.olean = service;
+        self
+    }
+
     pub fn with_github_web(
         mut self,
         web: Option<Arc<dyn pm_service::account::web::WebFlow>>,
@@ -77,6 +83,7 @@ impl AppState {
     pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
             service,
+            olean: None,
             projects: None,
             profiles: None,
             account_service: Arc::new(UnwiredAccountControlService),
