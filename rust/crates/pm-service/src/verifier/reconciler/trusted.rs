@@ -7,6 +7,22 @@ fn decision_mismatch<T>(result: &Result<T, DataError>) -> bool {
     matches!(result, Err(DataError::Conflict(reason)) if reason == pm_data::FORMAL_RECEIPT_MISMATCH)
 }
 
+// Check the decoded fields before settlement. A receipt conflict alone cannot
+// distinguish corrupt local storage from a different decision or a stale job.
+// The repository still independently checks the proof under the node lock.
+fn compact_proof_matches(payload: &Value, body: &str, helpers: &str) -> bool {
+    let matches = |expected: &Value, text: &str| {
+        expected
+            .as_str()
+            .is_some_and(|digest| digest == hex::encode(Sha256::digest(text.as_bytes())))
+    };
+    matches(&payload["proof_body_sha256"], body)
+        && match payload.get("helpers_sha256") {
+            Some(digest) => matches(digest, helpers),
+            None => helpers.is_empty(),
+        }
+}
+
 // The first line identifies the Host decision. Never edit the signed receipt
 // used for settlement, and never forward the identifier as a compiler error.
 fn diagnostic_view(receipt: &Value, formal: bool) -> std::borrow::Cow<'_, Value> {
@@ -373,7 +389,17 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                                 )
                                 .await;
                         };
-                        (body, helpers_opt.unwrap_or_default())
+                        let helpers = helpers_opt.unwrap_or_default();
+                        if !compact_proof_matches(&payload, &body, &helpers) {
+                            return self
+                                .complete_corrupt_payload_fault(
+                                    job,
+                                    "stored PMEV proof or helpers digest mismatch",
+                                    now,
+                                )
+                                .await;
+                        }
+                        (body, helpers)
                     } else {
                         return self
                             .complete_corrupt_payload_fault(job, "missing stored proof body", now)

@@ -224,7 +224,10 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord, now: f
                     .and_then(Value::as_str)
                     .filter(|code| {
                         pm_domain::is_replan_verification_job(&job.operation)
-                            || (job.operation == "verify_refutation" && *code == "CORRUPT_PAYLOAD")
+                            || (matches!(
+                                job.operation.as_str(),
+                                "verify_refutation" | "submit_proof"
+                            ) && *code == "CORRUPT_PAYLOAD")
                     })
                     .unwrap_or_else(|| {
                         crate::verifier::verification_error_code(
