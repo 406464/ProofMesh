@@ -36,7 +36,7 @@ fn encode(build: &Path, modules: &[Module]) -> Result<Vec<u8>, String> {
 pub(super) fn write(
     build: &Path,
     dest: &Path,
-    mut modules: &[Module],
+    mut modules: &mut [Module],
     cap: usize,
 ) -> Result<Vec<Value>, String> {
     let mut assets = Vec::new();
@@ -46,7 +46,7 @@ pub(super) fn write(
         }
         let mut size = 0;
         let mut count = 0;
-        for m in modules {
+        for m in modules.iter() {
             size += m.size_bytes;
             if count > 0 && size > cap as u64 {
                 break;
@@ -65,9 +65,14 @@ pub(super) fn write(
         };
         let name = format!("part-{:04}.olean.tar.gz", assets.len() + 1);
         save(dest, &name, &bytes)?;
+        // Record the final boundary, including retries after gzip/header expansion.
+        let (packed, rest) = modules.split_at_mut(count);
+        for module in packed {
+            module.shard_asset.clone_from(&name);
+        }
         assets
             .push(json!({"asset_name":name,"size_bytes":bytes.len(),"sha256":sha256_hex(&bytes)}));
-        modules = &modules[count..];
+        modules = rest;
     }
     Ok(assets)
 }
