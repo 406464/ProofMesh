@@ -50,6 +50,8 @@ pub enum DomainError {
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
+    TooManyRequests(String),
+    #[error("{0}")]
     ServiceUnavailable(String),
     #[error("{0}")]
     Internal(String),
@@ -153,6 +155,7 @@ pub mod lean_diagnostics;
 mod metrics;
 pub mod multi_merge;
 mod planner;
+pub mod pmev_grayscale;
 pub mod profiles;
 pub mod projects;
 mod proof;
@@ -168,6 +171,7 @@ pub use external_verifier::*;
 pub use metrics::*;
 pub use multi_merge::*;
 pub use planner::*;
+pub use pmev_grayscale::*;
 pub use projects::is_valid_protocol_identifier;
 pub use proof::*;
 pub use queue::*;

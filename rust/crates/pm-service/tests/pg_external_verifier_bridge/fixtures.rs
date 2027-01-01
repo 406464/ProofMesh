@@ -80,7 +80,7 @@ async fn rig_with_connections(max_connections: u32) -> Option<BridgeRig> {
     let bridge = Arc::new(ExternalVerifierBridge::new(
         repo.clone(),
         Arc::new(api.clone()),
-    ));
+    ).with_pmev_admission(true));
     Some(BridgeRig {
         pool,
         repo,

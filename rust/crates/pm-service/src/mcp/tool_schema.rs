@@ -6,8 +6,8 @@ use super::catalog::{FAILURE_CLASSES, NOTE_KINDS};
 use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
 use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_QUERY_BYTES, MAX_TOKEN_COUNT};
 use pm_domain::{
-    DISPATCH_PAUSE_CATEGORIES, MAX_COUNT_BOUND, MAX_COUNT_EVIDENCE_BYTES, MODEL_TIERS,
-    NODE_DIFFICULTIES,
+    DISPATCH_PAUSE_CATEGORIES, MAX_COUNT_BOUND, MAX_COUNT_EVIDENCE_BYTES, MAX_PMEV_DAG_MODULES,
+    MAX_PMEV_MODULE_SOURCE_BYTES, MAX_PMEV_SINGLE_FILE_BYTES, MODEL_TIERS, NODE_DIFFICULTIES,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -75,6 +75,46 @@ fn clearable_tier() -> Value {
     let mut tiers = MODEL_TIERS.to_vec();
     tiers.push("");
     json!({"type":"string","enum":tiers})
+}
+
+fn pmev_proof() -> Value {
+    let mut schema = bounded(MAX_PMEV_SINGLE_FILE_BYTES);
+    schema["description"] = json!(format!(
+        "Single-file proofs and the assembled source including helpers and dependencies must fit in \
+         {MAX_PROOF_BYTES} UTF-8 bytes on 'default' or {MAX_PMEV_SINGLE_FILE_BYTES} UTF-8 bytes on 'pmev'. \
+         The verifier may impose a lower limit.  With `modules`, proof_body is optional and counts toward the 16 MiB total, \
+         with a limit of {MAX_PMEV_MODULE_SOURCE_BYTES} UTF-8 bytes."
+    ));
+    schema
+}
+
+fn pmev_helpers() -> Value {
+    json!({"type":"string","maxLength":MAX_PMEV_SINGLE_FILE_BYTES,
+           "description":format!("Node-local Lean declarations count toward the single-file source limit of {MAX_PROOF_BYTES} UTF-8 bytes on 'default' or {MAX_PMEV_SINGLE_FILE_BYTES} UTF-8 bytes on 'pmev'. Omit when using multi-file `modules`.")})
+}
+
+fn pmev_dag_modules() -> Value {
+    json!({
+        "type":"array",
+        "minItems":1,
+        "maxItems":MAX_PMEV_DAG_MODULES,
+        "description":"Draft only. Optional Mode-M multi-file modules (1–64 modules, <= 4 MiB each, <= 16 MiB total, <= 2 MiB total definitions; requires or defaults to verifier_channel='pmev'). Top-of-file `import` lines are stripped and routed automatically into `deps` / `imports`, and Host seals the root theorem against the claimed node's frozen statement.",
+        "items":{
+            "type":"object",
+            "required":["code"],
+            "additionalProperties":false,
+            "properties":{
+                "module_name":module_name(),
+                "path":{"type":"string","minLength":1,"maxLength":256,"description":"Alternative to module_name (e.g. 'GrayWork/LemmaA.lean' -> 'GrayWork.LemmaA')."},
+                "role":{"type":"string","enum":["definitions","proof"]},
+                "code":bounded(MAX_PMEV_MODULE_SOURCE_BYTES),
+                "imports":modules(),
+                "deps":modules(),
+                "signatures":strings(),
+                "is_root":{"type":"boolean"}
+            }
+        }
+    })
 }
 
 fn proof() -> Value {
@@ -241,13 +281,16 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "submit_proof" => (
-            "Submit a final proof (mode='final', default) or queue a draft check without finalizing (mode='draft'). To check the negation of the entire frozen statement, use mode='refutation' with lease_epoch, submission_id and a complete 'by' proof, without helpers, imports or token counts. This is review evidence only and never finalizes the node. Token counts require mode='final'. Poll get_verification_job for the result.",
-            &["node_id","proof_body"],
+            "Submit a final proof (mode='final', default) or queue a draft check without finalizing (mode='draft'). Supply proof_body for single-file proofs. Only drafts may supply modules instead. To check the negation of the entire frozen statement, use mode='refutation' with lease_epoch, submission_id and a complete 'by' proof, without helpers, imports or token counts. This is review evidence only and never finalizes the node. Token counts require mode='final'. Poll get_verification_job for the result.",
+            &["node_id"],
             json!({
                 "mode":{"type":"string","enum":["final","draft","refutation"],"default":"final"},
+                "verifier_channel":{"type":"string","enum":["default","pmev"],"default":"default",
+                    "description":"Verification channel: 'default' (2 MiB single-file) or 'pmev' (grayscale 8 MiB single-file or draft-only multi-file Mode-M `modules` DAG). Automatically defaults to 'pmev' when `modules` is provided."},
+                "modules":pmev_dag_modules(),
                 "auto_narrow_init":{"type":"boolean","default":false,
                     "description":"Draft only, omit imports. Try implicit Init for simple inherited Mathlib proofs. Check import_hint and the draft result. No automatic retry. Use imports: [] explicitly to repeat an Init-only check."},
-                "node_id":nonempty(), "proof_body":proof(), "helpers":helpers(),
+                "node_id":nonempty(), "proof_body":pmev_proof(), "helpers":pmev_helpers(),
                 "imports":modules(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "submission_id":submission_id(),
             }),

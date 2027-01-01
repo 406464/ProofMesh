@@ -158,7 +158,82 @@ fn proof_job(now: f64) -> CreateExternalVerificationJobRequest {
         verifier_request_json: "{}".into(),
         lease_ttl_seconds: 1200.,
         now,
+        ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn pmev_quota_wait_rechecks_lease_and_session_on_primary_clock() -> TestResult {
+    let Some(f) = Fixture::new().await else {
+        return Ok(());
+    };
+    f.claim().await;
+    let repo = f.repo.clone().with_pmev_inflight_limits(1, 1);
+    let mut req = proof_job(f.now().await - 7200.);
+    req.verifier_channel = "pmev".into();
+    req.payload_meta = Some(json!({"is_large_job": true}));
+
+    for (lease, session, conflict) in [
+        (1_f64, 300_f64, Some("stale or inactive lease")),
+        (300., 1., Some("lease session deadline")),
+        (300., 300., None),
+    ] {
+        let mut gate = f.pool.begin_read_write().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pmev_grayscale_inflight_gate'))")
+            .execute(&mut *gate)
+            .await?;
+        let now = f.now().await;
+        sqlx::query(
+            "UPDATE nodes SET lease_expires_at=$1, session_deadline_at=$2 WHERE node_id='n'",
+        )
+        .bind(now + lease)
+        .bind(now + session)
+        .execute(f.pool.pool())
+        .await?;
+        let release = async {
+            // Identify our waiter by its lock on this fixture's nodes table.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE relation='nodes'::regclass
+                     AND granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                )
+                .fetch_one(&mut *gate)
+                .await?
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, sqlx::Error>(())
+            })
+            .await
+            .expect("reservation did not wait for the PMEV gate")?;
+            if conflict.is_some() {
+                sqlx::query("SELECT pg_sleep_until(to_timestamp($1))")
+                    .bind(now + lease.min(session))
+                    .execute(&mut *gate)
+                    .await?;
+            }
+            let released_at = f.now().await;
+            gate.commit().await?;
+            Ok::<_, sqlx::Error>(released_at)
+        };
+        let (outcome, released_at) = tokio::join!(repo.reserve_external_job(&req), release);
+        let released_at = released_at?;
+        if let Some(reason) = conflict {
+            assert!(matches!(outcome, Err(DataError::Conflict(msg)) if msg.contains(reason)));
+            assert!(repo.get_external_job(&req.job_id).await?.is_none());
+            let node: (String, Option<String>) =
+                sqlx::query_as("SELECT status, verifying_job_id FROM nodes WHERE node_id='n'")
+                    .fetch_one(f.pool.pool())
+                    .await?;
+            assert_eq!(node, ("LEASED".into(), None));
+        } else {
+            let job = outcome?.record;
+            assert!(job.created_at >= released_at);
+            assert_eq!(job.updated_at, job.created_at);
+        }
+    }
+    f.finish().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -531,6 +606,7 @@ fn replan_job(id: usize, now: f64) -> CreateExternalVerificationJobRequest {
         verifier_request_json: json!({"request_id": format!("pmreplan-{id}")}).to_string(),
         lease_ttl_seconds: 0.0,
         now,
+        ..Default::default()
     }
 }
 

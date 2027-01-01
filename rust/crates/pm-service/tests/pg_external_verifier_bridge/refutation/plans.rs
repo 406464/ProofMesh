@@ -66,6 +66,7 @@ fn aged_plan(r: &BridgeRig) -> (ExternalVerifierBridge<PgRepositories>, std::pat
             submit_token: String::new(),
             receipt_key: String::new(),
             fallback_receipt_keys: vec![],
+            pmev_receipt_keys: vec![],
             worker_id: "test".into(),
             capability: "lean4:l1".into(),
             environment_id: "env-test-1".into(),

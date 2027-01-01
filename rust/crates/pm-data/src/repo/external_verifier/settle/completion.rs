@@ -37,6 +37,10 @@ pub(in crate::repo::external_verifier) async fn abort_reserved_external_job(
         .bind(node_id)
         .fetch_optional(&mut *tx)
         .await?;
+    // Deleting the unacknowledged reservation row in the same transaction removes
+    // both the pending row and any TOASTed `payload_zst` bytes (note: do not wrap
+    // `UPDATE` + `DELETE` on the same row in a single CTE, as PostgreSQL ignores a
+    // `DELETE` on a tuple already modified by a sibling `WITH` clause).
     let operation = sqlx::query_scalar::<_, String>(
         "DELETE FROM external_verification_jobs
          WHERE job_id = $1 AND node_id = $2 AND lease_epoch = $3
@@ -85,6 +89,7 @@ pub(in crate::repo::external_verifier) async fn complete_external_job(
         "UPDATE external_verification_jobs
          SET status = 'DONE',
              pending = FALSE,
+             payload_zst = NULL,
              result_json = COALESCE(result_json, $2),
              updated_at = GREATEST(updated_at, $3)
          WHERE job_id = $1 AND pending = TRUE AND verifier_request_json = $4
@@ -133,7 +138,7 @@ pub(in crate::repo::external_verifier) async fn reconcile_unconfirmed_proof(
     // A formal proof additionally protects its original lease while eligible.
     let sql = format!(
         "UPDATE external_verification_jobs j
-         SET status = 'DONE', pending = FALSE, result_json = $4, updated_at = $5
+         SET status = 'DONE', pending = FALSE, payload_zst = NULL, result_json = $4, updated_at = $5
          WHERE j.job_id = $1 AND j.pending AND j.operation = $6
            AND j.verifier_request_id = $2 AND j.verifier_request_json = $3
            AND CASE j.operation
@@ -212,7 +217,7 @@ pub(in crate::repo::external_verifier) async fn expire_missing_replan_job(
     // wins the update, using the post-lock primary clock.
     let sql = format!(
         "UPDATE external_verification_jobs
-         SET status = 'DONE', pending = FALSE, result_json = $4,
+         SET status = 'DONE', pending = FALSE, payload_zst = NULL, result_json = $4,
              updated_at = GREATEST(updated_at, $5)
          WHERE job_id = $1 AND pending AND verifier_request_id LIKE 'pending-%'
            AND operation IN ('propose_replan', 'replan_node')
