@@ -7,6 +7,7 @@ mod live_singleflight;
 mod model_tiers_pg;
 mod multi_merge_pg;
 mod presence_pg;
+mod profiles;
 mod proof_tree_pages;
 mod task_http;
 mod tier_reload_pg;

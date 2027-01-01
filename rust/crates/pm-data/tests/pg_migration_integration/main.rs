@@ -21,6 +21,7 @@ mod fresh;
 mod lease_index;
 #[path = "../common/model_tiers.rs"]
 mod model_tiers;
+mod profiles;
 #[path = "../common/test_schema.rs"]
 mod test_schema;
 mod upgrades;
