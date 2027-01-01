@@ -8,9 +8,9 @@ async fn rbac_unknown_resolve_and_non_object_params_never_touch_presence() {
         .tool(&prover, "manage_task", json!({"action":"create"}), 10.0)
         .await;
     assert_eq!(r1["error"]["code"], -32003);
-    // Stage 3 resolved-target RBAC rejection (`list_work` -> `list_tasks`).
+    // Stage 3 resolved-target RBAC rejection (`list_work` -> `get_dispatch_queue`).
     let r2 = ctx
-        .tool(&prover, "list_work", json!({"view":"tasks"}), 11.0)
+        .tool(&prover, "list_work", json!({"view":"dispatch_queue"}), 11.0)
         .await;
     assert_eq!(r2["error"]["code"], -32003, "{r2}");
     // Retired planner alias is rejected as an unknown public tool.

@@ -160,4 +160,47 @@ impl<R: TaskRepository> WorkbenchService<R> {
         }
         Ok(response)
     }
+
+    /// MCP offsets need not align to the REST catalogue's page boundaries.
+    pub(crate) async fn task_discovery_page(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        flags: TaskQuery,
+        offset: i64,
+        limit: i64,
+        required_tags: &[String],
+    ) -> Result<(Vec<TaskCatalogueEntry>, i64), DomainError> {
+        let filter = scope(auth, flags)?;
+        if !flags.ready_only && required_tags.is_empty() {
+            let (rows, total) = self
+                .repo
+                .task_catalogue_page(now, &filter, None, offset, limit)
+                .await
+                .map_err(DataError::into_domain)?;
+            return Ok((self.entries(rows, false).collect(), total));
+        }
+
+        // Evaluate live readiness and tags before paging. MCP summaries do not
+        // expose recent activity, so avoid hydrating it for the whole catalogue.
+        let (rows, _) = self
+            .repo
+            .task_catalogue_for_search(now, &filter)
+            .await
+            .map_err(DataError::into_domain)?;
+        let mut page = Vec::new();
+        let mut total = 0;
+        for entry in self.entries(rows, flags.ready_only) {
+            if required_tags
+                .iter()
+                .all(|tag| entry.task.tags.contains(tag))
+            {
+                if total >= offset && total < offset + limit {
+                    page.push(entry);
+                }
+                total += 1;
+            }
+        }
+        Ok((page, total))
+    }
 }

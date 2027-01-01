@@ -187,11 +187,16 @@ async fn enforce_preflight_blocks_read_only_mcp_before_dispatch() {
 }
 
 #[tokio::test]
-async fn mcp_rbac_precedes_preflight_for_provers_but_planners_are_rate_limited() {
+async fn mcp_rbac_precedes_preflight_and_task_discovery_is_rate_limited_for_both_roles() {
     let (prover_app, prover_calls, prover_traffic) = mcp_app();
     exhaust_member(&prover_traffic, &member_context("Ada", "prover"));
-    let (status, payload) =
-        call_mcp(&prover_app, "member", "list_work", json!({"view": "tasks"})).await;
+    let (status, payload) = call_mcp(
+        &prover_app,
+        "member",
+        "list_work",
+        json!({"view": "dispatch_queue"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(payload["error"]["code"], -32003);
     assert_eq!(payload["error"]["message"], "planner role required");
@@ -201,6 +206,10 @@ async fn mcp_rbac_precedes_preflight_for_provers_but_planners_are_rate_limited()
     assert!(metrics.contains(
         "proofmesh_query_rejected_total{kind=\"member\",member=\"Ada\",route=\"tasks\"} 0"
     ));
+
+    let (status, _) = call_mcp(&prover_app, "member", "list_work", json!({"view": "tasks"})).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(prover_calls.load(Ordering::SeqCst), 1);
 
     let (planner_app, planner_calls, planner_traffic) = mcp_app();
     exhaust_member(&planner_traffic, &member_context("PlanA", "planner"));

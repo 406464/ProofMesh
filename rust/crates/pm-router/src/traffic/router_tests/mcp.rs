@@ -57,7 +57,7 @@ impl crate::McpControlService for CountingMcp {
             }));
         }
         if message["params"]["name"] == "list_work"
-            && message["params"]["arguments"]["view"] == "tasks"
+            && message["params"]["arguments"]["view"] == "dispatch_queue"
             && !session.auth.planner()
         {
             return McpOutcome::Reply(json!({

@@ -170,7 +170,12 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     let is_planner =
         matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
     let can_create_tasks = session.can_create_tasks();
-    let (description, required, mut properties) = contract(name, is_planner, can_create_tasks);
+    let (description, required, mut properties) = contract(
+        name,
+        is_planner,
+        can_create_tasks,
+        session.prover_task_discovery(),
+    );
     let mut required = required.to_vec();
 
     // resolve_agent_id supplies the authenticated identity. An unbound host
@@ -219,7 +224,7 @@ pub(super) fn definition_for_mode(name: &str, session: &McpSession, reward_mode:
 /// O(1) cached 16-hex SHA-256 fingerprint of the `tools/list` schema visible
 /// to `session`, keyed across all schema-affecting booleans (`C-014`).
 pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) -> &'static str {
-    static CACHE: [OnceLock<String>; 32] = [const { OnceLock::new() }; 32];
+    static CACHE: [OnceLock<String>; 64] = [const { OnceLock::new() }; 64];
     let is_planner =
         matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
     let can_create = session.can_create_tasks();
@@ -229,7 +234,8 @@ pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) ->
         | (usize::from(can_create) << 1)
         | (usize::from(unbound) << 2)
         | (usize::from(approve_replan) << 3)
-        | (usize::from(reward_mode) << 4);
+        | (usize::from(reward_mode) << 4)
+        | (usize::from(session.prover_task_discovery()) << 5);
     CACHE[idx]
         .get_or_init(|| {
             let role = if session.is_instance() {
@@ -248,7 +254,12 @@ pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) ->
         .as_str()
 }
 
-fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
+fn contract(
+    name: &str,
+    is_planner: bool,
+    can_create_tasks: bool,
+    prover_task_discovery: bool,
+) -> Contract {
     match name {
         "claim_node" => (
             "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only, difficulty, max_lease_epoch (before claiming) and max_failures (consecutive LOCAL_STUCK reports on this version). These filters do not apply to targeted claims. caller_readable=false means a job is private; use shared checkpoints or notes instead. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. After release, RECLAIM_COOLDOWN gives the last member a retry delay in seconds. Auto-claim skips cooling nodes and returns retry_after_seconds if none can be claimed during cooldown. Only planners can force a takeover or override lease duration.",
@@ -388,7 +399,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "list_work" if is_planner => (
-            "List work: open proof nodes for a task (view='open_nodes', requires task_id), tasks (view='tasks'), or dispatch queue candidates (view='dispatch_queue'; tasks must match every required_tag).",
+            "List work: open proof nodes (view='open_nodes', requires task_id), tasks (view='tasks', pass limit=20 to avoid the full legacy array), or dispatch queue candidates (view='dispatch_queue'). For tasks, supplying limit, offset or required_tags selects a compact page with items, total, has_more and next_offset. Every required tag must match.",
             &["view"],
             json!({
                 "view":{"type":"string","enum":["open_nodes","tasks","dispatch_queue"]},
@@ -399,9 +410,23 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "ready_only":{"type":"boolean","default":false},
                 "managed_only":{"type":"boolean","default":false},
                 "model_family":model_id(), "model_id":model_id(),
-                "limit":{"type":"integer","minimum":1,"description":"For open_nodes, request 1–200 nodes per page. Omit for all open nodes. Dispatch queue defaults to 50."},
+                "limit":{"type":"integer","minimum":1,"description":"For open_nodes, request 1–200 nodes per page. Omit for all open nodes. Dispatch queue defaults to 50. Paged tasks default to 20, maximum 100."},
+                "offset":{"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Tasks only. Start at 0 and follow next_offset."},
                 "after_node_id":open_nodes_cursor(),
-                "required_tags":{"type":"array","items":nonempty()},
+                "required_tags":{"type":"array","items":nonempty(),"description":"For tasks, at most 32 tags of 512 characters each."},
+            }),
+        ),
+        "list_work" if prover_task_discovery => (
+            "Discover task IDs with view='tasks' (no task_id needed). Match every required tag; ready_only requires at least one ready open node. Read items, total, has_more and next_offset, then use view='open_nodes' with task_id for nodes, handoffs and Lean submission_capacity. Readiness does not guarantee a claim.",
+            &["view"],
+            json!({
+                "view":{"type":"string","enum":["open_nodes","tasks"]},
+                "task_id":nonempty(),
+                "ready_only":{"type":"boolean","description":"Tasks only. Defaults to false."},
+                "required_tags":{"type":"array","maxItems":32,"items":bounded(512),"description":"Tasks only."},
+                "offset":{"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Tasks only. Start at 0 and follow next_offset."},
+                "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Tasks: default 20, maximum 100. For open_nodes, request 1–200 nodes per page. Omit for all open nodes."},
+                "after_node_id":open_nodes_cursor(),
             }),
         ),
         "list_work" => (
@@ -822,12 +847,30 @@ mod tests {
             );
             let work = definition("list_work", &session);
             let required = &work["inputSchema"]["required"];
-            if role == "prover" {
-                assert_eq!(required, &json!(["view", "task_id"]));
-            } else {
-                // A planner can list tasks or the dispatch queue without a task ID.
-                assert_eq!(required, &json!(["view"]));
-            }
+            assert_eq!(required, &json!(["view"]));
+            let views = &work["inputSchema"]["properties"]["view"]["enum"];
+            assert!(views.as_array().unwrap().contains(&json!("tasks")));
+            assert_eq!(
+                views.as_array().unwrap().contains(&json!("dispatch_queue")),
+                role == "planner"
+            );
         }
+        session.auth.primary_role = Some("prover".into());
+        let prover_hash = session.tools_hash();
+        session.auth.instance_enabled = Some(true);
+        assert_ne!(prover_hash, session.tools_hash());
+        let instance = definition("list_work", &session);
+        session.auth.instance_enabled = None;
+        session.auth.primary_role = Some("researcher".into());
+        assert_ne!(prover_hash, session.tools_hash());
+        assert_eq!(instance, definition("list_work", &session));
+        assert_eq!(
+            instance["inputSchema"]["required"],
+            json!(["view", "task_id"])
+        );
+        assert_eq!(
+            instance["inputSchema"]["properties"]["view"]["enum"],
+            json!(["open_nodes"])
+        );
     }
 }

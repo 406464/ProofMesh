@@ -59,6 +59,7 @@ pub const INTERNAL_PROVER_TOOLS: &[&str] = &[
     "search_verified_lemmas",
     "list_failure_history",
     "list_open_nodes",
+    "list_task_catalog",
     "list_active_leases",
     "claim_next_node",
     "claim_node",

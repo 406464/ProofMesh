@@ -4,7 +4,8 @@
 //! layers.  It contains JSON-RPC argument decoding and wire shaping only.
 
 use super::{
-    optional_str_list, parse_optional_child_specs, reject_embedded_credentials, McpSession,
+    optional_bool, optional_str_list, parse_optional_child_specs, reject_embedded_credentials,
+    McpSession,
 };
 use async_trait::async_trait;
 use pm_data::{
@@ -17,6 +18,8 @@ use pm_domain::{
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
+
+mod task_catalog;
 
 #[async_trait]
 pub trait PlannerToolsBackend: Send + Sync {
@@ -115,14 +118,6 @@ fn optional_string(args: &Value, key: &str) -> Result<Option<String>, DomainErro
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(v)) => Ok(Some(v.clone())),
         Some(_) => Err(DomainError::BadRequest(format!("{key} must be a string"))),
-    }
-}
-
-fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, DomainError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(v)) => Ok(Some(*v)),
-        Some(_) => Err(DomainError::BadRequest(format!("{key} must be a boolean"))),
     }
 }
 
@@ -477,6 +472,7 @@ where
                     (None, Err(error)) => Err(error),
                 }
             }
+            "list_task_catalog" => task_catalog::page(&self.workbench, session, args, now).await,
             "get_dispatch_queue" => {
                 let query = claim_query(args)?;
                 self.workbench

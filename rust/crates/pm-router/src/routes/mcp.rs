@@ -212,8 +212,7 @@ fn mcp_parse_error_response(tools_hash: Option<&str>) -> Response {
 }
 
 fn mcp_preflight_authorized(message: &Value, session: &pm_service::mcp::McpSession) -> bool {
-    // Query::mcp recognizes only views that require Planner access. The dispatcher
-    // validates this JSON-RPC envelope before it performs tool RBAC.
+    // Keep the dispatcher's envelope and role checks ahead of the traffic gate.
     let Some(object) = message.as_object() else {
         return false;
     };
@@ -231,12 +230,18 @@ fn mcp_preflight_authorized(message: &Value, session: &pm_service::mcp::McpSessi
     if !valid_id {
         return false;
     }
-    if session.is_verifier_role() || session.is_instance() || !session.auth.planner() {
+    if session.is_verifier_role() || session.is_instance() {
         return false;
     }
     let Some(params) = message.get("params").and_then(Value::as_object) else {
         return false;
     };
+    if !session.auth.planner() {
+        return session.prover_task_discovery()
+            && message["params"]["name"] == "list_work"
+            && message["params"]["arguments"]["view"] == "tasks"
+            && message["params"]["arguments"]["managed_only"] != true;
+    }
     match params.get("arguments") {
         None => true,
         Some(arguments) => arguments.is_object(),

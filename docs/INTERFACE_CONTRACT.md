@@ -139,6 +139,10 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 - `task_editor_index` 和 `task_tree_pages` 为真时，`GET /api/tasks/{task_id}/tree?view=editor` 返回 `task_id`、`server_time` 和未剪枝节点的 `nodes` 数组，按权限附带 `pending_proposals`。节点包含 ID、版本、有效状态和必要时的暂停标志。仅有效租约附带租约字段和当前身份匹配结果。草稿页另取选中节点的详情并核对版本。
 - `live_task_status_counts` 为真时，`GET /api/cluster/live?omit=tasks_summary,leaderboards` 仍在 `outcomes.task_status_counts` 返回按当前状态分组的任务数。已有 `tasks_merged` 的统计口径保持不变。仅在任务进度页请求逐题列表。
 
+#### 课题发现与分页兼容（#1484）
+
+新客户端优先从 `/api/runtime` 读取 `endpoints.task_catalog`（`/api/tasks?view=catalog`），按页发现课题。旧版 `endpoints.tasks` 仍指向 `/api/tasks`，省略 `view` 时保留全量数组响应。大题库的全量结果可能达到数十 MB，Agent 应分批读取需要的摘要，避免把整个目录放入上下文。
+
 #### 单题证明树（#1351）
 
 Bootstrap 的 `task_tree_pages: true` 启用以下 GET（相对 `/api/tasks/{task_id}`，逐次校验 Tasks 读取权限，`no-store`）。旧 Host 不支持分页时，可显式传 `?include_proofs=0` 读取任务摘要。
@@ -195,7 +199,10 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `report_failure`：上报结构化负缓存失败证据并默认释放租约。
   - `search_knowledge`：`scope` 仅保留 `lemmas`（对应 `search_verified_lemmas`，必填 `query`）；原 `signatures` / `imports` / `toolkit` 已退役，请改用 `GET /api/v4/projects/{project}/knowledge`。
 - **共享读写与协作（5，Prover+，按视图/动作强制 RBAC）**：
-  - `list_work`：`view` 为 `open_nodes`（Prover+，原 `list_open_nodes`，必填 `task_id`）、`tasks`（仅 Planner+，原 `list_tasks`）、`dispatch_queue`（仅 Planner+，原 `get_dispatch_queue`，支持 `required_tags` 全匹配筛选）。
+  - `list_work` 的 `open_nodes` 视图供 Prover+ 和实例会话使用，必填 `task_id`。`dispatch_queue` 仍仅限 Planner+，支持 `required_tags` 全匹配筛选。
+  - 非实例 Prover 可先调用 `list_work(view="tasks", ready_only=true, required_tags=["algebra"])` 发现题目。目录按 `task_id` 排序，`required_tags` 要求每个任务标签都匹配（最多 32 个，每个不超过 512 字符）。`ready_only` 默认关闭，开启时要求至少有一个就绪开放节点。就绪不能保证当前成员满足派发条件。
+  - 筛选后按 `offset`（从 0 开始）与 `limit`（默认 20，1–100）分页，返回 `items`、`total`、`offset`、`limit`、`has_more` 和 `next_offset`。后续请求保持相同筛选并传入上一页的 `next_offset`，末页为 `null`。每项只含任务标识、模块名、状态、标签、派发标记与开放节点计数，不含节点正文或源码。可再用选中的 `task_id` 查询 `open_nodes`。
+  - Planner+ 的 `tasks` 视图传 `limit`、`offset`、`required_tags` 任一参数即使用相同的分页对象。三者都不传时保留旧版全量数组。`managed_only=true` 仅限 Planner+。
   - `inspect_task`：`view` 为 `failures`（Prover+，原 `list_failure_history`）、`summary` / `overview` / `merged`（仅 Planner+，对应 `get_task_summary` / `get_task_overview` / `get_merged_proof`）。
   - `task_notes`：`action` 为 `list` / `post`（对应 `list_notes` / `post_note`；`kind="planner_broadcast"` 仍需 Planner+）。
   - `notices`：`action` 为 `list` / `ack`（对应 `list_global_notices` / `acknowledge_global_notice`）。初次连接先读 `_meta["proofmesh/broadcasts"]` 或调用 `notices(action="list", unread=true)`，每读完一条调用 `notices(action="ack", notice_id=该条的id)`，该接收者后续响应就不再重复附带这条公告正文。
