@@ -4,6 +4,8 @@
 
 涉及 [0025 身份](../proofmesh/schema/sql/migrations/0025-simplify-identity-tables.sql)、[0026 验证器](../proofmesh/schema/sql/migrations/0026-drop-verifier-tables.sql) 或 [0027 巡检](../proofmesh/schema/sql/migrations/0027-drop-patrol-tables.sql) 时，必须在停写窗口执行。升级会删除旧身份表和列、验证队列与证书表、巡检候选表。旧程序可能仍依赖这些对象，单独回切二进制会留下不兼容的数据库。后续迁移 [0028 外部验证派发](../proofmesh/schema/sql/migrations/0028-external-verifier-dispatches.sql)、[0030 拆解操作](../proofmesh/schema/sql/migrations/0030-external-verifier-decomposition-ops.sql)、[0031 项目派发守卫](../proofmesh/schema/sql/migrations/0031-project-dispatch-guards.sql) 与 [0032 节点归属审计](../proofmesh/schema/sql/migrations/0032-node-contributor-changes.sql) 均为新增表、扩展约束或守卫触发器；跨过 `0025`–`0027` 破坏性迁移窗口后，仍不可在不恢复数据库的情况下直接回切至 `v3.0.0` 二进制。后续黑板迁移须按届时实际发布清单重新演练。
 
+**积分队列迁移 26123079 也需要停写和迁移前快照。** 即使子树策略始终关闭且没有待发事件，六列唯一约束仍与旧 Host 的五列写入冲突。旧版裸启动的 `/api/health` 可能返回 200。必须先用目标旧版执行 `pm-host --check-migrations`，非零立即停止切换。恢复匹配的迁移前快照后再次预检，核对旧事件重放和新事件入队。详见[积分队列退版门禁与隔离演练](POINTS_SPLITS.md#迁移-26123079-的退版门禁)。
+
 ### 窗口前
 
 1. 记录已部署版本、候选版本、Host 和 Worker 目标、发布标记、服务配置和回退负责人。用候选 `pm-host --check-migrations` 比对当前库。命令只读，逐项核对版本、名称和校验值，包含基线 0。返回 2 时对照清单逐条查明差异，禁止把漂移、未知版本或丢失的历史记录当成普通新增迁移。编号允许跳号。空库须先单独初始化。

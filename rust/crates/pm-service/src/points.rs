@@ -292,8 +292,15 @@ impl PointsRuntime {
             let Some(event) = self.repo.next_points_claim().await? else {
                 break;
             };
-            let Some(result) = client.claim(&event.payload).await else {
-                break;
+            let result = match client.try_claim(&event.payload).await {
+                Ok(value) => value,
+                Err(SendFailure::Unprocessable) => {
+                    self.repo
+                        .park_rejected_points_claim(event.event_id, event.attempts)
+                        .await?;
+                    continue;
+                }
+                Err(SendFailure::Retry) => break,
             };
             if result.get("idempotency_key") == event.payload.get("idempotency_key")
                 && result.get("granted").is_some_and(Value::is_boolean)
@@ -348,6 +355,11 @@ pub struct PointsServiceClient {
     policy_cache: Mutex<Option<(Instant, Value)>>,
 }
 
+enum SendFailure {
+    Unprocessable,
+    Retry,
+}
+
 impl PointsServiceClient {
     pub fn new(url: &str, token: String) -> Result<Self, String> {
         let mut base_url = reqwest::Url::parse(url).map_err(|_| "invalid points service URL")?;
@@ -385,11 +397,15 @@ impl PointsServiceClient {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Option<Value> {
+        self.try_send(request).await.ok()
+    }
+
+    async fn try_send(&self, request: reqwest::RequestBuilder) -> Result<Value, SendFailure> {
         {
-            let mut breaker = self.retry_after.lock().ok()?;
+            let mut breaker = self.retry_after.lock().map_err(|_| SendFailure::Retry)?;
             if let Some(next) = *breaker {
                 if Instant::now() < next {
-                    return None;
+                    return Err(SendFailure::Retry);
                 }
                 *breaker = Some(Instant::now() + Duration::from_secs(2));
             }
@@ -406,17 +422,23 @@ impl PointsServiceClient {
         .await;
         match result {
             Ok(value) => {
-                *self.retry_after.lock().ok()? = None;
-                Some(value)
+                *self.retry_after.lock().map_err(|_| SendFailure::Retry)? = None;
+                Ok(value)
             }
             Err(error) => {
+                // Points rejects invalid claim payloads with 422. Conflicts,
+                // transport failures and service outages do not prove a bad claim.
+                if error.status() == Some(reqwest::StatusCode::UNPROCESSABLE_ENTITY) {
+                    return Err(SendFailure::Unprocessable);
+                }
                 if error.is_timeout()
                     || error.is_connect()
                     || error.status().is_some_and(|s| s.is_server_error())
                 {
-                    *self.retry_after.lock().ok()? = Some(Instant::now() + Duration::from_secs(2));
+                    *self.retry_after.lock().map_err(|_| SendFailure::Retry)? =
+                        Some(Instant::now() + Duration::from_secs(2));
                 }
-                None
+                Err(SendFailure::Retry)
             }
         }
     }
@@ -431,9 +453,17 @@ impl PointsServiceClient {
     }
 
     pub async fn claim(&self, payload: &Value) -> Option<Value> {
-        self.send(
+        self.try_claim(payload).await.ok()
+    }
+
+    async fn try_claim(&self, payload: &Value) -> Result<Value, SendFailure> {
+        self.try_send(
             self.http
-                .post(self.base_url.join("v1/claims").ok()?)
+                .post(
+                    self.base_url
+                        .join("v1/claims")
+                        .map_err(|_| SendFailure::Retry)?,
+                )
                 .json(payload),
         )
         .await

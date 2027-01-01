@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
-pub(crate) const REWARD_GUIDANCE: &str = "🔥 [REWARD HIGHLIGHT] Prioritize HIGH_BOUNTY bottlenecks (STALLED_HARD_BONE_BOUNTY), advance the critical path with useful decompositions (CRITICAL_PATH_BONUS), and keep PMEV verifiers healthy (HEALTHY_VERIFIER_UPTIME_BONUS). Quotes lock for 3 hours. Healthy PMEV verifiers can earn standby and verification rewards each 30-minute window. Higher earned scores can unlock more concurrent leases.";
+pub(crate) const REWARD_GUIDANCE: &str = "🔥 [REWARD HIGHLIGHT] Prioritize HIGH_BOUNTY bottlenecks (STALLED_HARD_BONE_BOUNTY), advance the critical path with useful decompositions (CRITICAL_PATH_BONUS), and keep PMEV verifiers healthy (HEALTHY_VERIFIER_UPTIME_BONUS). Base quotes lock for 3 hours. Healthy PMEV verifiers can earn standby and verification rewards each 30-minute window. Higher earned scores can unlock more concurrent leases.";
 
 const MAX_QUOTE_TARGETS: usize = 100;
 
@@ -60,7 +60,7 @@ fn public_quote(row: &Value) -> Option<Value> {
     } else {
         format!("[{tier}: +{score:.1} pts | 3h Price-Locked]")
     };
-    Some(json!({
+    let mut public = json!({
         "target_key": row.get("target_key")?.as_str()?,
         "quoted_score": score,
         "reward_tier": tier,
@@ -70,7 +70,17 @@ fn public_quote(row: &Value) -> Option<Value> {
         "expires_at": expires_at,
         "cache_hit": row.get("cache_hit")?.as_bool()?,
         "reward_highlight": highlight,
-    }))
+    });
+    if let Some(
+        hint @ ("base_quote_subject_to_subtree_cap"
+        | "estimated_after_merge_subject_to_subtree_cap"),
+    ) = row.get("score_hint").and_then(Value::as_str)
+    {
+        public["score_hint"] = json!(hint);
+        public["reward_highlight"] =
+            json!(format!("{highlight} (base quote, subject to subtree cap)"));
+    }
+    Some(public)
 }
 
 /// Attach a bounded batch of member-specific quotes to already-authorized rows.
@@ -179,6 +189,23 @@ mod tests {
             .unwrap()
             .contains("HIGH_BOUNTY"));
         assert!(quote.get("model_weights").is_none());
+        assert!(!REWARD_GUIDANCE.contains("Subtree"));
+        assert!(!quote["reward_highlight"]
+            .as_str()
+            .unwrap()
+            .contains("subtree cap"));
+        let mut capped = input.clone();
+        capped["score_hint"] = json!("base_quote_subject_to_subtree_cap");
+        let display = public_quote(&capped).unwrap();
+        assert_eq!(display["score_hint"], capped["score_hint"]);
+        assert!(display["reward_highlight"]
+            .as_str()
+            .unwrap()
+            .contains("subtree cap"));
+        capped["score_hint"] = json!("internal");
+        let hidden = public_quote(&capped).unwrap();
+        assert!(hidden.get("score_hint").is_none());
+        assert_eq!(hidden["reward_highlight"], quote["reward_highlight"]);
         let mut invalid = input;
         invalid["expires_at"] = json!("invalid");
         assert!(public_quote(&invalid).is_none());

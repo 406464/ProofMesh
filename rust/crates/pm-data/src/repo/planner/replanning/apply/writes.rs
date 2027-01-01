@@ -24,6 +24,7 @@ pub(super) async fn prune(
     let checked_at = crate::lease_clock::lease_now(tx, req.now)
         .await
         .map_err(crate::DataError::into_domain)?;
+    crate::repo::points_outbox::invalidate_replanned_splits(tx, &plan.cleanup_scope).await?;
     // 8. Force-release active sessions & remove outgoing shared edges on target + pruned nodes.
     sqlx::query(
         "UPDATE contribution_sessions
