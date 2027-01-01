@@ -44,6 +44,8 @@ pub struct AuthContext {
     pub agent_id: Option<String>,
     /// Authenticated PAT row key. Never sourced from MCP arguments.
     pub pat_id: Option<String>,
+    /// Database-bound Planner/Admin identities only. No bearer value.
+    pub task_credential: Option<pm_domain::TaskCredential>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

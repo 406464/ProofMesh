@@ -250,6 +250,8 @@ pub(super) fn project_with_context(
         },
     });
     if tasks_summary {
+        // Empty filtered lists are authoritative, even when tasks_total > 0.
+        payload["tasks_summary_filtered"] = Value::Bool(true);
         payload["tasks_summary"] = Value::Array(tasks);
     }
     if leaderboards {

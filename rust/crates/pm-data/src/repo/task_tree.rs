@@ -99,7 +99,7 @@ WITH expired_leases AS MATERIALIZED (
         ) ELSE 0 END AS failed_count
     FROM scoped n LEFT JOIN parents p ON p.parent_node_id=n.node_id
 )
-SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
+SELECT t.parent_task_id, t.catalogue_archived, t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
     t.priority, t.tags, t.dispatch_enabled, t.pause_reason, t.merge_mode,
     CASE WHEN t.status='ACTIVE' AND t.dispatch_enabled=1 THEN open_leaves ELSE 0 END AS open_nodes,
     totals.*
@@ -186,6 +186,8 @@ pub(super) async fn overview(
     }
     Ok(TreeOverview {
         task: TaskSummaryRecord {
+            parent_task_id: row.try_get("parent_task_id")?,
+            catalogue_archived: row.try_get("catalogue_archived")?,
             task_id: row.try_get("task_id")?,
             module_name: row.try_get("module_name")?,
             status: row.try_get("status")?,

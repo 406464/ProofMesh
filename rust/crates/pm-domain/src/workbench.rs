@@ -51,6 +51,10 @@ pub struct TaskSolvability {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskCatalogueEntry {
+    #[serde(default)]
+    pub topic: crate::TaskTopic,
+    #[serde(default)]
+    pub is_internal: bool,
     #[serde(flatten)]
     pub task: TaskSummaryRecord,
     pub catalogue_paused: bool,
@@ -60,6 +64,7 @@ pub struct TaskCatalogueEntry {
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct TaskQuery {
+    pub scope: crate::CatalogueScope,
     pub ready_only: bool,
     pub managed_only: bool,
 }
@@ -72,6 +77,15 @@ impl TaskQuery {
         let mut seen = HashSet::new();
         for (key, raw) in pairs {
             let flag = match key {
+                "topic" if seen.insert(key) => {
+                    result.scope.topic = Some(
+                        crate::TaskTopic::parse(raw)
+                            .ok_or_else(|| DomainError::BadRequest("unknown task topic".into()))?,
+                    );
+                    continue;
+                }
+                "include_internal" => &mut result.scope.include_internal,
+                "include_archived" => &mut result.scope.include_archived,
                 "ready_only" => &mut result.ready_only,
                 "managed_only" => &mut result.managed_only,
                 _ => {

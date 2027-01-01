@@ -131,6 +131,7 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 客户端按 Bootstrap 能力选择请求，缺少标志时沿用旧读取方式。新视图沿用原路由鉴权，每次只能选择一个 `view`。重复参数或该视图不支持的筛选参数返回 HTTP 400。
 
 - `task_switcher` 为真时，`GET /api/tasks?view=switcher` 按 `task_id` 排序，只返回未筛选目录的 `task_id` 和 `module_name` 数组项。完整目录的管理、可领取筛选保持原样。
+- `task_catalog_scope` 为真时，分页目录支持 `topic`、`include_internal` 和 `include_archived`，后两项默认关闭。`status=ARCHIVED` 会自动包含归档。`status_counts` 和 `attention_count` 统计当前可管理范围及目录范围内的全部任务，不受搜索词、状态、可接单筛选或当前页影响。
 - `task_catalog_pages` 为真时，`GET /api/tasks?view=catalog&page=1&limit=10` 返回 `{"items":[],"page":1,"limit":10,"total":0,"has_more":false}`。每项字段与完整目录一致。省略 `view` 的旧请求仍返回数组。页码从 1 开始，默认每页 10 项，可选 1–100 项。越界页返回空数组和实际筛选总数。
   - 先按原有 `managed_only=true` 权限范围选题（仅 planner/admin），再合并筛选条件，最后分页。支持原有 `ready_only=true`，以及工作台的 `attention=1`、`leased=1` 和 `status`（`ALL`、`ACTIVE`、`MERGED`、`MERGE_FAILED`、`ARCHIVED`、`NEEDS_REPLAN`、`PENDING_PROPOSALS`）。最后两项按节点和待审提案计数判断。
   - `q` 最多 512 字节，去除首尾空白后对任务 ID、模块名、负责人、标签和可解性标签做不区分大小写的字面子串匹配。可解性依赖运行中的导入环境，包含此类筛选时需要在切页前计算候选项。

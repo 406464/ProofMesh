@@ -1,6 +1,7 @@
 //! External verifier dispatch and reconciliation bridge for both MCP leaf proof
 //! submissions (`submit_proof` / `verify_draft` / `verify_refutation`) and v4 project deliveries.
 
+mod admission;
 mod auto_close;
 mod decomposition;
 mod delivery;

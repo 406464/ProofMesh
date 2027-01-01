@@ -55,6 +55,21 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
 
 #[async_trait]
 impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifierBridge<R> {
+    async fn verify_task_admission(
+        &self,
+        task: &pm_domain::CreateTaskDbParams,
+        creator: Option<&str>,
+        probe: crate::verifier::AdmissionProbe,
+        budget: Duration,
+    ) -> Result<bool, DomainError> {
+        if self.delivery_project.is_some() {
+            return Err(DomainError::Forbidden(
+                "task admission requires the Host verifier".into(),
+            ));
+        }
+        admission::verify(self.api.as_ref(), task, creator, probe, budget).await
+    }
+
     async fn dispatch_mcp_proof(
         &self,
         input: McpProofDispatchInput,

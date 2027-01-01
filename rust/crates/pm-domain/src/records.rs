@@ -130,11 +130,19 @@ pub struct ClusterTotalsRecord {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskListFilter {
+    #[serde(default)]
+    pub include_internal: bool,
+    #[serde(default)]
+    pub include_archived: bool,
     pub managed_member: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskSummaryRecord {
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub catalogue_archived: bool,
     pub task_id: String,
     pub module_name: String,
     pub status: String,

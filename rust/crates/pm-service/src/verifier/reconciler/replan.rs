@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 const APPROVAL_RPC_BUDGET: Duration = Duration::from_secs(5);
 const MAX_APPROVAL_ATTEMPTS: usize = 8;
 
-fn retryable_terminal(status: &TrustedJobStatus) -> bool {
+pub(super) fn retryable_terminal(status: &TrustedJobStatus) -> bool {
     match status {
         TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. } => true,
         TrustedJobStatus::Completed {

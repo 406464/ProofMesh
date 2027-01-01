@@ -144,6 +144,7 @@ pub(super) fn build_task_overview_payload_with_options(
         paused_count,
         pending_replan_proposals: bundle.pending_proposals.len() as i64,
         recent_activity_at: None,
+        ..Default::default()
     };
     let summary_nodes: Vec<NodeSummaryRecord> = bundle
         .nodes

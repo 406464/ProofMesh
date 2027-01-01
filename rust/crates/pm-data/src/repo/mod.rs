@@ -40,7 +40,9 @@ pub use projects::{ProjectRepository, ProjectRunnerPreflight};
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
 pub use task_tree::{TreeContext, TreeCursor, TreeNode, TreeOverview};
-pub use tasks::{CatalogPillCounts, TaskCatalogueRows, TaskCreditRow, TaskRepository};
+pub use tasks::{
+    compute_pill_counts, CatalogPillCounts, TaskCatalogueRows, TaskCreditRow, TaskRepository,
+};
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {

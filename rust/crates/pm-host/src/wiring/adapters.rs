@@ -177,6 +177,14 @@ where
         self.planner.create_task(actor, input).await
     }
 
+    async fn create_authenticated_task(
+        &self,
+        auth: &AuthContext,
+        input: CreateTaskInput,
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        self.planner.create_authenticated_task(auth, input).await
+    }
+
     async fn update_task_policy(
         &self,
         actor: &PlannerActor,

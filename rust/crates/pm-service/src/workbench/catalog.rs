@@ -8,6 +8,8 @@ fn scope(auth: &AuthContext, flags: TaskQuery) -> Result<TaskListFilter, DomainE
         return Err(DomainError::Forbidden("planner role required".into()));
     }
     Ok(TaskListFilter {
+        include_internal: flags.scope.include_internal,
+        include_archived: flags.scope.include_archived,
         managed_member: if flags.managed_only && !auth.roles.contains("admin") {
             auth.member_id.clone()
         } else {
@@ -18,7 +20,8 @@ fn scope(auth: &AuthContext, flags: TaskQuery) -> Result<TaskListFilter, DomainE
 
 fn matches(entry: &TaskCatalogueEntry, query: &CatalogQuery) -> bool {
     let t = &entry.task;
-    if (query.leased && t.leased_nodes == 0)
+    if !t.listed(query.flags.scope)
+        || (query.leased && t.leased_nodes == 0)
         || (query.attention
             && t.needs_replan_nodes == 0
             && t.paused_count == 0
@@ -82,6 +85,7 @@ impl<R: TaskRepository> WorkbenchService<R> {
             .map_err(DataError::into_domain)?;
         Ok(self
             .entries(rows, query.ready_only)
+            .filter(|entry| entry.task.listed(query.scope))
             .map(|entry| json!(entry))
             .collect())
     }
@@ -95,9 +99,10 @@ impl<R: TaskRepository> WorkbenchService<R> {
         let filter = scope(auth, query.flags)?;
         let offset = query.offset();
         let limit = i64::from(query.limit);
-        // Push all column/index-determined filters and sorts down to PostgreSQL.
-        // Only readiness and computed solvability-tag substring search need live evidence.
-        let sql_pushdown = !query.flags.ready_only && query.q.is_empty();
+        // Topic classification uses the domain's desk/module/tag precedence.
+        // Like readiness and computed search tags, it must run before paging.
+        let sql_pushdown =
+            !query.flags.ready_only && query.q.is_empty() && query.flags.scope.topic.is_none();
         let (items, total, pill_counts) = if sql_pushdown {
             let (rows, total, counts) = self
                 .repo
@@ -106,11 +111,15 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 .map_err(DataError::into_domain)?;
             (self.entries(rows, false).collect::<Vec<_>>(), total, counts)
         } else {
-            let (rows, counts) = self
+            let (mut rows, mut counts) = self
                 .repo
                 .task_catalogue_for_search(now, &filter)
                 .await
                 .map_err(DataError::into_domain)?;
+            if query.flags.scope.topic.is_some() {
+                rows.0.retain(|task| task.listed(query.flags.scope));
+                counts = Some(pm_data::compute_pill_counts(&rows.0));
+            }
             let mut entries: Vec<_> = self
                 .entries(rows, query.flags.ready_only)
                 .filter(|entry| matches(entry, &query))

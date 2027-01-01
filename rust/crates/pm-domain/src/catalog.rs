@@ -43,7 +43,8 @@ impl CatalogQuery {
             let raw = value.as_str();
             match key.as_str() {
                 "view" if raw == "catalog" => (),
-                "ready_only" | "managed_only" => flags.push((key.as_str(), raw)),
+                "ready_only" | "managed_only" | "topic" | "include_internal"
+                | "include_archived" => flags.push((key.as_str(), raw)),
                 "page" => query.page = raw.parse().map_err(|_| invalid())?,
                 "limit" => query.limit = raw.parse().map_err(|_| invalid())?,
                 "q" if raw.len() <= 512 && !raw.contains('\0') => {
@@ -77,6 +78,10 @@ impl CatalogQuery {
             return Err(invalid());
         }
         query.flags = TaskQuery::parse(flags)?;
+        // A direct archive search is itself an explicit opt-in.
+        if query.status.as_deref() == Some("ARCHIVED") {
+            query.flags.scope.include_archived = true;
+        }
         Ok(query)
     }
 

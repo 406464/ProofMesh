@@ -39,6 +39,7 @@ use tiers::TierConfig;
 pub enum LiveSections {
     Online,
     Dashboard {
+        catalogue: pm_domain::CatalogueScope,
         tasks_summary: bool,
         leaderboards: bool,
     },
@@ -255,6 +256,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             host_started_at,
             online_window_seconds,
             LiveSections::Dashboard {
+                catalogue: Default::default(),
                 tasks_summary: true,
                 leaderboards: true,
             },
@@ -281,6 +283,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         )?;
         let public = public || auth.verifier_only();
         let LiveSections::Dashboard {
+            catalogue,
             tasks_summary,
             leaderboards,
         } = sections
@@ -335,7 +338,9 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                     .as_ref()
                     .and_then(|s| s.as_deref())
                     .unwrap_or(evidence.as_ref());
-                for task in &raw.tasks {
+                // Keep outcomes global; filter the summary before loading
+                // per-task solvability and encoding the wire representation.
+                for task in raw.tasks.iter().filter(|task| task.listed(catalogue)) {
                     let nodes = raw
                         .task_nodes
                         .get(&task.task_id)
@@ -353,6 +358,8 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                     let row = json!({
                         "task_id":t.task_id, "module_name":t.module_name, "status":t.status,
                         "owner_planner":t.owner_planner, "priority":t.priority,
+                        "topic":entry.topic, "is_internal":entry.is_internal,
+                        "catalogue_archived":t.catalogue_archived, "parent_task_id":t.parent_task_id,
                         "tags":if public { &[][..] } else { &t.tags[..] },
                         "dispatch_enabled":t.dispatch_enabled, "catalogue_paused":entry.catalogue_paused,
                         "open_nodes":t.open_nodes, "leased_nodes":t.leased_nodes,

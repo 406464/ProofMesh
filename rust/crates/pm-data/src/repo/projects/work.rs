@@ -204,6 +204,7 @@ pub(super) async fn claim(
         "UPDATE pm_work_items SET status='LEASED', holder_id=$3,
         expires_at=clock_timestamp()+make_interval(secs=>$4), lease_epoch=lease_epoch+1
         WHERE project_id=$1 AND work_id=$2 AND version=$5 AND lease_epoch=$6
+          AND NOT catalogue_archived
           AND (status='OPEN' OR (status='LEASED' AND expires_at<=clock_timestamp()))
         RETURNING jsonb_build_object('project_id',project_id,'work_id',work_id,'work_version',version,
             'manifest_version',manifest_version,'bench_id',bench_id,'holder_id',holder_id,

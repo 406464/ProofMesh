@@ -4,18 +4,60 @@
 // Latest activity across task_notes, contribution_sessions, and external_verification_jobs
 // uses per-task LATERAL single-row Index-Only probes instead of full history scans.
 // Use one visibility predicate for counts, legacy reads and paged reads.
-macro_rules! catalog_scope {
+macro_rules! planner_scope {
     () => {
-        "
-    WHERE ($1::text IS NULL OR t.owner_planner IS NULL OR t.owner_planner = $1 OR EXISTS (
+        "($1::text IS NULL OR t.owner_planner IS NULL OR t.owner_planner = $1 OR EXISTS (
         SELECT 1 FROM jsonb_array_elements_text(
             CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.co_planners, '$')) = 'array'
                  THEN pm_json_extract_jsonb(t.co_planners, '$')
                  ELSE '[]'::jsonb END
-        ) AS planner WHERE planner = $1))
-    AND ($2::text IS NULL OR t.status = $2)"
+        ) AS planner WHERE planner = $1))"
     };
 }
+macro_rules! unarchived {
+    () => {
+        "(NOT t.catalogue_archived AND t.status <> 'ARCHIVED')"
+    };
+}
+macro_rules! external {
+    () => {
+        "(t.parent_task_id IS NULL AND NOT EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(
+            CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.tags, '$')) = 'array'
+                 THEN pm_json_extract_jsonb(t.tags, '$')
+                 ELSE '[]'::jsonb END
+        ) AS tag WHERE lower(trim(tag)) IN ('zuochai', 'goldbach-mainline-hole')
+    ))"
+    };
+}
+macro_rules! catalog_scope {
+    () => {
+        catalog_scope!("$3", "$4")
+    };
+    ($archive:literal, $internal:literal) => {
+        concat!(
+            " WHERE ",
+            planner_scope!(),
+            " AND ($2::text IS NULL OR t.status = $2)",
+            " AND (",
+            $archive,
+            " OR ",
+            unarchived!(),
+            ")",
+            " AND (",
+            $internal,
+            " OR ",
+            external!(),
+            ")"
+        )
+    };
+}
+
+pub(super) const SWITCHER: &str = concat!(
+    "SELECT t.task_id, t.module_name FROM tasks t",
+    catalog_scope!(),
+    " ORDER BY t.task_id"
+);
 
 pub(super) const CATALOG_COUNT: &str = concat!("SELECT count(*) FROM tasks t", catalog_scope!());
 
@@ -23,13 +65,13 @@ pub(super) const SUMMARIES: &str = concat!("
 WITH expired_leases AS MATERIALIZED (
     SELECT node_id
     FROM nodes
-    WHERE status = 'LEASED' AND lease_expires_at <= $3
+    WHERE status = 'LEASED' AND lease_expires_at <= $5
 ), matched_tasks AS MATERIALIZED (
     SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
-        t.priority, t.tags, t.dispatch_enabled, t.pause_reason
+        t.parent_task_id, t.catalogue_archived, t.priority, t.tags, t.dispatch_enabled, t.pause_reason
     FROM tasks t
 ", catalog_scope!(), "
-    ORDER BY t.task_id LIMIT $4 OFFSET $5
+    ORDER BY t.task_id LIMIT $6 OFFSET $7
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
         CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
@@ -55,7 +97,7 @@ WITH expired_leases AS MATERIALIZED (
     GROUP BY n.task_id
 ), listed AS (
     SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
-        t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
+        t.parent_task_id, t.catalogue_archived, t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
         CASE WHEN t.status = 'ACTIVE' AND t.dispatch_enabled = 1 THEN coalesce(c.open_leaf_nodes, 0) ELSE 0 END AS open_nodes,
         coalesce(c.leased_nodes, 0) AS leased_nodes,
         coalesce(c.verified_leaves, 0) AS verified_leaves,
@@ -133,7 +175,7 @@ WITH expired_leases AS MATERIALIZED (
     GROUP BY n.task_id
 ), listed AS (
     SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
-        t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
+        t.parent_task_id, t.catalogue_archived, t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
         CASE WHEN t.status = 'ACTIVE' AND t.dispatch_enabled = 1 THEN coalesce(c.open_leaf_nodes, 0) ELSE 0 END AS open_nodes,
         coalesce(c.leased_nodes, 0) AS leased_nodes,
         coalesce(c.verified_leaves, 0) AS verified_leaves,
@@ -155,24 +197,11 @@ FROM listed
 LEFT JOIN proposals USING(task_id)
 ORDER BY listed.task_id";
 
-macro_rules! planner_scope {
-    () => {
-        "($1::text IS NULL OR t.owner_planner IS NULL OR t.owner_planner = $1 OR EXISTS (
-            SELECT 1 FROM jsonb_array_elements_text(
-                CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.co_planners, '$')) = 'array'
-                     THEN pm_json_extract_jsonb(t.co_planners, '$')
-                     ELSE '[]'::jsonb END
-            ) AS planner WHERE planner = $1))"
-    };
-}
-
 macro_rules! catalog_filter_where {
     () => {
         concat!(
-            "WHERE ",
-            planner_scope!(),
+            catalog_scope!("$8", "$9"),
             "
-    AND ($2::text IS NULL OR t.status = $2)
     AND (NOT $4 OR coalesce(ll.cnt, 0) > 0)
     AND (NOT $5 OR t.dispatch_enabled = 0 OR EXISTS (
         SELECT 1 FROM nodes an
@@ -218,17 +247,17 @@ pub(super) const CATALOG_FILTER_SUMMARIES: &str = concat!(
     WHERE status = 'LEASED' AND lease_expires_at <= $3
 ), matched_tasks AS MATERIALIZED (
     SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
-        t.priority, t.tags, t.dispatch_enabled, t.pause_reason
+        t.parent_task_id, t.catalogue_archived, t.priority, t.tags, t.dispatch_enabled, t.pause_reason
     FROM tasks t
     LEFT JOIN live_leases ll USING(task_id)
 ",
     catalog_filter_where!(),
     "
     ORDER BY
-        CASE WHEN $10 = 1 THEN coalesce(ll.cnt, 0) END ASC,
-        CASE WHEN $10 = 2 THEN coalesce(ll.cnt, 0) END DESC,
+        CASE WHEN $12 = 1 THEN coalesce(ll.cnt, 0) END ASC,
+        CASE WHEN $12 = 2 THEN coalesce(ll.cnt, 0) END DESC,
         t.task_id ASC
-    LIMIT $8 OFFSET $9
+    LIMIT $10 OFFSET $11
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
         CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
@@ -254,7 +283,7 @@ pub(super) const CATALOG_FILTER_SUMMARIES: &str = concat!(
     GROUP BY n.task_id
 ), listed AS (
     SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
-        t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
+        t.parent_task_id, t.catalogue_archived, t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
         CASE WHEN t.status = 'ACTIVE' AND t.dispatch_enabled = 1 THEN coalesce(c.open_leaf_nodes, 0) ELSE 0 END AS open_nodes,
         coalesce(c.leased_nodes, 0) AS leased_nodes,
         coalesce(c.verified_leaves, 0) AS verified_leaves,
@@ -290,12 +319,12 @@ LEFT JOIN LATERAL (
     SELECT j.updated_at AS latest FROM external_verification_jobs j WHERE j.task_id = listed.task_id ORDER BY j.updated_at DESC LIMIT 1
 ) jobs ON TRUE
 ORDER BY
-    CASE WHEN $10 = 1 THEN listed.leased_nodes END ASC,
-    CASE WHEN $10 = 2 THEN listed.leased_nodes END DESC,
+    CASE WHEN $12 = 1 THEN listed.leased_nodes END ASC,
+    CASE WHEN $12 = 2 THEN listed.leased_nodes END DESC,
     listed.task_id ASC"
 );
 
-pub(super) const CATALOG_PILL_COUNTS: &str = concat!(
+const CATALOG_PILL_COUNTS: &str = concat!(
     "WITH node_flags AS (
     SELECT an.task_id,
            bool_or(an.status = 'NEEDS_REPLAN') AS has_replan
@@ -325,17 +354,30 @@ WHERE ",
     planner_scope!()
 );
 
+// Only the four static visibility combinations are possible. Keep user-supplied
+// values (the managed member) bound as parameters.
+pub(super) fn pill_counts_sql(filter: &pm_domain::TaskListFilter) -> String {
+    let mut sql = CATALOG_PILL_COUNTS.to_owned();
+    if !filter.include_archived {
+        sql.push_str(concat!(" AND ", unarchived!()));
+    }
+    if !filter.include_internal {
+        sql.push_str(concat!(" AND ", external!()));
+    }
+    sql
+}
+
 pub(super) const SUMMARIES_WITHOUT_ACTIVITY: &str = concat!(
     "WITH expired_leases AS MATERIALIZED (
     SELECT node_id
     FROM nodes
-    WHERE status = 'LEASED' AND lease_expires_at <= $2
+    WHERE status = 'LEASED' AND lease_expires_at <= $5
 ), matched_tasks AS MATERIALIZED (
     SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
-        t.priority, t.tags, t.dispatch_enabled, t.pause_reason
+        t.parent_task_id, t.catalogue_archived, t.priority, t.tags, t.dispatch_enabled, t.pause_reason
     FROM tasks t
-    WHERE ",
-    planner_scope!(),
+",
+    catalog_scope!(),
     "
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
@@ -368,7 +410,7 @@ pub(super) const SUMMARIES_WITHOUT_ACTIVITY: &str = concat!(
     GROUP BY rp.task_id
 )
 SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
-    t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
+    t.parent_task_id, t.catalogue_archived, t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
     CASE WHEN t.status = 'ACTIVE' AND t.dispatch_enabled = 1 THEN coalesce(c.open_leaf_nodes, 0) ELSE 0 END AS open_nodes,
     coalesce(c.leased_nodes, 0) AS leased_nodes,
     coalesce(c.verified_leaves, 0) AS verified_leaves,

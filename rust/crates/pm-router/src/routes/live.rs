@@ -56,7 +56,21 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
     } else {
         let omit = query_value(&pairs, "omit").unwrap_or_default();
         let includes = |section| !omit.split(',').any(|s| s == section);
+        let filters = pairs
+            .iter()
+            .filter(|(key, _)| {
+                matches!(
+                    key.as_str(),
+                    "topic" | "include_internal" | "include_archived"
+                )
+            })
+            .map(|(key, value)| (key.as_str(), value.as_str()));
+        let catalogue = match pm_domain::TaskQuery::parse(filters) {
+            Ok(query) => query.scope,
+            Err(error) => return ApiError::from(error).into_response(),
+        };
         pm_service::live::LiveSections::Dashboard {
+            catalogue,
             tasks_summary: includes("tasks_summary"),
             leaderboards: includes("leaderboards"),
         }

@@ -46,6 +46,7 @@ pub(crate) fn live_sections_index(sections: LiveSections) -> usize {
         LiveSections::Dashboard {
             tasks_summary,
             leaderboards,
+            ..
         } => usize::from(tasks_summary) + 2 * usize::from(leaderboards),
     }
 }

@@ -10,6 +10,7 @@ use super::{Flight, FlightGuard};
 /// Key for zero-TTL in-flight singleflight coalescing of `GET /api/tasks`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TasksCoalesceKey {
+    pub(crate) scope: pm_domain::CatalogueScope,
     pub(crate) managed_member: Option<String>,
     pub(crate) ready_only: bool,
 }

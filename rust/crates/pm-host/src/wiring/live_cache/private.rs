@@ -72,6 +72,9 @@ impl MemberOverrideIndex {
 /// `window.viewer_member == Some(member)`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PrivateScope {
+    /// Non-default filtered public views share bounded storage, never the
+    /// default anonymous dashboard or an authenticated cache entry.
+    Anonymous,
     /// Authenticated caller viewing the redacted public snapshot (`public || verifier_only`).
     Public,
     /// Host admin or named admin (sees all members' personal tier overrides).
@@ -84,6 +87,7 @@ pub(crate) enum PrivateScope {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LiveCoalesceKey {
+    pub(crate) catalogue: pm_domain::CatalogueScope,
     pub(crate) sections_index: u8,
     pub(crate) tier_digest: String,
     pub(crate) scope: PrivateScope,

@@ -115,6 +115,12 @@ pub(super) async fn execute(
             .bind(actor)
             .fetch_one(&mut *tx)
             .await?;
+            // Serialize new admissions against catalogue retirement. Preserve
+            // direct reads, lease completion and settlement of historical work.
+            if matches!(action, CreateWork(..) | Claim(..)) {
+                sqlx::query("SELECT FROM pm_projects WHERE project_id=$1 AND NOT catalogue_archived FOR SHARE")
+                    .bind(project).fetch_one(&mut *tx).await?;
+            }
             if matches!(
                 action,
                 Bind(..) | DispatchGuard(..) | ReleaseDispatchGuard(..)

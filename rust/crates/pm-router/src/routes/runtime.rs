@@ -123,6 +123,7 @@ pub fn bootstrap_payload(
         "task_tree_pages": routes.contains(&RouteGroup::Tasks),
         "task_switcher": routes.contains(&RouteGroup::Tasks),
         "task_catalog_pages": routes.contains(&RouteGroup::Tasks),
+        "task_catalog_scope": routes.contains(&RouteGroup::Tasks),
         "task_editor_index": routes.contains(&RouteGroup::Tasks),
         "live_task_status_counts": routes.contains(&RouteGroup::ClusterLive),
         "public_dashboard": runtime.public_dashboard,

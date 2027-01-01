@@ -83,7 +83,7 @@
 
 ## 5. 合并、静态拼装与声明边界
 
-- **`shared_prelude` 与导入白名单**：原生 `manage_task(action="create")` 与 `replan_node` 不执行后端预检，对非空 `shared_prelude` 统一 fail-closed 拒绝，仅将纯空白规范化为 `""`（`pm-service/src/planner/mod.rs`）。节点及合并产物的有效导入必须落入任务冻结的 `allowed_imports`（空白名单回退仅允许 `Mathlib`）。
+- **`shared_prelude` 与导入白名单**：原生 `manage_task(action="create")` 将纯空白前奏规范化为 `""`，非空前奏仅在签名 L1 准入探针通过后存储（`pm-service/src/verifier/reconciler/admission.rs`）。`replan_node` 不接受替换共享前奏。节点及合并产物的有效导入必须落入任务冻结的 `allowed_imports`（空白名单回退仅允许 `Mathlib`）。
 - **单文件静态拼装（`assemble_task`，`pm-service/src/verifier/assembly/merge.rs`）**：
   - 按 `deps` 与 `children` 的拓扑顺序遍历全树非 `PRUNED` 节点，合并去重后的 `import` 置于文件顶部。
   - 在文件前部生成私有契约 `proofMeshRootFrozenContract`，并在每个节点独立包裹 `section / namespace ProofMesh.Node_n<seq> ... end`，将局部 `@[simp]` 规范化为 `@[local simp]`，拦截 `private`、`mutual`、`protected`、`export` 与非局部 `instance`。

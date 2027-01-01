@@ -2,8 +2,8 @@ mod catalogue_sql;
 mod postgres;
 
 use self::catalogue_sql::{
-    CATALOG_COUNT, CATALOG_FILTER_COUNT, CATALOG_FILTER_SUMMARIES, CATALOG_PILL_COUNTS,
-    RECENT_ACTIVITY_FOR_TASKS, SUMMARIES, SUMMARIES_LIVE, SUMMARIES_WITHOUT_ACTIVITY,
+    CATALOG_COUNT, CATALOG_FILTER_COUNT, CATALOG_FILTER_SUMMARIES, RECENT_ACTIVITY_FOR_TASKS,
+    SUMMARIES, SUMMARIES_LIVE, SUMMARIES_WITHOUT_ACTIVITY,
 };
 use super::*;
 use async_trait::async_trait;
@@ -276,6 +276,8 @@ pub(super) async fn summaries(
         sqlx::query(SUMMARIES)
             .bind(&filter.managed_member)
             .bind(None::<&str>)
+            .bind(filter.include_archived)
+            .bind(filter.include_internal)
             .bind(now)
             .bind(None::<i64>)
             .bind(0_i64),
@@ -407,7 +409,8 @@ pub(super) async fn task_details(
     Ok((nodes, failures))
 }
 
-pub(super) fn compute_pill_counts(tasks: &[TaskSummaryRecord]) -> CatalogPillCounts {
+/// Count a visible set of summaries before applying transient directory filters.
+pub fn compute_pill_counts(tasks: &[TaskSummaryRecord]) -> CatalogPillCounts {
     let mut counts = CatalogPillCounts {
         all: tasks.len() as i64,
         ..Default::default()

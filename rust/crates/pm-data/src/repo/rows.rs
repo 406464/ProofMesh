@@ -136,6 +136,8 @@ impl DecodeRow for RecentCompletionRecord {
 impl DecodeRow for TaskSummaryRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
+            parent_task_id: row.try_get("parent_task_id")?,
+            catalogue_archived: row.try_get("catalogue_archived")?,
             task_id: row.try_get("task_id")?,
             module_name: row.try_get("module_name")?,
             status: row.try_get("status")?,

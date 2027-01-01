@@ -23,6 +23,7 @@
 `pm-host` 不在进程内执行 Lean 编译：配置来自环境变量（完整清单见[Host 配置参考](HOST_CONFIG_REFERENCE.md)），CLI 仅支持 `--migrate`、`--check-migrations` 等运维子命令。
 
 - **只验控制面与研究台流程（零 Lean 依赖）**：直接用原生工具 `local-up`（[本地一键跑通](LOCAL_QUICKSTART.md)），一条命令在临时 PostgreSQL 16 schema 上完成迁移、启动 `pm-host` 并跑通闭环。
+- **选择建题样例**。下方第 4 步的算术题仅用于 `mock` 控制面演练。切换到真实 Lean 验证器后，具名 Planner 请改用 `module_name="Conjectures.Demo.Solo"`、`frozen_statement="∀ a b : Nat, a * b = b * a"` 和 `imports=["Init"]`。良构性与自动证明策略默认关闭。各项设为 `observe` 时仅记录，设为 `enforce` 时才依据该项结果决定是否允许建题。非空共享前奏始终需要良构检查。
 - **手工启动本地单机控制面**（需实际 Lean 编译时请另行启动独立 `ProofMesh-Verifier` 并配置 `PM_VERIFY_*`；纯控制面演练可设 `PROOFMESH_RUST_BACKEND=mock`）：
 
 ```text
@@ -41,7 +42,7 @@
 3. 在客户端将成员令牌放入私有环境变量后，注册本地 MCP 连接：
    codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var PROOFMESH_MEMBER_TOKEN
    多个窗口可使用同一成员的不同 `agent_id` 后缀（例如 `alice`、`alice:codex-1`）。
-4. 用 `manage_task(action="create")` 建题（例如 `module_name="Conjectures.Demo.Solo"`、`frozen_statement="2 + 2 ≤ 6"`），用 `decompose_node(mode="refinement")` 拆分子题并写胶水证明，用 `update_node(action="guidance")` 写入思路，各窗口用 `claim_node` 认领并用 `submit_proof(mode="final")` 提交，通过 `get_verification_job` 轮询结果。必要时用 `replan_node(action="execute")` 重拆或直接闭环，最后用 `inspect_task(view="merged")` 查看合并源码并用 `GET /api/leaderboard` 查看贡献记录。
+4. 用 `manage_task(action="create")` 建题（例如 `module_name="Conjectures.Demo.Solo"`、`frozen_statement="2 + 2 ≤ 6"`），用 `decompose_node(mode="refinement")` 拆分子题并写胶水证明，用 `update_node(action="guidance")` 写入思路，各窗口用 `claim_node` 认领并用 `submit_proof(mode="final")` 提交，通过 `get_verification_job` 轮询结果。必要时用 `replan_node(action="execute")` 重拆；直接证明请用 `submit_proof`，最后用 `inspect_task(view="merged")` 查看合并源码并用 `GET /api/leaderboard` 查看贡献记录。
 ```
 
 完整服务器生产部署见[集群运维与安全部署](OPERATIONS_AND_DEPLOYMENT.md)与[Host 配置与路由能力参考](HOST_CONFIG_REFERENCE.md)。
@@ -121,7 +122,7 @@ Planner 角色由管理员授予，可看到全部 15 个规范正交 MCP 工具
 3. 收到 `REFLECTOR_*` 拒绝后先修改数学拆分方案，再按新 `submission_id` 提交；只有胶水验证仍在排队/执行时才按原参数与原 `submission_id` 重试。禁止靠重命名或执行 `replan_node` 剪枝绕过拒绝。
 
 【Planner 操作顺序（15 个规范 MCP 工具）】
-1. 建题与策略：调用 `manage_task(action="create", module_name=..., frozen_statement=..., imports=...)` 冻结原题（原生建题时 `shared_prelude` 留空）。用 `manage_task(action="update_policy", task_id=..., ...)` 配置 `co_planners`、`priority`、`tags` 或 `dispatch_enabled`。
+1. 建题与策略：调用 `manage_task(action="create", module_name=..., frozen_statement=..., imports=...)` 冻结原题（具名 Planner 的 Lean 题按试点配置分别检查良构性与自动可证性，默认关闭；非空 `shared_prelude` 始终须经核验）。用 `manage_task(action="update_policy", task_id=..., ...)` 配置 `co_planners`、`priority`、`tags` 或 `dispatch_enabled`。
 2. 指导与分档：用 `update_node(action="guidance", node_id=..., guidance=...)` 写入权威思路；用 `update_node(action="routing", node_id=..., difficulty=..., min_tier=..., preferred_tier=...)` 设置难度与模型档位（传空字符串 `""` 可清除 `min_tier` / `preferred_tier`）。用 `task_notes` 查看 `blocker` / `question`，并用 `kind="planner_broadcast"` 发布任务内澄清；用 `notices` 查阅和确认全局公告。
 3. 巡检、干预与重拆：
    - 用 `inspect_task(view="summary", task_id=..., since_change=...)` 增量拉取摘要（或 `view="overview"` 看全局图与失败统计）。

@@ -53,6 +53,8 @@ pub struct RepositoryPlannerTools<R> {
     workbench: crate::workbench::WorkbenchService<R>,
     leaderboard: crate::live::LeaderboardContext,
     verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
+    admission: crate::planner::AdmissionPolicy,
+    planner_startup: Option<bool>,
     external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
 
@@ -64,6 +66,8 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
             backend: backend.into(),
             leaderboard: crate::live::LeaderboardContext::default(),
             verifier_pool: None,
+            admission: Default::default(),
+            planner_startup: None,
             external_verifier: None,
         }
     }
@@ -254,6 +258,8 @@ pub(super) fn claim_query(args: &Value) -> Result<crate::dispatch::DispatchQuery
     Ok(query)
 }
 
+mod create;
+
 fn actor(session: &McpSession) -> PlannerActor {
     PlannerActor {
         role: session
@@ -288,22 +294,19 @@ where
             ));
         }
         match tool {
-            "list_tasks" => {
-                let ready_only = optional_bool(args, "ready_only")?.unwrap_or(false);
-                let managed_only = optional_bool(args, "managed_only")?.unwrap_or(false);
-                Ok(json!(
-                    self.workbench
-                        .list_tasks(
-                            &session.auth,
-                            now,
-                            TaskQuery {
-                                ready_only,
-                                managed_only,
-                            },
-                        )
-                        .await?
-                ))
-            }
+            "list_tasks" => Ok(json!(
+                self.workbench
+                    .list_tasks(
+                        &session.auth,
+                        now,
+                        TaskQuery {
+                            ready_only: optional_bool(args, "ready_only")?.unwrap_or(false),
+                            managed_only: optional_bool(args, "managed_only")?.unwrap_or(false),
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+            )),
             "get_task_summary" => {
                 let task_id = required(args, "task_id")?;
                 let limit = optional_i64(args, "limit")?.unwrap_or(50);
@@ -491,40 +494,16 @@ where
                 Ok(json!(workers))
             }
             "create_task" => {
-                let input = CreateTaskInput {
-                    task_id: args
-                        .get("task_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or(crate::planner::generate_entity_id("task")?),
-                    root_node_id: args
-                        .get("root_node_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or(crate::planner::generate_entity_id("root")?),
-                    module_name: required(args, "module_name")?.into(),
-                    frozen_statement: required(args, "frozen_statement")?.into(),
-                    imports: optional_string_list(args, "imports")?,
-                    backend: args
-                        .get("backend")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&self.backend)
-                        .into(),
-                    allowed_imports: args
-                        .get("allowed_imports")
-                        .map(|_| optional_string_list(args, "allowed_imports"))
-                        .transpose()?,
-                    shared_prelude: optional_string(args, "shared_prelude")?.unwrap_or_default(),
-                    owner_planner: optional_string(args, "owner_planner")?,
-                    co_planners: optional_string_list(args, "co_planners")?,
-                    priority: optional_i32(args, "priority")?.unwrap_or(10),
-                    tags: optional_string_list(args, "tags")?,
-                    dispatch_enabled: optional_bool(args, "dispatch_enabled")?.unwrap_or(true),
-                };
+                let input = create::input(args, &self.backend)?;
                 Ok(json!(
                     crate::planner::PlannerWriteService::new(self.repo.clone())
-                        .with_planner_can_create_tasks(session.planner_can_create_tasks)
-                        .create_task(&actor(session), input)
+                        .with_admission_policy(self.admission)
+                        .with_planner_can_create_tasks(
+                            self.planner_startup
+                                .unwrap_or(session.planner_can_create_tasks)
+                        )
+                        .with_external_verifier_opt(self.external_verifier.clone())
+                        .create_authenticated_task(&session.auth, input)
                         .await?
                 ))
             }
