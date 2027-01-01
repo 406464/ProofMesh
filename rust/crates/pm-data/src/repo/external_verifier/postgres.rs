@@ -5,7 +5,7 @@ use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CommitVerifiedProofRequest,
     CreateExternalVerificationJobRequest, DecompositionVerificationContext,
     DeliveryVerificationCandidate, ExternalVerificationJobRecord, ImplicitSubmission,
-    LeafVerificationContext, ReplanPreflightRequest, ReserveExternalJobOutcome,
+    LeafVerificationContext, RefutationScope, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use serde_json::Value;
 
@@ -150,7 +150,8 @@ impl ExternalVerifierRepository for PgRepositories {
     async fn pending_proof_job_ids(&self) -> Result<Vec<String>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let ids = sqlx::query_scalar(
-            "SELECT job_id FROM external_verification_jobs WHERE pending AND operation = 'submit_proof'",
+            "SELECT job_id FROM external_verification_jobs
+             WHERE pending AND operation IN ('submit_proof', 'verify_refutation')",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -207,6 +208,16 @@ impl ExternalVerifierRepository for PgRepositories {
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
         settle::expire_missing_replan_job(self, job, cutoff, result_json, now).await
+    }
+
+    async fn complete_refutation_job(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        scope: &RefutationScope,
+        result: Value,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        settle::complete_refutation_job(self, job, scope, result, now).await
     }
 
     async fn complete_external_job(

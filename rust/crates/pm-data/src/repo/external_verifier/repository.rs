@@ -4,7 +4,7 @@ use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CommitVerifiedProofRequest,
     CreateExternalVerificationJobRequest, DecompositionVerificationContext,
     DeliveryVerificationCandidate, ExternalVerificationJobRecord, ImplicitSubmission,
-    LeafVerificationContext, ReplanPreflightRequest, ReserveExternalJobOutcome,
+    LeafVerificationContext, RefutationScope, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use serde_json::Value;
 
@@ -131,8 +131,8 @@ pub trait ExternalVerifierRepository: Send + Sync {
         job_id: &str,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
-    /// Include unacknowledged reservations, without reading proof payloads or
-    /// limiting the snapshot to one reconciliation batch.
+    /// Protect both formal proofs and refutations, including unacknowledged
+    /// reservations, without reading payloads or limiting the snapshot to one batch.
     async fn pending_proof_job_ids(&self) -> Result<Vec<String>, DataError> {
         Err(DataError::Unavailable(
             "pending proof lookup unavailable".into(),
@@ -163,8 +163,9 @@ pub trait ExternalVerifierRepository: Send + Sync {
         Ok(fallback_now)
     }
 
-    /// Preserve a pending proof on an inconclusive probe while its lease can
-    /// still settle. Only repositories able to fence the lease may retire it.
+    /// Preserve a pending proof or refutation on an inconclusive probe.
+    /// Retirement requires a durable confirmation window and request fencing.
+    /// Only formal proofs also lock the lease until settlement.
     async fn reconcile_unconfirmed_proof(
         &self,
         job: &ExternalVerificationJobRecord,
@@ -198,9 +199,23 @@ pub trait ExternalVerifierRepository: Send + Sync {
         Ok(None)
     }
 
+    /// Compare the original scope to a locked snapshot and settle only the
+    /// evidence job. Repositories without this fence must not confirm ¬P.
+    async fn complete_refutation_job(
+        &self,
+        _job: &ExternalVerificationJobRecord,
+        _scope: &RefutationScope,
+        _result: Value,
+        _now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        Err(DataError::InvalidInput(
+            "refutation settlement is unavailable".into(),
+        ))
+    }
+
     /// Atomically settles a pending `external_verification_jobs` row (`pending: TRUE -> FALSE`)
     /// when `verifier_request_json` matches `expected_request_json`, records the audit run, and
-    /// when `refund_verify_attempt` is `true` on a `verify_draft` job that actually transitioned
+    /// when `refund_verify_attempt` is `true` on a budgeted job that actually transitioned
     /// from pending, decrements `nodes.verify_attempts_used` fenced to `(node_id, lease_epoch)`.
     async fn complete_external_job(
         &self,

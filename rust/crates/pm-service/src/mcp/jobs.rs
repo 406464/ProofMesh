@@ -1,3 +1,5 @@
+mod refutation;
+
 use super::*;
 use pm_domain::{SubmissionExternalJobSnapshot, SubmissionReceiptKey};
 
@@ -214,12 +216,15 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord, now: f
             let error_code = if ok {
                 Value::Null
             } else {
-                // Replan stores more specific Host/queue failures than the
-                // legacy execution classes can express. Keep old rows readable.
+                // Preserve specific Host failures that the legacy execution
+                // class mapping would otherwise misreport as a compile error.
                 let code = map
                     .get("error_code")
                     .and_then(Value::as_str)
-                    .filter(|_| pm_domain::is_replan_verification_job(&job.operation))
+                    .filter(|code| {
+                        pm_domain::is_replan_verification_job(&job.operation)
+                            || (job.operation == "verify_refutation" && *code == "CORRUPT_PAYLOAD")
+                    })
                     .unwrap_or_else(|| {
                         crate::verifier::verification_error_code(
                             map.get("execution_class").and_then(Value::as_str),
@@ -290,11 +295,12 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord, now: f
 }
 
 /// Delivery operation shared by HTTP (`POST /api/verification-jobs`) and MCP
-/// (`submit_proof` / `verify_draft`) (#876).
+/// (`submit_proof` with final, draft or refutation mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofDeliveryOperation {
     SubmitProof,
     VerifyDraft,
+    VerifyRefutation,
 }
 
 impl ProofDeliveryOperation {
@@ -302,6 +308,7 @@ impl ProofDeliveryOperation {
         match self {
             Self::SubmitProof => "submit_proof",
             Self::VerifyDraft => "verify_draft",
+            Self::VerifyRefutation => "verify_refutation",
         }
     }
 
@@ -309,8 +316,9 @@ impl ProofDeliveryOperation {
         match raw {
             "submit_proof" => Ok(Self::SubmitProof),
             "verify_draft" => Ok(Self::VerifyDraft),
+            "verify_refutation" => Ok(Self::VerifyRefutation),
             _ => Err(DomainError::BadRequest(
-                "operation must be verify_draft or submit_proof".into(),
+                "operation must be verify_draft, verify_refutation or submit_proof".into(),
             )),
         }
     }
@@ -342,6 +350,9 @@ pub(super) fn decode_proof_delivery_command(
     operation: ProofDeliveryOperation,
     args: &Value,
 ) -> Result<ProofDeliveryCommand, NativeToolError> {
+    if operation == ProofDeliveryOperation::VerifyRefutation {
+        refutation::check_arguments(args)?;
+    }
     let node_id = required_str(args, "node_id")?.to_string();
     let proof_body = required_str(args, "proof_body")?.to_string();
     let helpers = optional_str(args, "helpers").unwrap_or("").to_string();
@@ -483,7 +494,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 "verifier role restricted to worker endpoints".into(),
             ));
         }
-        self.read_verification_job(session, job_id, clock)
+        self.read_verification_job(session, job_id, clock, false)
             .await
             .map_err(native_error_to_domain)
     }
@@ -495,6 +506,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         job_id: &str,
         clock: DispatchClock,
+        include_refutation_source: bool,
     ) -> Result<Value, NativeToolError> {
         // Authorize against the stored DB row FIRST before triggering any
         // outbound external verifier poll or state settlement.
@@ -505,6 +517,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
         authorize_verification_job(session, &stored)?;
+        if include_refutation_source {
+            return self.read_refutation_evidence(&stored, clock.now()).await;
+        }
         let job = if stored.pending {
             if let Some(verifier) = &self.config.external_verifier {
                 verifier
@@ -650,10 +665,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .member_id
             .clone()
             .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
-        validate_paired_submission(cmd.lease_epoch, cmd.submission_id.as_deref(), false)?;
+        let refutation = cmd.operation == ProofDeliveryOperation::VerifyRefutation;
+        validate_paired_submission(cmd.lease_epoch, cmd.submission_id.as_deref(), refutation)?;
         let explicit_submission = cmd.lease_epoch.is_some();
 
-        if cmd.operation == ProofDeliveryOperation::VerifyDraft
+        if cmd.operation != ProofDeliveryOperation::SubmitProof
             && (cmd.input_tokens.is_some()
                 || cmd.output_tokens.is_some()
                 || cmd.tokens_used.is_some())
@@ -703,6 +719,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     cmd.auto_narrow_init,
                 )
                 .await?
+        } else if refutation {
+            return Err(DomainError::ServiceUnavailable(
+                "refutation requires the trusted external Lean verifier".into(),
+            )
+            .into());
         } else {
             let job = self
                 .repo
@@ -743,6 +764,7 @@ const SUBMISSION_STATUS_OPERATIONS: &[&str] = &[
     "submit_skeleton",
     "submit_proof",
     "verify_draft",
+    "verify_refutation",
 ];
 
 fn child_node_ids_from_list(value: &Value) -> Vec<String> {
@@ -894,6 +916,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         args: &Value,
     ) -> Result<Value, NativeToolError> {
+        if optional_bool(args, "include_refutation_source")?.unwrap_or(false) {
+            return Err(DomainError::BadRequest(
+                "include_refutation_source requires a job_id lookup".into(),
+            )
+            .into());
+        }
         if args.get("job_id").is_some_and(|v| !v.is_null()) {
             return Err(DomainError::BadRequest(
                 "provide either job_id or submission_id lookup, not both".into(),
@@ -903,7 +931,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let operation = required_str(args, "operation")?;
         if !SUBMISSION_STATUS_OPERATIONS.contains(&operation) {
             return Err(DomainError::BadRequest(
-                "operation must be one of: submit_refinement, submit_skeleton, submit_proof, verify_draft"
+                "operation must be one of: submit_refinement, submit_skeleton, submit_proof, verify_draft, verify_refutation"
                     .into(),
             )
             .into());

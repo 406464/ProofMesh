@@ -29,12 +29,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .complete_permanent_mcp_fault(job, "corrupt stored verifier request", now)
                 .await;
         };
+        let is_refutation = job.operation == "verify_refutation";
+        if is_refutation && !leaf::matches_refutation_job(&job, &request) {
+            return self
+                .complete_permanent_mcp_fault(job, "invalid refutation request binding", now)
+                .await;
+        }
         // A missing status is not a negative receipt. In particular, do not
         // delete a staged same-host plan while a worker can still pick it up.
         let mut metrics = pm_domain::VerificationMetrics::default();
         let status = self
             .api
-            .observe_trusted_status(&request, job.operation == "submit_proof")
+            .observe_trusted_status(&request, job.operation == "submit_proof" || is_refutation)
             .await
             .map(|(status, observed)| {
                 metrics = observed;
@@ -47,6 +53,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     || (outcome == "failed" && !trusted)))
         {
             return self.reconcile_unconfirmed_proof(job, now).await;
+        }
+        if is_refutation && matches!(&status, Ok(TrustedJobStatus::DraftCompleted { .. })) {
+            return self
+                .complete_permanent_mcp_fault(job, "unsigned refutation result", now)
+                .await;
         }
         // Recover a lost enqueue acknowledgement before settling the result.
         if status.is_ok() && job.verifier_request_id.starts_with("pending-") {
@@ -165,6 +176,17 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 receipt_json,
             }) => {
                 let verifier_worker_id = receipt_json.get("worker_id").and_then(Value::as_str);
+                if is_refutation && outcome == "passed" {
+                    if !verified || !trusted || failure_class.is_some() {
+                        return self
+                            .complete_permanent_mcp_fault(job, "untrusted refutation result", now)
+                            .await;
+                    }
+                    let now = now + reconcile_started.elapsed().as_secs_f64();
+                    return self
+                        .record_refutation(job, &request, &receipt_json, &metrics, now)
+                        .await;
+                }
                 if job.operation == "submit_proof"
                     && trusted
                     && outcome == "passed"
@@ -330,7 +352,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     build_diagnostic_fields(ok, compiler_checked, &job.operation, detail);
                 let mut result_val = json!({
                     "ok": ok,
-                    "verified": !is_draft && verified,
+                    "verified": !is_draft && !is_refutation && verified,
                     "trusted": !is_draft && trusted,
                     "draft_only": is_draft,
                     "outcome": outcome,
@@ -352,7 +374,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 }
                 metrics.attach(&mut result_val);
                 let result_json = result_val.to_string();
-                let refund_verify_attempt = is_draft && !compiler_checked && retryable;
+                let refund_verify_attempt = pm_domain::charges_verification_attempt(&job.operation)
+                    && !compiler_checked
+                    && retryable;
                 let updated = self
                     .repo
                     .complete_external_job(
@@ -367,7 +391,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .unwrap_or(job);
                 Ok(updated.to_public())
             }
-            Err(err) if job.operation == "submit_proof" => {
+            Err(err)
+                if job.operation == "submit_proof"
+                    || (is_refutation && matches!(&err, DomainError::NotFound(_))) =>
+            {
                 tracing::warn!(job_id = %job.job_id, error = %err, "proof status unconfirmed");
                 self.reconcile_unconfirmed_proof(
                     job,

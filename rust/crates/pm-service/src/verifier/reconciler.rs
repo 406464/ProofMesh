@@ -1,5 +1,5 @@
 //! External verifier dispatch and reconciliation bridge for both MCP leaf proof
-//! submissions (`submit_proof` / `verify_draft`) and v4 project deliveries.
+//! submissions (`submit_proof` / `verify_draft` / `verify_refutation`) and v4 project deliveries.
 
 mod auto_close;
 mod decomposition;
@@ -8,6 +8,7 @@ mod diagnostics;
 mod dispatch;
 mod fault;
 mod implicit;
+mod leaf;
 mod merge;
 mod replan;
 mod trusted;
@@ -164,7 +165,7 @@ impl<R> ExternalVerifierBridge<R> {
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     /// Protect worker inputs until normal reconciliation retires the job.
     /// A positive status may remove a plan, but GC cannot infer rejection
-    /// from a missing status or from the age of a pending proof.
+    /// from a missing status or from the age of a pending proof or refutation.
     pub async fn sweep_stale_same_host_plans(&self, max_age: Duration) -> usize {
         let ids = match self.repo.pending_proof_job_ids().await {
             Ok(ids) => ids,

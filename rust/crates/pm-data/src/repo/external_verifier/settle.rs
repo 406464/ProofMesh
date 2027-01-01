@@ -6,6 +6,9 @@
 
 mod commit;
 mod completion;
+mod refutation;
+
+pub(super) use refutation::complete_refutation_job;
 
 pub(super) use commit::{
     commit_decomposition_and_complete_job, commit_verified_proof_and_complete_job,
