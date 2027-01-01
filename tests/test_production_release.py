@@ -1555,6 +1555,16 @@ def _assert_staging_receipts(directory, result, mode):
         expected.append(f"STAGING_MIGRATION mode={mode}")
     assert receipts == expected
 
+    # Exercise the offline verifier against the receiver's actual stdout,
+    # including failures after it has already announced an approved migration.
+    from scripts.check_staging_receipt import InvalidReceipt, check
+    lines = result.stdout.decode().splitlines()
+    if result.returncode:
+        with pytest.raises(InvalidReceipt):
+            check(lines, "abcdef123456", digest, mode or "check-only")
+    else:
+        check(lines, "abcdef123456", digest, mode)
+
 
 @linux
 def test_staging_deploy_accepts_pm_worker_binary(tmp_path):

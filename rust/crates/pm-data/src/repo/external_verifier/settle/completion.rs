@@ -5,6 +5,24 @@ use super::{end_failed_proof, fetch_job_unlocked_opt, lock_job_node};
 use crate::{DataError, PgRepositories};
 use pm_domain::ExternalVerificationJobRecord;
 
+// Only the transaction that retired the job may refund its original lease.
+async fn refund_attempt(
+    db: &mut sqlx::PgConnection,
+    node_id: &str,
+    lease_epoch: i32,
+) -> Result<(), DataError> {
+    sqlx::query(
+        "UPDATE nodes
+         SET verify_attempts_used = GREATEST(0, verify_attempts_used - 1)
+         WHERE node_id = $1 AND lease_epoch = $2",
+    )
+    .bind(node_id)
+    .bind(lease_epoch)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Abort a freshly reserved external verification job in canonical lock order
 /// (`nodes -> external_verification_jobs`) so it can never AB-BA deadlock with
 /// `reserve_external_job`.
@@ -19,18 +37,41 @@ pub(in crate::repo::external_verifier) async fn abort_reserved_external_job(
         .bind(node_id)
         .fetch_optional(&mut *tx)
         .await?;
-    let operation = sqlx::query_scalar::<_, String>(
+    // Deleting the unacknowledged reservation row in the same transaction removes
+    // both the pending row and any TOASTed `payload_zst` bytes (note: do not wrap
+    // `UPDATE` + `DELETE` on the same row in a single CTE, as PostgreSQL ignores a
+    // `DELETE` on a tuple already modified by a sibling `WITH` clause).
+    let removed: Option<(String, Option<String>)> = sqlx::query_as(
         "DELETE FROM external_verification_jobs
          WHERE job_id = $1 AND node_id = $2 AND lease_epoch = $3
            AND pending AND verifier_request_id LIKE 'pending-%'
-         RETURNING operation",
+         RETURNING operation, pm_json_text(verifier_request_json, '$.request_id')",
     )
     .bind(job_id)
     .bind(node_id)
     .bind(lease_epoch)
     .fetch_optional(&mut *tx)
     .await?;
-    if operation.as_deref() == Some("submit_proof") {
+    let Some((operation, request_id)) = removed else {
+        tx.commit().await?;
+        return Ok(());
+    };
+    if let Some(id) = request_id.filter(|id| id.starts_with("pmformal-")) {
+        // An execution decision proves that the center did receive the job.
+        // Read after the DELETE acquired the job lock to see any decision
+        // committed during the wait, and roll back the tentative deletion.
+        let decided: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM formal_compute_decisions WHERE request_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if decided {
+            tx.rollback().await?;
+            return Ok(());
+        }
+    }
+    if operation == "submit_proof" {
         // A definite enqueue rejection restores the untouched original lease.
         sqlx::query(
             "UPDATE nodes SET status = 'LEASED', verifying_job_id = NULL
@@ -42,16 +83,8 @@ pub(in crate::repo::external_verifier) async fn abort_reserved_external_job(
         .execute(&mut *tx)
         .await?;
     }
-    if operation.as_deref() == Some("verify_draft") {
-        sqlx::query(
-            "UPDATE nodes
-             SET verify_attempts_used = GREATEST(0, verify_attempts_used - 1)
-             WHERE node_id = $1 AND lease_epoch = $2",
-        )
-        .bind(node_id)
-        .bind(lease_epoch)
-        .execute(&mut *tx)
-        .await?;
+    if pm_domain::charges_verification_attempt(&operation) {
+        refund_attempt(&mut tx, node_id, lease_epoch).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -63,6 +96,7 @@ pub(in crate::repo::external_verifier) async fn complete_external_job(
     expected_request_json: &str,
     result_json: &str,
     refund_verify_attempt: bool,
+    receipt: Option<&serde_json::Value>,
     now: f64,
 ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
@@ -72,6 +106,7 @@ pub(in crate::repo::external_verifier) async fn complete_external_job(
         "UPDATE external_verification_jobs
          SET status = 'DONE',
              pending = FALSE,
+             payload_zst = NULL,
              result_json = COALESCE(result_json, $2),
              updated_at = GREATEST(updated_at, $3)
          WHERE job_id = $1 AND pending = TRUE AND verifier_request_json = $4
@@ -86,17 +121,15 @@ pub(in crate::repo::external_verifier) async fn complete_external_job(
         .await?
     {
         let settled = decode_external_job(&row)?;
-        end_failed_proof(&mut tx, &settled, checked_at).await?;
-        if refund_verify_attempt && settled.operation == "verify_draft" {
-            sqlx::query(
-                "UPDATE nodes
-                 SET verify_attempts_used = GREATEST(0, verify_attempts_used - 1)
-                 WHERE node_id = $1 AND lease_epoch = $2",
-            )
-            .bind(&settled.node_id)
-            .bind(settled.lease_epoch)
-            .execute(&mut *tx)
+        crate::repo::formal_compute::verify_decision(&mut tx, &settled, receipt, false, None)
             .await?;
+        end_failed_proof(&mut tx, &settled, checked_at).await?;
+        let refunded = refund_verify_attempt
+            && pm_domain::charges_verification_attempt(&settled.operation)
+            && super::followup::refund(&mut tx, &settled).await?;
+        if settled.operation == "verify_draft" {
+            super::followup::enqueue(&mut tx, &settled, Some(result_json), refunded, checked_at)
+                .await?;
         }
         record_external_verification_run(
             &mut tx,
@@ -109,6 +142,25 @@ pub(in crate::repo::external_verifier) async fn complete_external_job(
         return Ok(Some(settled));
     }
     let existing = fetch_job_unlocked_opt(&mut tx, job_id).await?;
+    if let Some(job) = existing
+        .as_ref()
+        .filter(|j| !j.pending && super::followup::tracked(j))
+    {
+        if let Some(receipt) = receipt {
+            super::record_late_formal(&mut tx, job, receipt).await?;
+        } else if let Some((status, digest)) = super::followup::terminal_summary(result_json) {
+            crate::repo::formal_compute::verify_decision(&mut tx, job, None, false, None).await?;
+            super::followup::record_late(
+                &mut tx,
+                job_id,
+                expected_request_json,
+                status,
+                &digest,
+                checked_at,
+            )
+            .await?;
+        }
+    }
     tx.commit().await?;
     Ok(existing)
 }
@@ -122,15 +174,19 @@ pub(in crate::repo::external_verifier) async fn reconcile_unconfirmed_proof(
     let mut tx = repo.pool.begin_read_write().await?;
     lock_job_node(&mut tx, &job.job_id).await?;
     let checked_at = crate::lease_clock::lease_now(&mut tx, now).await?;
-    // A single missing response never expires a protected proof. Require
-    // three probes spanning an hour without positive status, even across
-    // restarts. Do not shorten the original lease. Fence a concurrent ACK.
+    // Fence a concurrent ACK. Refutations do not lock the lease and remain
+    // valid historical evidence after a node changes. Always require three
+    // missing probes spanning an hour, independent of the node's current state.
+    // A formal proof additionally protects its original lease while eligible.
     let sql = format!(
         "UPDATE external_verification_jobs j
-         SET status = 'DONE', pending = FALSE, result_json = $4, updated_at = $5
-         WHERE j.job_id = $1 AND j.pending AND j.operation = 'submit_proof'
+         SET status = 'DONE', pending = FALSE, payload_zst = NULL, result_json = $4, updated_at = $5
+         WHERE j.job_id = $1 AND j.pending AND j.operation = $6
            AND j.verifier_request_id = $2 AND j.verifier_request_json = $3
-           AND NOT EXISTS (
+           AND CASE j.operation
+             WHEN 'verify_refutation' THEN
+               j.unconfirmed_probes >= 2 AND j.unconfirmed_since <= $5 - 3600.0
+             WHEN 'submit_proof' THEN NOT EXISTS (
                SELECT 1 FROM nodes n WHERE n.node_id = j.node_id
                  AND n.claimed_by = j.agent_id
                  AND n.lease_epoch = j.lease_epoch AND n.version = j.node_version
@@ -138,7 +194,9 @@ pub(in crate::repo::external_verifier) async fn reconcile_unconfirmed_proof(
                       OR (n.verifying_job_id = j.job_id AND
                           (n.lease_expires_at > $5 OR j.unconfirmed_probes < 2
                            OR j.unconfirmed_since IS NULL OR j.unconfirmed_since > $5 - 3600.0)))
-           )
+             )
+             ELSE FALSE
+           END
          RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
     );
     let row = sqlx::query(&sql)
@@ -147,11 +205,17 @@ pub(in crate::repo::external_verifier) async fn reconcile_unconfirmed_proof(
         .bind(&job.verifier_request_json)
         .bind(result_json)
         .bind(checked_at)
+        .bind(&job.operation)
         .fetch_optional(&mut *tx)
         .await?;
     let record = if let Some(row) = row {
         let settled = decode_external_job(&row)?;
-        end_failed_proof(&mut tx, &settled, checked_at).await?;
+        if settled.operation == "verify_refutation" {
+            refund_attempt(&mut tx, &settled.node_id, settled.lease_epoch).await?;
+        } else {
+            end_failed_proof(&mut tx, &settled, checked_at).await?;
+            super::followup::enqueue(&mut tx, &settled, None, false, checked_at).await?;
+        }
         record_external_verification_run(&mut tx, &settled, result_json, checked_at).await?;
         Some(settled)
     } else {
@@ -160,12 +224,14 @@ pub(in crate::repo::external_verifier) async fn reconcile_unconfirmed_proof(
             "UPDATE external_verification_jobs SET updated_at = GREATEST(updated_at, $2),
                  unconfirmed_since = COALESCE(unconfirmed_since, $2),
                  unconfirmed_probes = LEAST(unconfirmed_probes + 1, 3)
-             WHERE job_id = $1 AND pending AND verifier_request_id = $3 AND verifier_request_json = $4",
+             WHERE job_id = $1 AND pending AND verifier_request_id = $3 AND verifier_request_json = $4
+               AND operation = $5",
         )
         .bind(&job.job_id)
         .bind(checked_at)
         .bind(&job.verifier_request_id)
         .bind(&job.verifier_request_json)
+        .bind(&job.operation)
         .execute(&mut *tx)
         .await?;
         fetch_job_unlocked_opt(&mut tx, &job.job_id).await?
@@ -195,7 +261,7 @@ pub(in crate::repo::external_verifier) async fn expire_missing_replan_job(
     // wins the update, using the post-lock primary clock.
     let sql = format!(
         "UPDATE external_verification_jobs
-         SET status = 'DONE', pending = FALSE, result_json = $4,
+         SET status = 'DONE', pending = FALSE, payload_zst = NULL, result_json = $4,
              updated_at = GREATEST(updated_at, $5)
          WHERE job_id = $1 AND pending AND verifier_request_id LIKE 'pending-%'
            AND operation IN ('propose_replan', 'replan_node')

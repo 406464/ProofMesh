@@ -1,5 +1,25 @@
 use super::*;
 
+// The legacy batch scripts use trailing Z01, Z03_2, H02Z01_2Z04 chains.
+// Restrict this check to full generated suffixes, not arbitrary Z in a name.
+fn generated_hole(module: &str) -> bool {
+    let name = module.rsplit('.').next().unwrap_or_default();
+    let Some((stem, suffix)) = name.rsplit_once('Z') else {
+        return false;
+    };
+    let (digits, index) = suffix.split_once('_').unwrap_or((suffix, "0"));
+    !stem.is_empty()
+        && digits.len() == 2
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !index.is_empty()
+        && index.bytes().all(|b| b.is_ascii_digit())
+        && (stem
+            .as_bytes()
+            .windows(3)
+            .any(|s| matches!(s[0], b'H' | b'Z') && s[1].is_ascii_digit() && s[2].is_ascii_digit())
+            || suffix.contains('_'))
+}
+
 fn normalize_co_planners(list: &[String]) -> Result<Vec<String>, DomainError> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -21,6 +41,36 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
     pub async fn create_task(
         &self,
         actor: &PlannerActor,
+        input: CreateTaskInput,
+    ) -> Result<TaskPolicyMetadata, DomainError>
+    where
+        R: RuntimeSettingsRepository,
+    {
+        self.create_task_inner(actor, None, input).await
+    }
+
+    pub async fn create_authenticated_task(
+        &self,
+        auth: &crate::auth::AuthContext,
+        input: CreateTaskInput,
+    ) -> Result<TaskPolicyMetadata, DomainError>
+    where
+        R: RuntimeSettingsRepository,
+    {
+        let actor = auth.to_planner_actor()?;
+        if auth.pat_id.is_some() && auth.task_credential.is_none() {
+            return Err(DomainError::Forbidden(
+                "missing task creation authority".into(),
+            ));
+        }
+        self.create_task_inner(&actor, auth.task_credential.as_ref(), input)
+            .await
+    }
+
+    async fn create_task_inner(
+        &self,
+        actor: &PlannerActor,
+        credential: Option<&TaskCredential>,
         input: CreateTaskInput,
     ) -> Result<TaskPolicyMetadata, DomainError>
     where
@@ -77,17 +127,20 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "frozen_statement must not be empty".into(),
             ));
         }
-        // The contract checks a shared prelude through the task's verification backend
-        // before storing it. This control plane cannot run that check, so fail closed
-        // instead of persisting unchecked Lean declarations.
-        if !input.shared_prelude.trim().is_empty() {
+        let shared_prelude = if input.shared_prelude.trim().is_empty() {
+            String::new()
+        } else if backend == "lean" {
+            input.shared_prelude
+        } else {
             return Err(DomainError::BadRequest(
-                "shared_prelude requires an upstream that checks it through the task's \
-                 verification backend before storing it"
-                    .into(),
+                "shared_prelude requires a trusted Lean verifier".into(),
             ));
-        }
+        };
         let tags = compute_updated_task_tags(&[], Some(&input.tags))?;
+        if generated_hole(&module_name) {
+            // A historical naming pattern is a review hint, never a verdict.
+            tracing::info!(%task_id, "possible generated subtask name; review task provenance");
+        }
         let mut validated_imports = Vec::with_capacity(input.imports.len());
         let mut permitted = BTreeSet::new();
         for raw in &input.imports {
@@ -110,17 +163,51 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             imports: validated_imports,
             backend,
             allowed_imports: permitted.into_iter().collect(),
-            // The guard above rejects every non-blank prelude, and downstream SQL compares
-            // `tasks.shared_prelude` against the exact empty string, so normalize a blank
-            // input instead of storing it verbatim.
-            shared_prelude: String::new(),
+            shared_prelude,
             owner_planner,
             co_planners,
             priority,
             tags,
             dispatch_enabled: input.dispatch_enabled,
         };
-        self.repo.create_root_task(&params).await
+        let checks = self.admission.for_task(actor, &params);
+        if checks.requires_verifier() {
+            checks
+                .enforce(
+                    self.external_verifier.as_deref(),
+                    &params,
+                    actor.member_id.as_deref(),
+                )
+                .await?;
+            // The operator can pause creation while the remote check runs.
+            if actor.role == "planner"
+                && actor.member_id.is_some()
+                && !planner_permission(&self.repo, self.planner_can_create_tasks)
+                    .await?
+                    .value
+            {
+                return Err(DomainError::Forbidden(
+                    "planner task creation disabled by host".into(),
+                ));
+            }
+        }
+        let created = self
+            .repo
+            .create_root_task_authorized(
+                &params,
+                TaskCreateAuthority {
+                    actor,
+                    credential,
+                    planner_startup: self.planner_can_create_tasks,
+                },
+            )
+            .await?;
+        checks.observe(
+            self.external_verifier.clone(),
+            params,
+            actor.member_id.clone(),
+        );
+        Ok(created)
     }
 
     pub async fn update_task_policy(

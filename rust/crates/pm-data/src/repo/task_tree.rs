@@ -99,7 +99,7 @@ WITH expired_leases AS MATERIALIZED (
         ) ELSE 0 END AS failed_count
     FROM scoped n LEFT JOIN parents p ON p.parent_node_id=n.node_id
 )
-SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
+SELECT t.parent_task_id, t.catalogue_archived, t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
     t.priority, t.tags, t.dispatch_enabled, t.pause_reason, t.merge_mode,
     CASE WHEN t.status='ACTIVE' AND t.dispatch_enabled=1 THEN open_leaves ELSE 0 END AS open_nodes,
     totals.*
@@ -186,6 +186,8 @@ pub(super) async fn overview(
     }
     Ok(TreeOverview {
         task: TaskSummaryRecord {
+            parent_task_id: row.try_get("parent_task_id")?,
+            catalogue_archived: row.try_get("catalogue_archived")?,
             task_id: row.try_get("task_id")?,
             module_name: row.try_get("module_name")?,
             status: row.try_get("status")?,
@@ -232,13 +234,39 @@ WITH page AS MATERIALIZED (
     ORDER BY seq, node_id LIMIT $7
 )";
 
+// Page keys and cursor validation share the same REPEATABLE READ snapshot.
+// Stream only possible local paths (all forms contain a path separator) and
+// keep the IDs that the detail view masks, never a second SQL path classifier.
+async fn hidden_guidance_ids(
+    db: &mut PgConnection,
+    task_id: &str,
+) -> Result<Vec<String>, DataError> {
+    let mut rows = sqlx::query(
+        "SELECT node_id, planner_guidance FROM nodes
+         WHERE task_id=$1 AND status <> 'PRUNED'
+           AND (strpos(planner_guidance, '/') > 0 OR strpos(planner_guidance, chr(92)) > 0)",
+    )
+    .bind(task_id)
+    .fetch(db);
+    let mut hidden = Vec::new();
+    while let Some(row) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+        let row = row?;
+        let guidance: &str = row.try_get("planner_guidance")?;
+        if pm_domain::visible_guidance(guidance) != guidance {
+            hidden.push(row.try_get("node_id")?);
+        }
+    }
+    Ok(hidden)
+}
+
 macro_rules! text_match {
     () => {
         "($5::text = '' OR strpos(lower(concat_ws(' ', n.node_id,
         CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 THEN 'OPEN' ELSE n.status END,
         n.statement, CASE WHEN n.status='LEASED' AND (n.lease_expires_at > $2 OR n.lease_expires_at IS NULL)
                           THEN n.claimed_by END,
-        n.contributor, n.planner_guidance, n.pause_reason, n.pause_category)), lower($5)) > 0)"
+        n.contributor, CASE WHEN NOT (n.node_id=ANY($9::text[])) THEN n.planner_guidance END,
+        n.pause_reason, n.pause_category)), lower($5)) > 0)"
     };
 }
 
@@ -354,6 +382,7 @@ async fn check_anchor(
     query: &TreePageQuery,
     cursor: &TreeCursor,
     revision: i64,
+    hidden_guidance: &[String],
 ) -> Result<(), DataError> {
     let valid = revision == cursor.revision && sqlx::query(&format!(
         "SELECT 1 FROM nodes n
@@ -365,6 +394,7 @@ async fn check_anchor(
            AND {SEARCH_MATCH}"
     )).bind(task_id).bind(now).bind(&query.parent_node_id).bind(&query.status)
         .bind(&query.q).bind(cursor.seq).bind(&cursor.node_id).bind(cursor.version)
+        .bind(hidden_guidance)
         .fetch_optional(db).await?.is_some();
     if !valid {
         return Err(DataError::Conflict("stale tree cursor".into()));
@@ -395,8 +425,22 @@ pub(super) async fn page(
         ).bind(task_id).fetch_optional(&mut *tx).await?
             .ok_or_else(|| DataError::NotFound(task_id.into()))?
     };
+    let hidden_guidance = if query.q.is_empty() {
+        Vec::new()
+    } else {
+        hidden_guidance_ids(&mut tx, task_id).await?
+    };
     if let Some(anchor) = cursor {
-        check_anchor(&mut tx, task_id, now, query, anchor, revision).await?;
+        check_anchor(
+            &mut tx,
+            task_id,
+            now,
+            query,
+            anchor,
+            revision,
+            &hidden_guidance,
+        )
+        .await?;
     }
     let (seq, id) = cursor.map_or((i64::MIN, ""), |c| (c.seq, c.node_id.as_str()));
     let rows = if let Some(parent) = &query.parent_node_id {
@@ -425,6 +469,7 @@ pub(super) async fn page(
             .bind(seq)
             .bind(id)
             .bind(query.limit + 1)
+            .bind(&hidden_guidance)
             .fetch_all(&mut *tx)
             .await?
     };

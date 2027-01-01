@@ -77,6 +77,18 @@ rust/target/debug/verifier-shadow receipt scope.json "$DELIVERY_ID"
 - 只有警告或无法识别级别时，`errors` 可能为空，仍可查看 `diagnostic`。用 `ok`、`execution_class` 和 `retryable` 判断是否成功及能否重试。
 - 历史回执保留原字段。若旧 Worker 在生成回执前已经截掉错误，Host 无法恢复缺失内容。
 
+### 重规划失败时如何查单
+
+提交重规划后，如本次调用已收到 Worker 基础设施故障或队列耗尽结果，MCP 仍返回
+`isError=true`，文本内容为带 `job_id`、`request_id`、`stage` 和 `error_code` 的 JSON。
+异步作业可按 `job_id` 调用 `get_verification_job`，在 `result` 中读取同一组信息。
+只有匹配已知诊断的完整消息才会附带 `reason`。优先参考 `next_action`，重复失败时可将
+`request_id`、`attempt`（若有）和提交时间交给维护者查询。没有可信编译结论时不会写入提案。
+
+Lean 入队收到 HTTP 400 或 422 时，Host 仅展示白名单内的原因码，例如 `invalid_signatures`。
+413 对应 `payload_too_large`。远端仅返回 `invalid_request` 时无法反推出具体超限字段。
+重规划明确拒单仍返回参数错误，可按其中的 `job_id` 查询派单阶段的记录。
+
 ## 故障与回滚
 
 - 停机时保留待处理交付，其他队列独立对账。可继续提交和人工复核。超时或入队响应丢失时，先按原请求查状态，按原 ID 重试。过期租约的完成请求应被拒绝，`infra_fault` 由独立队列按尝试上限重排。

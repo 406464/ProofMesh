@@ -15,7 +15,7 @@
 
 | 方法和路径 | 权限和请求体字段 | 成功结果 |
 |---|---|---|
-| `GET` 根路径 | 公开只读或具名成员 | 所有公开项目及当前成员可见的私有项目摘要（含 `visibility`，不含成员名单） |
+| `GET` 根路径 | 公开只读或具名成员 | 未归档的公开项目及当前成员可见的未归档私有项目摘要（含 `visibility`，不含成员名单） |
 | `POST` 根路径 | 规划。传 `project_id, title`，可选 `members` 数组与 `visibility`（默认 `private`） | `project_id, owner_id, visibility` |
 | `GET /{p}` | 公开项目可读，私有项目限成员 | `project_id, title, owner_id, visibility, benches[]`，每项含绑定状态及当前 `manifest` |
 | `PUT /{p}/benches/{b}` | 具备规划权限的所有者。传 `expected_revision, enabled`，首次必传 `manifest` | `project_id, bench_id, revision, enabled, manifest_version` |
@@ -252,3 +252,25 @@ rust/target/debug/verifier-shadow status scope.json "$DELIVERY_ID"
 独立队列由单独的执行者领取和完成。status 读取队列快照，完成时比对请求和末次租约，只接受非可信 not_run 或 infra_fault，始终输出 unverified。队列完成不代表 Lean 编译通过。停止调用即可回滚，无需改 Host 配置、重启或迁移数据库。留存队列供审计。
 
 跨库 CI 用两个工作台验证重放、摘要冲突、超时换租、基础设施故障重排、旧回执拒绝及独立程序缺失，最后核对 PM 工单未变。独立的 `trusted-lean-lanes` 作业在临时 PG16 上验证六档派发和回执。生产使用的 Worker 版本由发布流程单独固定。
+
+## 研究台和证明工作台的目录边界
+
+研究台用项目和工单组织实验。Lean 证明树题目统一从证明工作台发现。
+运维人员审核历史镜像、确认没有在途工作后，可用配套治理工具标记归档。
+迁移 `26123194` 只新增字段和约束，不自动判定任何旧项目或工单。
+已归档的研究项目和工单不进入项目或工单列表，不能再认领。
+归档项目不能新增工单。按 ID 读取历史工单、已有交付和结算仍按原权限处理。
+
+证明工作台推荐使用 `GET /api/tasks?view=catalog`。这个目录和
+`GET /api/cluster/live` 的 `tasks_summary` 支持下列筛选，条件同时生效。
+
+| 参数 | 取值与含义 |
+| --- | --- |
+| `topic` | 省略时不限专题。可选 `goldbach`、`erdos`、`twin-primes`、`collatz`、`ben-green`、`triangle-pcc`、`odd-perfect`、`other`。优先以 `L-*` 来源题号判定，其余题按模块名、标签的顺序判定。 |
+| `include_internal` | 默认 `false`。设为 `true` 展开已记录父题或带 `zuochai`、`goldbach-mainline-hole` 标签的子题。 |
+| `include_archived` | 默认 `false`。设为 `true` 显示带归档标记或状态为 `ARCHIVED` 的题。目录显式筛选 `status=ARCHIVED` 时也会纳入该状态。 |
+
+例如 `/api/tasks?view=catalog&topic=erdos&include_internal=true&limit=20`。
+目录总数按筛选结果计算。`view=switcher` 保留精简格式，仅列默认范围。
+包含摘要的响应还会返回 `tasks_summary_filtered=true`，表明空列表也有效。
+实时面板的全站 `outcomes` 继续涵盖所有题，筛选不改变派发与历史贡献。

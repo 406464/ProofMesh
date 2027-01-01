@@ -58,6 +58,7 @@ fn claim_node_req(
     ClaimNodeRequest {
         node_id: node_id.into(),
         agent_id: agent_id.into(),
+        claim_token_id: None,
         member_key: member.into(),
         model_id: "gpt-6-luna".into(),
         allowed_tiers: vec!["S".into(), "A".into(), "B".into()],
@@ -84,6 +85,10 @@ fn claim_next_req(
     now: f64,
 ) -> ClaimNextNodeRequest {
     ClaimNextNodeRequest {
+        difficulty: None,
+        max_failures: None,
+        max_lease_epoch: None,
+        claim_token_id: None,
         task_ids: task_ids.map(|ids| ids.into_iter().map(str::to_string).collect()),
         exclude_task_ids: vec![],
         required_tags: required_tags.into_iter().map(str::to_string).collect(),

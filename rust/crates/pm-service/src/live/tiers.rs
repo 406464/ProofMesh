@@ -29,6 +29,14 @@ pub struct Directory {
     names: BTreeMap<String, usize>,
 }
 
+// Only use the matching rule key to establish provenance. In particular,
+// never include another member's rules or global glob text in a response.
+struct TierMatch<'a> {
+    tier: &'a str,
+    matched_by: &'a str,
+    rule: Option<&'a str>,
+}
+
 impl TierConfig {
     pub fn new(snapshot: TierSnapshot) -> Self {
         let mut names = BTreeMap::new();
@@ -85,15 +93,19 @@ impl TierConfig {
     pub fn tier_for(&self, model: &str, member: Option<&str>) -> String {
         let rules = self.rules(member);
         self.classification(&self.canonical(model, &rules), &rules)
-            .0
+            .tier
             .to_owned()
     }
 
     // Member exact > persisted global exact > merged globs in configuration
     // order > base catalog. Replacing a glob keeps its original position.
-    fn classification<'a>(&'a self, name: &str, rules: &'a TierRules) -> (&'a str, &'a str) {
-        if let Some((_, tier)) = rules.iter().find(|(k, _)| k == name) {
-            return (tier, "override");
+    fn classification<'a>(&'a self, name: &str, rules: &'a TierRules) -> TierMatch<'a> {
+        if let Some((key, tier)) = rules.iter().find(|(k, _)| k == name) {
+            return TierMatch {
+                tier,
+                matched_by: "override",
+                rule: Some(key),
+            };
         }
         let row = self
             .directory
@@ -103,17 +115,30 @@ impl TierConfig {
         if let Some(r) =
             row.filter(|r| matches!(r.source.as_str(), "override" | "routing_override"))
         {
-            return (&r.tier, "override");
+            return TierMatch {
+                tier: &r.tier,
+                matched_by: "override",
+                rule: None,
+            };
         }
-        if let Some((_, tier)) = rules
+        if let Some((key, tier)) = rules
             .iter()
             .find(|(k, _)| k.contains(['*', '?']) && glob(k, name))
         {
-            return (tier, "override");
+            return TierMatch {
+                tier,
+                matched_by: "override",
+                rule: Some(key),
+            };
         }
-        match row {
-            Some(r) if r.source != "reserved" => (&r.tier, &r.source),
+        let (tier, matched_by) = match row {
+            Some(r) if r.source != "reserved" => (r.tier.as_str(), r.source.as_str()),
             _ => ("U", "unknown"),
+        };
+        TierMatch {
+            tier,
+            matched_by,
+            rule: None,
         }
     }
 }

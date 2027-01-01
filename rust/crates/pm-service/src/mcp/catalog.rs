@@ -18,7 +18,9 @@ pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, inspect task failu
 pub(super) const PLANNER_REFLECTOR: &str = "Planner: before assigning or replanning a split, \
     compare each child with the parent and ancestors. State what becomes easier, which assumptions \
     remain and how the children prove the parent. If progress is unclear, keep verified work, \
-    record the gap and change strategy. Never execute replan_node just to clear a rejection.";
+    record the gap and change strategy. Never execute replan_node just to clear a rejection. \
+    Keep all subgoals inside their parent using decompose_node with checked glue (multi_file for large trees). \
+    Never pause the parent and use manage_task(action='create') or task notes to simulate a split.";
 
 /// 13 canonical orthogonal MCP tools visible to Prover / Researcher / Instance
 /// (and inherited by Planner / Admin). Shared tools (`list_work`, `inspect_task`,
@@ -59,10 +61,12 @@ pub const INTERNAL_PROVER_TOOLS: &[&str] = &[
     "search_verified_lemmas",
     "list_failure_history",
     "list_open_nodes",
+    "list_task_catalog",
     "list_active_leases",
     "claim_next_node",
     "claim_node",
     "verify_draft",
+    "verify_refutation",
     "submit_proof",
     "get_verification_job",
     "submit_skeleton",

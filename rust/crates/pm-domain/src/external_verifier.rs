@@ -5,6 +5,7 @@ use crate::PublicVerificationJobRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 /// Frozen statement and imports of a prerequisite node (`depends_on`) required
 /// to assemble a standalone Lean 4 leaf verification file.
@@ -41,6 +42,23 @@ pub struct LeafVerificationContext {
     pub deps: Vec<LeafDependencyStatement>,
 }
 
+impl LeafVerificationContext {
+    /// Resolve inheritance and prerequisites before the service validates the
+    /// module names and applies the import allowlist. An explicit [] wins.
+    pub fn leaf_import_candidates(&self, submitted: Option<&[String]>) -> Vec<String> {
+        let defaults = if self.node_imports.is_empty() {
+            &self.task_imports
+        } else {
+            &self.node_imports
+        };
+        let mut imports = submitted.unwrap_or(defaults).to_vec();
+        for dep in &self.deps {
+            imports.extend(dep.imports.iter().cloned());
+        }
+        imports
+    }
+}
+
 /// Read snapshot of a parent node, its owning task, its `depends_on`
 /// prerequisites, and any referenced `shared_child_ids` needed to assemble
 /// and verify a Lean 4 decomposition glue obligation.
@@ -54,6 +72,76 @@ pub struct DecompositionVerificationContext {
 /// Proposal approvals already have a durable proposal and a separate retry key.
 pub fn is_replan_verification_job(operation: &str) -> bool {
     matches!(operation, "propose_replan" | "replan_node")
+}
+
+/// Non-final leaf checks share one per-lease budget, including fault refunds.
+pub fn charges_verification_attempt(operation: &str) -> bool {
+    matches!(operation, "verify_draft" | "verify_refutation")
+}
+
+/// Persist only the identifiers and digests needed to scope a signed ¬P check.
+/// Ephemeral lease state is not part of a mathematical assertion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefutationScope {
+    pub statement_sha256: String,
+    pub dependency_ids: Vec<String>,
+    pub context_sha256: String,
+}
+
+impl RefutationScope {
+    pub fn from_leaf(leaf: &LeafVerificationContext) -> Result<Self, crate::DomainError> {
+        // A successful proof materializes the effective imports if omitted, or
+        // stores exactly the submitted list (including an explicit Init-only []).
+        // Compare the modules in the assembled file, not their storage location.
+        let committed = (leaf.status == "VERIFIED").then_some(leaf.node_imports.as_slice());
+        let effective: BTreeSet<_> = leaf.leaf_import_candidates(committed).into_iter().collect();
+        let hypotheses: Vec<_> = leaf
+            .deps
+            .iter()
+            .map(|d| (&d.node_id, &d.statement))
+            .collect();
+        let bytes = serde_json::to_vec(&(
+            &leaf.task_id,
+            &leaf.node_id,
+            leaf.node_version,
+            &leaf.backend,
+            &leaf.module_name,
+            &leaf.shared_prelude,
+            &leaf.statement,
+            effective,
+            leaf.task_imports.iter().collect::<BTreeSet<_>>(),
+            leaf.allowed_imports.iter().collect::<BTreeSet<_>>(),
+            hypotheses,
+        ))
+        .map_err(|e| crate::DomainError::Internal(format!("encode refutation context: {e}")))?;
+        Ok(Self {
+            statement_sha256: format!("{:x}", Sha256::digest(leaf.statement.as_bytes())),
+            dependency_ids: leaf.deps.iter().map(|dep| dep.node_id.clone()).collect(),
+            context_sha256: format!("{:x}", Sha256::digest(bytes)),
+        })
+    }
+
+    pub fn assessment(
+        &self,
+        current: Option<&LeafVerificationContext>,
+    ) -> Result<&'static str, crate::DomainError> {
+        let Some(leaf) = current else {
+            return Ok("stale");
+        };
+        Ok(
+            if matches!(leaf.status.as_str(), "PRUNED" | "DECOMPOSED")
+                || self != &Self::from_leaf(leaf)?
+            {
+                "stale"
+            } else if leaf.status == "VERIFIED" {
+                "conflict"
+            } else if !self.dependency_ids.is_empty() {
+                "conditional"
+            } else {
+                "confirmed"
+            },
+        )
+    }
 }
 
 impl DecompositionVerificationContext {
@@ -94,9 +182,13 @@ impl DecompositionVerificationContext {
     }
 }
 
+fn default_verifier_channel() -> String {
+    "default".to_string()
+}
+
 /// Stored row in `external_verification_jobs` linking a public `vj_*` job to
 /// an external `pm-verifier-server` or `pm-draft-server` request.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalVerificationJobRecord {
     pub job_id: String,
     pub operation: String,
@@ -112,6 +204,12 @@ pub struct ExternalVerificationJobRecord {
     pub explicit_submission: bool,
     pub request_digest: String,
     pub payload_json: String,
+    #[serde(default = "default_verifier_channel")]
+    pub verifier_channel: String,
+    #[serde(default)]
+    pub payload_zst: Option<Vec<u8>>,
+    #[serde(default)]
+    pub payload_meta: Option<Value>,
     pub verifier_target: String,
     pub verifier_request_id: String,
     pub verifier_request_json: String,
@@ -120,6 +218,38 @@ pub struct ExternalVerificationJobRecord {
     pub result_json: Option<String>,
     pub created_at: f64,
     pub updated_at: f64,
+}
+
+impl Default for ExternalVerificationJobRecord {
+    fn default() -> Self {
+        Self {
+            job_id: String::new(),
+            operation: String::new(),
+            node_id: String::new(),
+            task_id: String::new(),
+            node_version: 0,
+            lease_epoch: 0,
+            agent_id: String::new(),
+            member_id: String::new(),
+            authenticated_member: None,
+            instance_session: None,
+            submission_id: String::new(),
+            explicit_submission: false,
+            request_digest: String::new(),
+            payload_json: String::new(),
+            verifier_channel: default_verifier_channel(),
+            payload_zst: None,
+            payload_meta: None,
+            verifier_target: String::new(),
+            verifier_request_id: String::new(),
+            verifier_request_json: String::new(),
+            status: String::new(),
+            pending: false,
+            result_json: None,
+            created_at: 0.0,
+            updated_at: 0.0,
+        }
+    }
 }
 
 impl ExternalVerificationJobRecord {
@@ -219,11 +349,69 @@ pub struct CreateExternalVerificationJobRequest {
     pub explicit_submission: bool,
     pub request_digest: String,
     pub payload_json: String,
+    #[serde(default = "default_verifier_channel")]
+    pub verifier_channel: String,
+    #[serde(default)]
+    pub payload_zst: Option<Vec<u8>>,
+    #[serde(default)]
+    pub payload_meta: Option<Value>,
     pub verifier_target: String,
     pub verifier_request_id: String,
     pub verifier_request_json: String,
     pub lease_ttl_seconds: f64,
     pub now: f64,
+}
+
+impl Default for CreateExternalVerificationJobRequest {
+    fn default() -> Self {
+        Self {
+            job_id: String::new(),
+            operation: String::new(),
+            node_id: String::new(),
+            task_id: String::new(),
+            node_version: 0,
+            lease_epoch: 0,
+            agent_id: String::new(),
+            member_id: String::new(),
+            authenticated_member: None,
+            instance_session: None,
+            submission_id: String::new(),
+            explicit_submission: false,
+            request_digest: String::new(),
+            payload_json: String::new(),
+            verifier_channel: default_verifier_channel(),
+            payload_zst: None,
+            payload_meta: None,
+            verifier_target: String::new(),
+            verifier_request_id: String::new(),
+            verifier_request_json: String::new(),
+            lease_ttl_seconds: 0.0,
+            now: 0.0,
+        }
+    }
+}
+
+impl CreateExternalVerificationJobRequest {
+    pub fn is_pmev_multifile(&self) -> bool {
+        self.verifier_channel == "pmev"
+            && self
+                .payload_meta
+                .as_ref()
+                .and_then(|m| m.get("is_multifile"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    }
+
+    pub fn is_pmev_large_job(&self) -> bool {
+        self.verifier_channel == "pmev"
+            && (self.is_pmev_multifile()
+                || self
+                    .payload_meta
+                    .as_ref()
+                    .and_then(|m| m.get("is_large_job"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false))
+    }
 }
 
 /// Result of reserving an `external_verification_jobs` row prior to outbound

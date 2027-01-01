@@ -15,7 +15,7 @@ pub(super) async fn load(
     dashboard: bool,
     include_raw_sessions: bool,
 ) -> Result<History, DataError> {
-    let nodes = cache.nodes(db).await?;
+    let nodes = cache.nodes(db, include_raw_sessions).await?;
     let loaded = cache.sessions(db, dashboard, include_raw_sessions).await?;
     Ok(History {
         inputs: ContributionInputs {

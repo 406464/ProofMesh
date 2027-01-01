@@ -1,5 +1,5 @@
 //! MCP transport decoding. Called only after origin, credentials and media type checks.
-use super::MAX_MCP_BODY_BYTES;
+use super::{MAX_GZIP_COMPRESSED_BODY_BYTES, MAX_MCP_BODY_BYTES};
 use crate::ApiError;
 use axum::body::{to_bytes, Bytes};
 use axum::extract::Request;
@@ -102,12 +102,12 @@ async fn read(request: Request) -> Result<Bytes, ReadError> {
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
-        .is_some_and(|len| len > MAX_MCP_BODY_BYTES as u64)
+        .is_some_and(|len| len > MAX_GZIP_COMPRESSED_BODY_BYTES as u64)
     {
         return Err(ReadError::TooLarge);
     }
     let mut body = request.into_body();
-    let mut remaining = MAX_MCP_BODY_BYTES;
+    let mut remaining = MAX_GZIP_COMPRESSED_BODY_BYTES;
     let mut decoder = MultiGzDecoder::new(Decoded::default());
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame.map_err(|_| ReadError::Invalid)?.into_data() else {

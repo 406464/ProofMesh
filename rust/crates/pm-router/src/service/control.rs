@@ -66,6 +66,21 @@ pub trait PlannerControlService: Send + Sync {
         input: CreateTaskInput,
     ) -> Result<TaskPolicyMetadata, DomainError>;
 
+    /// Legacy/static adapters must not silently drop database provenance.
+    async fn create_authenticated_task(
+        &self,
+        auth: &AuthContext,
+        input: CreateTaskInput,
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        let actor = auth.to_planner_actor()?;
+        if auth.task_credential.is_some() || auth.pat_id.is_some() {
+            return Err(DomainError::Forbidden(
+                "task credential recheck unavailable".into(),
+            ));
+        }
+        self.create_task(&actor, input).await
+    }
+
     async fn update_task_policy(
         &self,
         actor: &PlannerActor,

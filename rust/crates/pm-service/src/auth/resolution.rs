@@ -90,6 +90,12 @@ impl<R: AuthRepository> AuthService<R> {
             Some(m) => {
                 let mut ctx = identity(Some(m.member_id), &m.roles)?;
                 ctx.trusted_verifier |= ctx.roles.contains("admin");
+                if ctx.planner() {
+                    ctx.task_credential = Some(pm_domain::TaskCredential::WebSession {
+                        github_id: session.github_id,
+                        session_hash: hash.to_owned(),
+                    });
+                }
                 Some(ctx)
             }
             None => None,
@@ -240,7 +246,15 @@ impl<R: AuthRepository> AuthService<R> {
             }
             let mut ctx = identity(Some(m.member_id), &m.roles)?;
             ctx.trusted_verifier |= ctx.roles.contains("admin");
-            ctx.via_pat = secret.starts_with(pm_domain::PAT_PREFIX);
+            if ctx.planner() {
+                // Keep the public token ID for legacy database tokens too.
+                ctx.task_credential = Some(pm_domain::TaskCredential::MemberToken {
+                    token_id: m.token_id.clone(),
+                });
+            }
+            ctx.pat_id = secret
+                .starts_with(pm_domain::PAT_PREFIX)
+                .then_some(m.token_id);
             return Ok(ctx);
         }
         Err(unauthorized())

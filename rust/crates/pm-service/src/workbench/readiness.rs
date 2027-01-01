@@ -221,6 +221,8 @@ pub(crate) fn summary(
     let solvability = solvability(&task, nodes, evidence, private_failures);
     let catalogue_paused = !task.dispatch_enabled && task.pause_reason.is_some();
     TaskCatalogueEntry {
+        topic: task.topic(),
+        is_internal: task.is_internal(),
         task,
         catalogue_paused,
         solvability_tags: solvability.tags.clone(),

@@ -1,4 +1,7 @@
-//! Planner control-plane routes:
+//! Planner control-plane routes and JSON decoding shared with proposal review.
+//! Handlers check origin and permissions before reading a body. Each route
+//! chooses its byte limit and validates the fields allowed for that operation.
+//!
 //! - `POST /api/tasks` (`201 Created`)
 //! - `POST /api/tasks/{task_id}/policy` (`200 OK`)
 //! - `POST /api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release,review-count-counterexample}` (`200 OK`)
@@ -33,7 +36,7 @@ pub(super) fn require_planner_service(
         .ok_or_else(|| ApiError::service_unavailable("planner_service_not_wired"))
 }
 
-pub(super) fn check_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
+fn check_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     let media_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -141,8 +144,17 @@ fn task_metadata_json(meta: &TaskPolicyMetadata) -> Value {
 }
 
 async fn read_buffered_object(request: Request) -> Result<Map<String, Value>, ApiError> {
+    read_json_object(request, MAX_PLANNER_BODY_BYTES).await
+}
+
+/// Bound the incoming bytes before parsing. Proposal reviews have a smaller
+/// budget than task writes, which can include a frozen statement and prelude.
+pub(super) async fn read_json_object(
+    request: Request,
+    max_bytes: usize,
+) -> Result<Map<String, Value>, ApiError> {
     check_json_content_type(request.headers())?;
-    let bytes = axum::body::to_bytes(request.into_body(), MAX_PLANNER_BODY_BYTES)
+    let bytes = axum::body::to_bytes(request.into_body(), max_bytes)
         .await
         .map_err(|_| ApiError::payload_too_large("request too large"))?;
     let parsed: Value =

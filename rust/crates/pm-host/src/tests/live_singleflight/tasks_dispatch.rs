@@ -16,6 +16,7 @@ async fn tasks_and_dispatch_queue_coalesce_concurrent_bursts_with_zero_staleness
     let q_managed = pm_domain::TaskQuery {
         managed_only: true,
         ready_only: false,
+        ..Default::default()
     };
     let t_alice = {
         let s = service.clone();
@@ -122,4 +123,63 @@ async fn tasks_and_dispatch_queue_coalesce_concurrent_bursts_with_zero_staleness
     assert_eq!(d_bob.await.unwrap().unwrap()["caller_tier"], "U");
     assert_eq!(d_carol.await.unwrap().unwrap()["caller_tier"], "S");
     assert_eq!(service.dispatch_in_flight_len(), 0);
+}
+
+#[tokio::test]
+async fn catalogue_views_partition_the_cache_without_altering_cluster_totals() {
+    let tasks =
+        ["L-erdos-p411", "L-odd-perfect-one", "child", "history"].map(|id| TaskSummaryRecord {
+            task_id: id.into(),
+            status: "ACTIVE".into(),
+            tags: vec!["goldbach".to_string()],
+            catalogue_archived: id == "history",
+            parent_task_id: (id == "child").then(|| "L-erdos-p411".to_string()),
+            ..Default::default()
+        });
+    let repo = ControlledLiveRepo::new(ClusterLiveRaw {
+        tasks: tasks.to_vec(),
+        ..Default::default()
+    });
+    let h = build_service(repo, TierConfig::default(), true, false);
+    for (auth, public) in [
+        (AuthContext::default(), true),
+        (member_auth("Alice", "prover"), false),
+    ] {
+        for (topic, internal, archived, count) in [
+            (None, false, false, 2),
+            (Some(pm_domain::TaskTopic::Erdos), false, false, 1),
+            (Some(pm_domain::TaskTopic::Collatz), false, false, 0),
+            (None, true, false, 3),
+            (None, true, true, 4),
+            (None, false, false, 2),
+        ] {
+            let sections = LiveSections::Dashboard {
+                tasks_summary: true,
+                leaderboards: true,
+                catalogue: pm_domain::CatalogueScope {
+                    topic,
+                    include_internal: internal,
+                    include_archived: archived,
+                },
+            };
+            let value: Value = serde_json::from_slice(
+                &fetch_live(&h.service, &auth, public, sections)
+                    .await
+                    .unwrap()
+                    .json_bytes()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(value["outcomes"]["tasks_total"], 4);
+            assert_eq!(value["tasks_summary_filtered"], true);
+            assert_eq!(value["tasks_summary"].as_array().unwrap().len(), count);
+            if count == 0 {
+                continue;
+            }
+            assert_eq!(value["tasks_summary"][0]["topic"], "erdos");
+            if public {
+                assert_eq!(value["tasks_summary"][0]["tags"], serde_json::json!([]));
+            }
+        }
+    }
 }

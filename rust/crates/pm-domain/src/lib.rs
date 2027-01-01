@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// ProofMesh Host compatibility version.
-pub const HOST_VERSION: &str = "4.8.1";
+pub const HOST_VERSION: &str = "4.9.0";
 
 /// Canonical Points proof target key.
 ///
@@ -49,6 +49,8 @@ pub enum DomainError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("{0}")]
+    TooManyRequests(String),
     #[error("{0}")]
     ServiceUnavailable(String),
     #[error("{0}")]
@@ -146,6 +148,7 @@ mod tests {
 mod account;
 pub mod assembly;
 pub mod checkpoint;
+mod compute_permit;
 pub mod error_boundary;
 pub mod event_stream;
 mod external_verifier;
@@ -153,6 +156,7 @@ pub mod lean_diagnostics;
 mod metrics;
 pub mod multi_merge;
 mod planner;
+pub mod profiles;
 pub mod projects;
 mod proof;
 mod queue;
@@ -162,6 +166,7 @@ mod replan_budget;
 pub mod runtime_meta;
 pub use account::*;
 pub use checkpoint::*;
+pub use compute_permit::*;
 pub use error_boundary::*;
 pub use external_verifier::*;
 pub use metrics::*;
@@ -194,9 +199,14 @@ mod record_tests {
     }
 }
 
+pub mod pmev_grayscale;
+pub use pmev_grayscale::*;
+
 mod task_tree;
 pub use task_tree::{TaskTreeQuery, TreePageQuery};
 
+mod catalogue_scope;
+pub use catalogue_scope::{CatalogueScope, TaskTopic};
 mod catalog;
 pub use catalog::{CatalogQuery, CatalogSort};
 mod workbench;

@@ -9,6 +9,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+mod admission;
+pub use admission::{AdmissionMode, AdmissionPolicy};
 mod credits;
 mod decomposition;
 mod nodes;
@@ -133,6 +135,7 @@ pub fn generate_entity_id(prefix: &str) -> Result<String, DomainError> {
 pub struct PlannerWriteService<R> {
     repo: R,
     planner_can_create_tasks: bool,
+    admission: crate::planner::AdmissionPolicy,
     external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
 
@@ -141,6 +144,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         Self {
             repo,
             planner_can_create_tasks: true,
+            admission: Default::default(),
             external_verifier: None,
         }
     }
@@ -155,6 +159,11 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         R: TaskRepository,
     {
         task_credits(&self.repo, task_id).await
+    }
+
+    pub fn with_admission_policy(mut self, policy: crate::planner::AdmissionPolicy) -> Self {
+        self.admission = policy;
+        self
     }
 
     pub fn with_external_verifier(

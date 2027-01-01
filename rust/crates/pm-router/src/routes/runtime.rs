@@ -35,6 +35,16 @@ fn enabled_capabilities(routes: &BTreeSet<RouteGroup>, flags: &RuntimeFlags) -> 
     capabilities
 }
 
+// Derive discovery from exactly the same installed service and route gate.
+fn attach_profiles(state: &AppState, payload: &mut Value) {
+    if state.profiles().is_some() {
+        if let Some(caps) = payload["capabilities"].as_array_mut() {
+            caps.push(json!("profiles"));
+            caps.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
+        }
+    }
+}
+
 fn web_session_token(headers: &HeaderMap) -> Option<&str> {
     bearer_token(headers)
         .filter(|token| valid_session_cookie(token))
@@ -113,6 +123,7 @@ pub fn bootstrap_payload(
         "task_tree_pages": routes.contains(&RouteGroup::Tasks),
         "task_switcher": routes.contains(&RouteGroup::Tasks),
         "task_catalog_pages": routes.contains(&RouteGroup::Tasks),
+        "task_catalog_scope": routes.contains(&RouteGroup::Tasks),
         "task_editor_index": routes.contains(&RouteGroup::Tasks),
         "live_task_status_counts": routes.contains(&RouteGroup::ClusterLive),
         "public_dashboard": runtime.public_dashboard,
@@ -181,6 +192,7 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
         }
     }
     let mut payload = runtime_payload(runtime, state.runtime_flags(), state.routes());
+    attach_profiles(&state, &mut payload);
     attach_points(&state, &mut payload).await;
     let body = match serde_json::to_vec(&payload) {
         Ok(body) => body,
@@ -221,6 +233,7 @@ pub async fn web_bootstrap(State(state): State<AppState>, request: Request) -> R
         github_username.as_deref(),
         github_bound,
     );
+    attach_profiles(&state, &mut payload);
     apply_points_fields(&mut payload, points_fields);
     let mut response = json_response(&payload);
     response.headers_mut().insert(

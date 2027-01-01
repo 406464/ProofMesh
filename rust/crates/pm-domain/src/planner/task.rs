@@ -74,3 +74,31 @@ pub struct UpdateTaskPolicyDbParams {
     pub dispatch_enabled: Option<bool>,
     pub owner_planner: Option<Option<String>>,
 }
+
+/// Authenticated database identity carried only to the root write. Never
+/// serialized into task records, verifier payloads or audit events.
+#[derive(Clone)]
+pub enum TaskCredential {
+    MemberToken {
+        token_id: String,
+    },
+    WebSession {
+        github_id: i64,
+        session_hash: String,
+    },
+}
+
+impl std::fmt::Debug for TaskCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TaskCredential([redacted])")
+    }
+}
+
+/// Existing service-only callers may create tasks for static identities.
+/// Remote callers obtain the credential reference during authentication.
+#[derive(Clone, Copy)]
+pub struct TaskCreateAuthority<'a> {
+    pub actor: &'a super::PlannerActor,
+    pub credential: Option<&'a TaskCredential>,
+    pub planner_startup: bool,
+}

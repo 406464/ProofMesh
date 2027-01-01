@@ -86,6 +86,12 @@ impl RuntimeSettingsRepository for PgRepositories {
         value_json: &str,
     ) -> Result<RuntimeSettingRecord, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        // Also protect the first INSERT, when SELECT FOR SHARE would
+        // otherwise have no row to lock. Other settings remain independent.
+        if name == "planner_can_create_tasks" {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm_task_creation_switch'), hashtext(current_schema()))")
+                .execute(&mut *tx).await?;
+        }
         let row = if expected_version > 0 {
             sqlx::query(
                 "UPDATE runtime_settings SET value = $1, version = version + 1 \

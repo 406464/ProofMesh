@@ -37,6 +37,11 @@ const NOW: f64 = 1_700_000_500.0;
 const HOST_STARTED: Option<f64> = Some(1_700_000_000.0);
 const WINDOW_SECS: f64 = 300.0;
 const FULL_DASHBOARD: LiveSections = LiveSections::Dashboard {
+    catalogue: pm_domain::CatalogueScope {
+        topic: None,
+        include_internal: false,
+        include_archived: false,
+    },
     tasks_summary: true,
     leaderboards: true,
 };
@@ -323,7 +328,8 @@ fn member_auth(member: &str, role: &str) -> AuthContext {
         trusted_verifier: false,
         instance_enabled: None,
         agent_id: None,
-        via_pat: false,
+        pat_id: None,
+        task_credential: None,
     }
 }
 
@@ -335,7 +341,8 @@ fn host_token_auth() -> AuthContext {
         trusted_verifier: true,
         instance_enabled: None,
         agent_id: None,
-        via_pat: false,
+        pat_id: None,
+        task_credential: None,
     }
 }
 

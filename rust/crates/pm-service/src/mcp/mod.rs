@@ -143,6 +143,11 @@ impl McpSession {
         self.auth.instance_enabled.is_some()
     }
 
+    /// The additional paged read applies only to Prover member sessions.
+    pub fn prover_task_discovery(&self) -> bool {
+        !self.is_instance() && self.auth.primary_role.as_deref() == Some("prover")
+    }
+
     /// Deterministic 16-hex SHA-256 fingerprint of the `tools/list` schema
     /// visible to this session, emitted in `X-ProofMesh-Tools-Hash` (`C-014`).
     pub fn tools_hash(&self) -> &'static str {

@@ -4,11 +4,13 @@ use super::*;
 impl TaskRepository for PgRepositories {
     async fn task_switcher(&self, _now: f64) -> Result<Vec<(String, String)>, DataError> {
         // Same scope and ordering as the unfiltered catalogue, without node aggregates.
-        Ok(
-            sqlx::query_as("SELECT task_id, module_name FROM tasks ORDER BY task_id")
-                .fetch_all(self.pool.pool())
-                .await?,
-        )
+        Ok(sqlx::query_as(catalogue_sql::SWITCHER)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(false)
+            .bind(false)
+            .fetch_all(self.pool.pool())
+            .await?)
     }
 
     async fn task_summaries(
@@ -45,6 +47,8 @@ impl TaskRepository for PgRepositories {
         let total = sqlx::query_scalar(CATALOG_COUNT)
             .bind(&filter.managed_member)
             .bind(status)
+            .bind(filter.include_archived)
+            .bind(filter.include_internal)
             .fetch_one(&mut *tx)
             .await?;
         let tasks = run_summaries(
@@ -52,6 +56,8 @@ impl TaskRepository for PgRepositories {
             sqlx::query(SUMMARIES)
                 .bind(&filter.managed_member)
                 .bind(status)
+                .bind(filter.include_archived)
+                .bind(filter.include_internal)
                 .bind(now)
                 .bind(limit)
                 .bind(offset),
@@ -79,7 +85,8 @@ impl TaskRepository for PgRepositories {
             CatalogSort::LeasedDesc => 2,
         };
         let mut tx = self.pool.begin_read_only().await?;
-        let pill_row = sqlx::query(CATALOG_PILL_COUNTS)
+        // Status pills span the visible scope, independent of the selected status.
+        let pill_row = sqlx::query(&catalogue_sql::pill_counts_sql(filter))
             .bind(&filter.managed_member)
             .fetch_one(&mut *tx)
             .await?;
@@ -101,6 +108,8 @@ impl TaskRepository for PgRepositories {
             .bind(query.attention)
             .bind(needs_replan_only)
             .bind(pending_only)
+            .bind(filter.include_archived)
+            .bind(filter.include_internal)
             .fetch_one(&mut *tx)
             .await?;
         let tasks = run_summaries(
@@ -113,6 +122,8 @@ impl TaskRepository for PgRepositories {
                 .bind(query.attention)
                 .bind(needs_replan_only)
                 .bind(pending_only)
+                .bind(filter.include_archived)
+                .bind(filter.include_internal)
                 .bind(i64::from(query.limit))
                 .bind(query.offset())
                 .bind(sort_code),
@@ -132,6 +143,9 @@ impl TaskRepository for PgRepositories {
             &mut tx,
             sqlx::query(SUMMARIES_WITHOUT_ACTIVITY)
                 .bind(&filter.managed_member)
+                .bind(None::<&str>)
+                .bind(filter.include_archived)
+                .bind(filter.include_internal)
                 .bind(now),
         )
         .await?;

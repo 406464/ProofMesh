@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
 use pm_domain::DomainError;
@@ -11,6 +10,7 @@ use super::{Flight, FlightGuard};
 /// Key for zero-TTL in-flight singleflight coalescing of `GET /api/tasks`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TasksCoalesceKey {
+    pub(crate) scope: pm_domain::CatalogueScope,
     pub(crate) managed_member: Option<String>,
     pub(crate) ready_only: bool,
 }
@@ -53,20 +53,6 @@ impl<K: Clone + Eq + Hash, V: Clone> InFlightCoalescer<K, V> {
             .clear();
     }
 
-    fn detach_if_same(&self, key: &K, flight: &Arc<Flight<V>>) {
-        let mut flights = self
-            .flights
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if flights
-            .get(key)
-            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(flight)))
-        {
-            flights.remove(key);
-        }
-        flight.detached.store(true, Ordering::Release);
-    }
-
     pub(crate) async fn get_or_load(
         &self,
         key: K,
@@ -97,7 +83,7 @@ impl<K: Clone + Eq + Hash, V: Clone> InFlightCoalescer<K, V> {
             .get_or_init(|| async {
                 hit = false;
                 let value = load.await;
-                self.detach_if_same(&guard.key, &guard.flight);
+                guard.detach_if_same();
                 value
             })
             .await

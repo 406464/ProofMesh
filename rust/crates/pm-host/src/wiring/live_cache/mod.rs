@@ -46,6 +46,7 @@ pub(crate) fn live_sections_index(sections: LiveSections) -> usize {
         LiveSections::Dashboard {
             tasks_summary,
             leaderboards,
+            ..
         } => usize::from(tasks_summary) + 2 * usize::from(leaderboards),
     }
 }
@@ -70,6 +71,28 @@ struct FlightGuard<'a, K: Eq + Hash, V> {
     flight: Arc<Flight<V>>,
 }
 
+impl<K: Eq + Hash, V> FlightGuard<'_, K, V> {
+    fn detach_if_same(&self) {
+        let mut flights = self
+            .flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.detach_locked(&mut flights);
+    }
+
+    fn detach_locked(&self, flights: &mut HashMap<K, Weak<Flight<V>>>) {
+        // Invalidation can install another flight under this key while the
+        // old loader or its last waiter is still alive. Only remove our own.
+        if flights
+            .get(&self.key)
+            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&self.flight)))
+        {
+            flights.remove(&self.key);
+        }
+        self.flight.detached.store(true, Ordering::Release);
+    }
+}
+
 impl<K: Eq + Hash, V> Drop for FlightGuard<'_, K, V> {
     fn drop(&mut self) {
         if self.flight.detached.load(Ordering::Acquire) {
@@ -84,13 +107,7 @@ impl<K: Eq + Hash, V> Drop for FlightGuard<'_, K, V> {
         // Checking `strong_count == 1` inside the mutex guarantees no new
         // waiter can upgrade the `Weak` concurrently.
         if self.flight.cell.initialized() || Arc::strong_count(&self.flight) == 1 {
-            if flights
-                .get(&self.key)
-                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&self.flight)))
-            {
-                flights.remove(&self.key);
-            }
-            self.flight.detached.store(true, Ordering::Release);
+            self.detach_locked(&mut flights);
         }
     }
 }

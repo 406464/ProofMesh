@@ -2,8 +2,8 @@ mod catalogue_sql;
 mod postgres;
 
 use self::catalogue_sql::{
-    CATALOG_COUNT, CATALOG_FILTER_COUNT, CATALOG_FILTER_SUMMARIES, CATALOG_PILL_COUNTS,
-    RECENT_ACTIVITY_FOR_TASKS, SUMMARIES, SUMMARIES_LIVE, SUMMARIES_WITHOUT_ACTIVITY,
+    CATALOG_COUNT, CATALOG_FILTER_COUNT, CATALOG_FILTER_SUMMARIES, RECENT_ACTIVITY_FOR_TASKS,
+    SUMMARIES, SUMMARIES_LIVE, SUMMARIES_WITHOUT_ACTIVITY,
 };
 use super::*;
 use async_trait::async_trait;
@@ -276,6 +276,8 @@ pub(super) async fn summaries(
         sqlx::query(SUMMARIES)
             .bind(&filter.managed_member)
             .bind(None::<&str>)
+            .bind(filter.include_archived)
+            .bind(filter.include_internal)
             .bind(now)
             .bind(None::<i64>)
             .bind(0_i64),
@@ -291,6 +293,48 @@ pub(super) async fn summaries_for_live(
     now: f64,
 ) -> Result<Vec<TaskSummaryRecord>, DataError> {
     run_summaries(db, sqlx::query(SUMMARIES_LIVE).bind(now).bind(None::<&str>)).await
+}
+
+pub(super) async fn live_rollup(
+    db: &mut PgConnection,
+    now: f64,
+    private: bool,
+) -> Result<LiveTaskRollup, DataError> {
+    // Derive counts and alert order from the exact row projection. This keeps
+    // lease expiry, shared parents and task visibility in one place.
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+    "WITH task_rows AS (
+        SELECT task_id, status, open_nodes, leased_nodes, needs_replan_nodes,
+               paused_count, pending_replan_proposals FROM ({SUMMARIES_LIVE}) AS summaries
+    )
+    SELECT (SELECT coalesce(jsonb_object_agg(status, n), jsonb_build_object())
+            FROM (SELECT status, count(*) AS n FROM task_rows GROUP BY status) AS counts) AS status_counts,
+           coalesce(sum(open_nodes), 0)::bigint AS open_nodes,
+           coalesce(sum(leased_nodes), 0)::bigint AS leased_nodes,
+           coalesce(sum(needs_replan_nodes), 0)::bigint AS needs_replan_nodes,
+           coalesce(sum(paused_count), 0)::bigint AS paused_count,
+           coalesce(sum(pending_replan_proposals), 0)::bigint AS pending_replan_proposals,
+           coalesce(array_agg(task_id ORDER BY task_id)
+               FILTER (WHERE $3 AND needs_replan_nodes > 0), ARRAY[]::text[]) AS replan_task_ids
+    FROM task_rows"
+    )
+    });
+    let row = sqlx::query(&SQL)
+        .bind(now)
+        .bind(None::<&str>)
+        .bind(private)
+        .fetch_one(db)
+        .await?;
+    Ok(LiveTaskRollup {
+        status_counts: row.try_get::<sqlx::types::Json<_>, _>("status_counts")?.0,
+        open_nodes: row.try_get("open_nodes")?,
+        leased_nodes: row.try_get("leased_nodes")?,
+        needs_replan_nodes: row.try_get("needs_replan_nodes")?,
+        paused_count: row.try_get("paused_count")?,
+        pending_replan_proposals: row.try_get("pending_replan_proposals")?,
+        replan_task_ids: row.try_get("replan_task_ids")?,
+    })
 }
 
 async fn run_summaries(
@@ -365,7 +409,8 @@ pub(super) async fn task_details(
     Ok((nodes, failures))
 }
 
-pub(super) fn compute_pill_counts(tasks: &[TaskSummaryRecord]) -> CatalogPillCounts {
+/// Count a visible set of summaries before applying transient directory filters.
+pub fn compute_pill_counts(tasks: &[TaskSummaryRecord]) -> CatalogPillCounts {
     let mut counts = CatalogPillCounts {
         all: tasks.len() as i64,
         ..Default::default()

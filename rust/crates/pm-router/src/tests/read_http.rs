@@ -32,6 +32,11 @@ async fn runtime_serves_the_full_payload_with_etag_and_304() {
     assert_eq!(payload["metacognition"], false);
     assert_eq!(payload["client_artifacts_hosted"], false);
     assert_eq!(payload["endpoints"]["runtime"], "/api/runtime");
+    assert_eq!(payload["endpoints"]["tasks"], "/api/tasks");
+    assert_eq!(
+        payload["endpoints"]["task_catalog"],
+        "/api/tasks?view=catalog"
+    );
     assert_eq!(payload["endpoints"]["web_bootstrap"], "/api/web/bootstrap");
     assert_eq!(payload["endpoints"]["me_tokens"], "/api/me/tokens");
 

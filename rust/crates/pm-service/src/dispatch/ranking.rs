@@ -4,8 +4,9 @@ use super::{
 };
 use crate::live::tiers::{tier_rank, TierConfig};
 use crate::workbench::ImportEvidence;
-use pm_domain::{DispatchNodeRow, SkeletonHoleReceipt};
+use pm_domain::{DispatchNodeRow, SkeletonHoleReceipt, TaskFailureClassRecord};
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Retired `model_tiers.tier_distance`: the absolute rank distance between
@@ -86,6 +87,17 @@ fn dependency_inputs<'a>(
         }
     }
     (ready, imports)
+}
+
+/// Reduce effective priority by at most eight points, never excluding
+/// a candidate. Repeated stuck reports weigh more than simple handoffs.
+/// After six hours waiting since release/expiry the original order wins.
+pub(super) fn pressure_penalty(node: &DispatchNodeRow) -> i64 {
+    let leases = f64::from(node.lease_epoch.max(0));
+    let stuck = node.local_stuck_streak.max(0) as f64;
+    let weight = 3000.0 * leases / (leases + 8.0) + 5000.0 * stuck / (stuck + 3.0);
+    let remaining = 1.0 - (node.open_seconds / 21600.0).clamp(0.0, 1.0);
+    (weight * remaining).round() as i64
 }
 
 pub(super) fn rank_dispatch<'a>(
@@ -180,6 +192,7 @@ pub(super) fn rank_dispatch<'a>(
             }
         }
         let assembled = preview.is_some().then(|| assemblable_set(nodes));
+        let mut failure_index = None;
         let mut unblocks: BTreeMap<&str, i64> = BTreeMap::new();
         for node in nodes {
             for dep in &node.depends_on {
@@ -191,6 +204,19 @@ pub(super) fn rank_dispatch<'a>(
             // Preview semantics: expired leases already read OPEN upstream,
             // so the retired lease-time check cannot fire here.
             if node.status != "OPEN" || node.dispatch_paused {
+                continue;
+            }
+            if query
+                .difficulty
+                .as_ref()
+                .is_some_and(|d| d != &node.difficulty)
+                || query
+                    .max_failures
+                    .is_some_and(|limit| node.local_stuck_streak > limit)
+                || query
+                    .max_lease_epoch
+                    .is_some_and(|limit| node.lease_epoch > limit)
+            {
                 continue;
             }
             if let Some(block) = claim_tier_block(
@@ -262,6 +288,7 @@ pub(super) fn rank_dispatch<'a>(
                 deps_ready,
                 tier_distance: fit,
                 priority: task.priority,
+                penalty_milli: pressure_penalty(node),
                 has_checkpoint: node.has_checkpoint,
                 unblock_count: *unblocks.get(node.node_id.as_str()).unwrap_or(&0),
                 fair_share_load: load,
@@ -272,12 +299,11 @@ pub(super) fn rank_dispatch<'a>(
                 ranked.push((parts, node, None));
                 continue;
             };
-            let node_failures: Vec<_> = bundle
-                .failures
-                .iter()
-                .filter(|failure| failure.node_id == node.node_id)
-                .cloned()
-                .collect();
+            // Avoid building the index when every node is filtered out.
+            let node_failures = failure_index
+                .get_or_insert_with(|| failures_by_node(&bundle.failures))
+                .get(node.node_id.as_str())
+                .map_or(&[][..], Cow::as_ref);
             let solvability = node_solvability(
                 &task_record,
                 &parts,
@@ -285,7 +311,7 @@ pub(super) fn rank_dispatch<'a>(
                 &merged,
                 coverage,
                 evidence,
-                &node_failures,
+                node_failures,
             );
             let deps_assemblable = node
                 .depends_on
@@ -306,4 +332,21 @@ pub(super) fn rank_dispatch<'a>(
 
     ranked.sort_by(|a, b| rank_less(&a.0, &b.0));
     ranked
+}
+
+/// FAILURE_HISTORY groups a task's records by node. Borrow each contiguous
+/// slice once instead of scanning and cloning all failures per candidate.
+/// In-memory callers may interleave nodes. Concatenate those runs in input
+/// order so equal latest IDs retain the same tie break as a linear filter.
+fn failures_by_node(
+    records: &[TaskFailureClassRecord],
+) -> HashMap<&str, Cow<'_, [TaskFailureClassRecord]>> {
+    let mut index: HashMap<_, Cow<'_, [TaskFailureClassRecord]>> = HashMap::new();
+    for run in records.chunk_by(|a, b| a.node_id == b.node_id) {
+        index
+            .entry(run[0].node_id.as_str())
+            .and_modify(|prior| prior.to_mut().extend_from_slice(run))
+            .or_insert(Cow::Borrowed(run));
+    }
+    index
 }

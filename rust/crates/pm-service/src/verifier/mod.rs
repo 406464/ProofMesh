@@ -20,9 +20,9 @@ use pm_domain::{
 use serde_json::Value;
 
 pub use client::{
-    ExternalVerifierApi, ExternalVerifierConfig, HttpExternalVerifier, SameHostPlanConfig,
-    TrustedJobStatus, TrustedVerifierConfig, VerifierLeanPayload, VerifierRequestEnvelope,
-    VerifierRunnerPayload,
+    verify_signed_status_with_pmev_keys, ExternalVerifierApi, ExternalVerifierConfig,
+    HttpExternalVerifier, SameHostPlanConfig, TrustedJobStatus, TrustedVerifierConfig,
+    VerifierDagPayload, VerifierLeanPayload, VerifierRequestEnvelope, VerifierRunnerPayload,
 };
 pub use multi_merge::{
     sign_multi_merge_receipt, verify_multi_merge_receipt, MultiMergeConfig, MultiMergeService,
@@ -35,6 +35,10 @@ pub(crate) const LEAN4_BENCH_ID: &str = "lean4-proof";
 
 pub(crate) fn is_lean_l1_capability(capability: &str) -> bool {
     matches!(capability, "lean4:l1" | "lean4:l1-glue")
+}
+
+pub(crate) fn is_lean_verified_proof_capability(capability: &str) -> bool {
+    is_lean_l1_capability(capability) || capability == pm_domain::PMEV_DAG_L2_CAPABILITY
 }
 
 pub(crate) fn verification_error_code(execution_class: Option<&str>) -> &'static str {
@@ -56,6 +60,8 @@ pub struct McpProofDispatchInput {
     pub proof_body: String,
     pub helpers: String,
     pub imports: Option<Vec<String>>,
+    pub verifier_channel: pm_domain::VerifierChannel,
+    pub modules: Option<Vec<pm_domain::PmevRawModuleInput>>,
     pub agent_id: String,
     pub member_id: String,
     pub authenticated_member: Option<String>,
@@ -147,10 +153,32 @@ pub enum ReplanGlueVerifyOutcome {
     Rejected(Value),
 }
 
+/// Each probe is a separate Lean file with its own signed request identity.
+/// A passing automatic proof is positive evidence of automatic solvability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionProbe {
+    WellFormed,
+    Automatic,
+}
+
 /// Dyn-compatible runtime bridge injected into `McpConfig` when external
 /// `ProofMesh-Verifier` integration is configured.
 #[async_trait]
 pub trait ExternalVerifierRuntime: Send + Sync {
+    /// True means the selected probe compiled. False requires a signed
+    /// rejection. Transport and capacity errors must never be treated as false.
+    async fn verify_task_admission(
+        &self,
+        _task: &pm_domain::CreateTaskDbParams,
+        _creator: Option<&str>,
+        _probe: AdmissionProbe,
+        _budget: std::time::Duration,
+    ) -> Result<bool, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "trusted task admission verifier unavailable".into(),
+        ))
+    }
+
     async fn dispatch_mcp_proof(
         &self,
         input: McpProofDispatchInput,

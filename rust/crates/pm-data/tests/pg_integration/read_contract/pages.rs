@@ -113,6 +113,7 @@ pub(super) async fn check_summary_activity(pool: &PgPoolHandle, repo: &PgReposit
     assert_eq!(rows[5], before[0]);
     let managed = TaskListFilter {
         managed_member: Some("co".into()),
+        ..Default::default()
     };
     assert_eq!(
         repo.task_summaries(100., &managed).await.unwrap(),

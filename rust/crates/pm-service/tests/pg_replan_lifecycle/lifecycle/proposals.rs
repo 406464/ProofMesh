@@ -59,6 +59,36 @@ async fn check_replan_proposals(
         .unwrap();
     assert_eq!(count, 0);
 
+    // An immutable historical draft contains a path. Reject approving that
+    // exact ID before enqueue; the author's corrected replacement below must
+    // still be accepted, independently reviewed and applied.
+    sqlx::query(
+        r#"INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,
+           keep_children,child_specs,glue_proof,rationale,target_version,created_at)
+           VALUES ('legacy','t-replan','n_root','Ada','["n_keep"]',
+             '[{"node_id":"n_new_1","statement":"True","planner_guidance":"/home/example/private"}]',
+             'by exact n_keep','legacy draft',1,103)"#,
+    )
+    .execute(pool.pool()).await.unwrap();
+    let svc = PlannerWriteService::new(repo.clone());
+    let rows = svc
+        .list_replan_proposals("t-replan", Some("PENDING"))
+        .await
+        .unwrap();
+    let mask = &rows[0].child_specs[0].planner_guidance;
+    assert!(mask.contains("withheld") && !mask.contains("/home/"));
+    let actor = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("PlanLead".into()),
+    };
+    let err = svc
+        .approve_replan_proposal(&actor, None, "legacy", "", 104.)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err,DomainError::BadRequest(s) if s.contains("resubmit") && !s.contains("/home/"))
+    );
+
     // 4. Valid Lean glue proposal inserts full PENDING row and list returns all fields.
     api.set_status(TrustedJobStatus::Completed {
         outcome: "passed".into(),
@@ -91,6 +121,12 @@ async fn check_replan_proposals(
     assert!(p1_id.starts_with("rp_"), "{proposed}");
     assert_eq!(proposed["status"], "PENDING");
     assert_eq!(proposed["target_version"], 1);
+    let old_status: String =
+        sqlx::query_scalar("SELECT status FROM replan_proposals WHERE proposal_id='legacy'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(old_status, "SUPERSEDED");
     let assembled_src = api.last_source();
     assert!(
         assembled_src.contains("n_keep") && assembled_src.contains("n_new_1"),

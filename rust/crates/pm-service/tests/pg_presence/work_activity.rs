@@ -94,7 +94,7 @@ async fn pg_failed_renew_empty_claim_poll_and_rejections_do_not_mark_working() {
     //    neither tracker liveness nor PG `member_presence`.
     let before_mp = fx.member_presence_rows().await;
     let rejected_calls = [
-        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_work","arguments":{"view":"tasks"}}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_work","arguments":{"view":"dispatch_queue"}}}),
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope_tool","arguments":{}}}),
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"manage_lease","arguments":{"action":"bogus"}}}),
         json!({"jsonrpc":"2.0","id":1,"method":"ping","params":"bad"}),

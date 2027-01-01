@@ -23,7 +23,7 @@ use crate::live::tiers::TierConfig;
 use crate::workbench::ImportEvidence;
 
 /// The ranking inputs of one candidate, mirroring the order tuple
-/// `(-match, -ready, -deps_ready, fit, -priority, -checkpoint, -unblocks,
+/// `(-match, -ready, -deps_ready, fit, -adjusted_priority, -checkpoint, -unblocks,
 /// load, -diversity, seq)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RankParts {
@@ -32,6 +32,7 @@ pub struct RankParts {
     pub deps_ready: bool,
     pub tier_distance: i64,
     pub priority: i32,
+    pub penalty_milli: i64,
     pub has_checkpoint: bool,
     pub unblock_count: i64,
     pub fair_share_load: f64,
@@ -42,13 +43,13 @@ pub struct RankParts {
 /// Lexicographic `heapq.nsmallest` order: negated components compare in
 /// reverse, plain components ascending.
 pub fn rank_less(a: &RankParts, b: &RankParts) -> Ordering {
-    fn key(p: &RankParts) -> (u8, u8, u8, i64, i32, u8, i64, u64, i32, i64) {
+    fn key(p: &RankParts) -> (u8, u8, u8, i64, i64, u8, i64, u64, i32, i64) {
         (
             (!p.preferred_match) as u8,
             (!p.solvability_ready) as u8,
             (!p.deps_ready) as u8,
             p.tier_distance,
-            -p.priority,
+            p.penalty_milli - 1000 * i64::from(p.priority),
             (!p.has_checkpoint) as u8,
             -p.unblock_count,
             // f64 has no Ord; the load is a non-negative ratio (leased /
@@ -73,6 +74,9 @@ pub struct DispatchQuery {
     pub task_ids: Option<Vec<String>>,
     pub exclude_task_ids: Vec<String>,
     pub preferred_task_id: Option<String>,
+    pub difficulty: Option<String>,
+    pub max_failures: Option<i64>,
+    pub max_lease_epoch: Option<i32>,
 }
 
 /// One dispatch-eligible task with everything the retired candidate loop
@@ -232,6 +236,8 @@ pub fn build_dispatch_queue(
                 "task_id": task.task_id, "module_name": task.module_name,
                 "owner_planner": task.owner_planner, "priority": task.priority, "tags": task.tags,
                 "node_id": node.node_id, "difficulty": node.difficulty,
+                "lease_epoch": node.lease_epoch, "local_stuck_streak": node.local_stuck_streak,
+                "dispatch_penalty_milli": parts.penalty_milli,
                 "min_tier": node.min_tier, "preferred_tier": node.preferred_tier,
                 "tier_distance": parts.tier_distance, "caller_tier": caller_tier,
                 "deps_ready": parts.deps_ready,

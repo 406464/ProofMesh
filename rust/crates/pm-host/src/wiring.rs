@@ -420,7 +420,11 @@ where
         now: f64,
     ) -> Result<ProverInstancesSnapshot, DomainError> {
         let member = require_member_id(auth)?;
-        self.provers.snapshot(member, activity, now).await
+        let mut snapshot = self.provers.snapshot(member, activity, now).await?;
+        if activity {
+            snapshot.pat_pings = self.registry.live.pat_pings(member, now);
+        }
+        Ok(snapshot)
     }
 
     async fn prover_configure(
@@ -768,6 +772,7 @@ pub async fn verify_startup_schema_migrations<R: SchemaMigrationRepository>(
 }
 
 struct WiredServices {
+    profiles: Option<Arc<pm_service::profiles::ProfileService>>,
     points: Option<Arc<pm_service::points::PointsRuntime>>,
     projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     web: Option<Arc<dyn WebFlow>>,
@@ -778,6 +783,7 @@ struct WiredServices {
     planner: Option<Arc<dyn PlannerControlService>>,
     settings: Option<Arc<dyn SettingsControlService>>,
     multi_merge: Option<pm_service::verifier::MultiMergeService>,
+    formal_compute: Option<Arc<dyn pm_service::formal_compute::FormalComputeApi>>,
     background: BackgroundTasks,
 }
 

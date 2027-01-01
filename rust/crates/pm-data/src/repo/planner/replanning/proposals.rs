@@ -161,6 +161,9 @@ pub(crate) async fn insert_replan_proposal(
     reject_duplicate_ids("keep_children", &req.keep_children)?;
     reject_duplicate_ids("shared_child_ids", &req.shared_child_ids)?;
     let deduped_specs = dedup_children(&req.child_specs);
+    for child in &deduped_specs {
+        checked_guidance(&child.planner_guidance)?;
+    }
 
     let mut tx = repo
         .pool

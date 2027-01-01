@@ -190,6 +190,7 @@ async fn private_live_coalescer_swr_serves_stale_refreshes_and_fences_invalidati
         Duration::from_millis(120),
     );
     let key = LiveCoalesceKey {
+        catalogue: Default::default(),
         sections_index: 3,
         tier_digest: "digest-swr".into(),
         scope: PrivateScope::SharedMember,

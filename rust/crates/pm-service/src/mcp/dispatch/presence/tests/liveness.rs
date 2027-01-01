@@ -8,9 +8,9 @@ async fn rbac_unknown_resolve_and_non_object_params_never_touch_presence() {
         .tool(&prover, "manage_task", json!({"action":"create"}), 10.0)
         .await;
     assert_eq!(r1["error"]["code"], -32003);
-    // Stage 3 resolved-target RBAC rejection (`list_work` -> `list_tasks`).
+    // Stage 3 resolved-target RBAC rejection (`list_work` -> `get_dispatch_queue`).
     let r2 = ctx
-        .tool(&prover, "list_work", json!({"view":"tasks"}), 11.0)
+        .tool(&prover, "list_work", json!({"view":"dispatch_queue"}), 11.0)
         .await;
     assert_eq!(r2["error"]["code"], -32003, "{r2}");
     // Retired planner alias is rejected as an unknown public tool.
@@ -116,7 +116,8 @@ async fn rbac_unknown_resolve_and_non_object_params_never_touch_presence() {
 async fn planner_only_ping_refreshes_general_liveness_not_prover_liveness_or_work() {
     let ctx = Ctx::new();
     let prover = Ctx::session("Multi", "prover");
-    let planner_only = Ctx::session("Multi", "planner");
+    let mut planner_only = Ctx::session("Multi", "planner");
+    planner_only.auth.pat_id = Some("planner-pat".into());
 
     let w = ctx
         .tool(
@@ -142,6 +143,8 @@ async fn planner_only_ping_refreshes_general_liveness_not_prover_liveness_or_wor
             .await;
         assert!(matches!(p, McpOutcome::Reply(ref r) if r["result"] == json!({})));
     }
+    assert_eq!(ctx.tracker.pat_pings("Multi", 285.0)["planner-pat"], 285.0);
+    assert!(ctx.tracker.pat_pings("Other", 285.0).is_empty());
     let e = ctx.entry("Multi", 285.0).unwrap();
     assert!(e.connected, "planner ping keeps general liveness");
     assert!(
@@ -186,5 +189,6 @@ async fn planner_only_ping_refreshes_general_liveness_not_prover_liveness_or_wor
     .await;
     let after_stale = ctx.entry("Multi", 585.0).unwrap();
     assert!(after_stale.prover_connected);
+    assert!(ctx.tracker.pat_pings("Multi", 585.0).is_empty());
     assert_eq!(after_stale.last_seen_at, 420.0);
 }

@@ -262,3 +262,43 @@ async fn public_visibility_allows_read_only_browsing_without_write_access() {
     }
     f.finish().await;
 }
+
+#[tokio::test]
+async fn archived_mirrors_leave_discovery_and_claims_but_retain_history() {
+    let Some(f) = Fixture::setup("archived").await else {
+        return;
+    };
+    f.init().await;
+    sqlx::query("UPDATE pm_work_items SET catalogue_archived=true")
+        .execute(f.pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(f.run("a", available()).await.unwrap()["items"], json!([]));
+    assert!(matches!(
+        f.run("a", claim(1, 0)).await,
+        Err(DomainError::Conflict(_))
+    ));
+    sqlx::raw_sql("UPDATE pm_work_items SET catalogue_archived=false; UPDATE pm_projects SET catalogue_archived=true").execute(f.pool.pool()).await.unwrap();
+    assert_eq!(
+        f.repo
+            .list_projects(Some("a"), &ProjectPage::new(1, None).unwrap())
+            .await
+            .unwrap()["items"],
+        json!([])
+    );
+    assert_eq!(f.run("a", available()).await.unwrap()["items"], json!([]));
+    assert!(matches!(
+        f.run("a", claim(1, 0)).await,
+        Err(DomainError::NotFound(_))
+    ));
+    assert!(matches!(
+        f.run("owner", new_work("late", None)).await,
+        Err(DomainError::NotFound(_))
+    ));
+    assert_eq!(
+        f.run("a", Action::Work("experiment".into())).await.unwrap()["work_id"],
+        "experiment"
+    );
+    assert_eq!(f.count("work.claimed").await, 0);
+    f.finish().await;
+}

@@ -16,6 +16,7 @@ async fn four_slots_two_releases_expiry_takeover_reaper_and_offline_success() {
         r.open_node("t", &id).await;
         if slot <= 4 {
             let mut req = claim(&id, "Ada", &id, T0);
+            req.claim_token_id = Some(format!("pat-{slot}"));
             if slot <= 2 {
                 req.lease_ttl_seconds = 60.;
                 req.initial_activity_ttl_seconds = 60.;
@@ -98,6 +99,23 @@ async fn four_slots_two_releases_expiry_takeover_reaper_and_offline_success() {
         ),
         (2, 2, 2)
     );
+    let work = free.work.unwrap();
+    assert_eq!(work.len(), 4);
+    let first = work
+        .iter()
+        .find(|w| w.claim_token_id.as_deref() == Some("pat-1"))
+        .unwrap();
+    assert_eq!(first.phase, pm_domain::WorkPhase::Verifying);
+    assert!(!first.quota_occupied);
+    assert_eq!(first.expires_at, None);
+    assert_ne!(first.agent_ref.as_deref(), Some("Ada:1"));
+    assert!(views
+        .snapshot("Bob", true, now + 4.)
+        .await
+        .unwrap()
+        .work
+        .unwrap()
+        .is_empty());
     assert!(free.agents[..2].iter().all(|a| a.node_id.is_none()));
     let (x, y, z) = (
         claim("5", "Ada", "1", now + 5.),
@@ -130,6 +148,18 @@ async fn four_slots_two_releases_expiry_takeover_reaper_and_offline_success() {
         ),
         (4, 0, 0)
     );
+    let history = after.work.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|w| w.phase == pm_domain::WorkPhase::Verified)
+            .count(),
+        2
+    );
+    // Slot 1 was reused for another node without a PAT. Its old token must not follow it.
+    assert!(history.iter().any(|w| w.agent_ref == first.agent_ref
+        && w.phase == pm_domain::WorkPhase::Solving
+        && w.claim_token_id.is_none()));
     assert!(r
         .repo
         .claim_node(&claim("1", "Bob", "1", now + 12.), &|_| true)

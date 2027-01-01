@@ -66,6 +66,19 @@ pub trait PlannerWriteRepository: Send + Sync {
         params: &CreateTaskDbParams,
     ) -> Result<TaskPolicyMetadata, DomainError>;
 
+    async fn create_root_task_authorized(
+        &self,
+        params: &CreateTaskDbParams,
+        authority: TaskCreateAuthority<'_>,
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        if authority.credential.is_some() {
+            return Err(DomainError::Forbidden(
+                "task credential recheck unavailable".into(),
+            ));
+        }
+        self.create_root_task(params).await
+    }
+
     async fn update_task_policy(
         &self,
         params: &UpdateTaskPolicyDbParams,
@@ -214,7 +227,15 @@ impl PlannerWriteRepository for PgRepositories {
         &self,
         params: &CreateTaskDbParams,
     ) -> Result<TaskPolicyMetadata, DomainError> {
-        task_policy::create_root_task(self, params).await
+        task_policy::create_root_task(self, params, None).await
+    }
+
+    async fn create_root_task_authorized(
+        &self,
+        params: &CreateTaskDbParams,
+        authority: TaskCreateAuthority<'_>,
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        task_policy::create_root_task(self, params, Some(authority)).await
     }
 
     async fn update_task_policy(

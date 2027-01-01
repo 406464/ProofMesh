@@ -3,13 +3,16 @@ use crate::{DataError, PgRepositories};
 use pm_domain::*;
 use std::collections::BTreeSet;
 
+mod authority;
+
 pub(super) async fn create_root_task(
     repo: &PgRepositories,
     params: &CreateTaskDbParams,
+    authority: Option<TaskCreateAuthority<'_>>,
 ) -> Result<TaskPolicyMetadata, DomainError> {
     let mut tx = repo
         .pool
-        .begin_read_write()
+        .begin_read_committed()
         .await
         .map_err(DataError::into_domain)?;
     let imports_json = serde_json::to_string(&params.imports)
@@ -26,6 +29,10 @@ pub(super) async fn create_root_task(
         0_i32
     };
 
+    // This must follow any quota waits and immediately precede the writes.
+    if let Some(authority) = authority {
+        authority::check(&mut tx, authority).await?;
+    }
     let row = sqlx::query(
         "INSERT INTO tasks \
          (task_id, module_name, frozen_statement, imports, backend, status, \

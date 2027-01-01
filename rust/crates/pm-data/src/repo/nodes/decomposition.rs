@@ -257,6 +257,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     // 6. Insert new children, shared edges, and transition parent to DECOMPOSED.
     let mut seen_children = BTreeSet::new();
     for child in &req.children {
+        pm_domain::checked_guidance(&child.planner_guidance)
+            .map_err(|e| DataError::Conflict(e.to_string()))?;
         if !seen_children.insert(child.node_id.clone()) {
             return Err(DataError::Conflict(format!(
                 "duplicate child node_id {}",
@@ -489,6 +491,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(&parent.harness)
                 .bind(&parent.harness_version)
                 .bind(now)
+                .bind(None::<&str>)
                 .execute(&mut **tx)
                 .await?;
             kept_claim = Some(lease);

@@ -21,6 +21,7 @@ where
             None
         };
         let key = TasksCoalesceKey {
+            scope: query.scope,
             managed_member: managed_member.clone(),
             ready_only: query.ready_only,
         };
@@ -38,7 +39,7 @@ where
                 &shared_auth,
                 TaskQuery {
                     managed_only: false,
-                    ready_only: query.ready_only,
+                    ..query
                 },
             )
         };

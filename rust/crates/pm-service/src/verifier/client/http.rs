@@ -5,16 +5,60 @@ use super::plans::{
     write_same_host_lean_plan,
 };
 use super::{
-    check_lean_body_size, lean_enqueue_body, runner, verify_signed_status, ExternalVerifierApi,
-    ExternalVerifierConfig, HttpExternalVerifier, TrustedJobStatus, TrustedVerifierConfig,
-    VerifierLeanPayload, VerifierRequestEnvelope, VerifierRunnerPayload,
+    check_lean_body_size, check_pmev_dag_body_size, check_pmev_lean_body_size, lean_enqueue_body,
+    runner, verify_signed_status_with_pmev_keys, ExternalVerifierApi, ExternalVerifierConfig,
+    HttpExternalVerifier, Route, TrustedJobStatus, TrustedVerifierConfig, VerifierDagPayload,
+    VerifierLeanPayload, VerifierRequestEnvelope, VerifierRunnerPayload, UNSENT_UPSTREAM,
 };
 use async_trait::async_trait;
-use pm_domain::DomainError;
+use pm_domain::{DomainError, VERIFIER_CHANNEL_HEADER};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, time::Duration};
 
 const MAX_RESPONSE_BYTES: usize = 262_144;
+const MAX_ERROR_RESPONSE_BYTES: usize = 16 * 1024;
+const PMEV_LARGE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// Whitelist-sanitizes a short diagnostic string from an upstream verifier or
+/// `pmev_gray_router.py` error envelope so raw submitted Lean code (`:=`,
+/// multi-line snippets), host paths, or secrets can never be echoed back.
+fn sanitize_verifier_error_detail(raw: Option<&str>, fallback: &str) -> String {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback.to_owned();
+    };
+    if text.len() > 240
+        || text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        || text.contains(":=")
+        || text.contains(pm_domain::PMEV_UNCOMMITTED_MARKER)
+        || pm_domain::contains_unsafe_client_error_detail(text)
+    {
+        return fallback.to_owned();
+    }
+    text.to_owned()
+}
+
+// The router records a failed connect before replying. A lost reply may
+// therefore be recovered from /status, but only for the same request. The
+// busy codes and a bare 404 give no evidence about a prior enqueue.
+fn route_unavailable(request: &VerifierRequestEnvelope, reply: &Value) -> DomainError {
+    let unsent = reply["uncommitted"] == true && reply["request_id"] == request.request_id;
+    if reply["error"] == "upstream_unavailable" {
+        return DomainError::ServiceUnavailable(if unsent {
+            UNSENT_UPSTREAM.into()
+        } else {
+            "external verifier unavailable".into()
+        });
+    }
+    let detail = sanitize_verifier_error_detail(
+        reply["detail"]
+            .as_str()
+            .or_else(|| reply["message"].as_str()),
+        "PMEV grayscale verifier is temporarily unavailable",
+    );
+    pm_domain::format_pmev_unavailable_error(&detail, unsent)
+}
 
 impl HttpExternalVerifier {
     pub fn new(config: ExternalVerifierConfig) -> Result<Self, String> {
@@ -42,11 +86,36 @@ impl HttpExternalVerifier {
         }
         let http = reqwest::Client::builder()
             .no_proxy()
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|err| format!("failed to build external verifier HTTP client: {err}"))?;
-        Ok(Self { http, config })
+        Ok(Self {
+            http,
+            config,
+            terminal_token: None,
+        })
+    }
+
+    /// Only the primary MCP bridge may opt into the internal router protocol.
+    pub fn with_router_terminal_token(mut self, token: Option<String>) -> Result<Self, String> {
+        let Some(token) = token.filter(|s| !s.is_empty()) else {
+            return Ok(self);
+        };
+        let Some(cfg) = &self.config.trusted else {
+            return Err("router notifications require a configured verifier".into());
+        };
+        if token == cfg.submit_token
+            || token == cfg.receipt_key
+            || cfg.pmev_receipt_keys.contains(&token)
+            || cfg.fallback_receipt_keys.contains(&token)
+            || !token.bytes().all(|c| c.is_ascii_graphic())
+        {
+            return Err("router notifications require a separate bearer token".into());
+        }
+        self.terminal_token = Some(token);
+        Ok(self)
     }
 
     async fn read_bounded_bytes(
@@ -81,25 +150,81 @@ impl HttpExternalVerifier {
         })
     }
 
+    /// A bad body cannot turn a definitive 4xx into an ambiguous enqueue.
+    /// Limit even a stalled response and discard everything but the code.
+    async fn read_rejection(response: reqwest::Response) -> Option<Value> {
+        #[derive(serde::Deserialize)]
+        struct Rejection {
+            error: String,
+        }
+        let bytes = tokio::time::timeout(
+            Duration::from_millis(250),
+            Self::read_bounded_bytes(response, 4096),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let rejection: Rejection = serde_json::from_slice(&bytes).ok()?;
+        super::known_rejection(&rejection.error).map(Value::from)
+    }
+
     async fn post_json(
         &self,
         url: &str,
         bearer: &str,
         body: &Value,
     ) -> Result<(u16, Value), DomainError> {
+        self.post_json_with_options(url, bearer, body, Route::Default)
+            .await
+    }
+
+    async fn post_json_with_options(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: &Value,
+        route: Route,
+    ) -> Result<(u16, Value), DomainError> {
         let encoded = serde_json::to_vec(body)
             .map_err(|err| DomainError::Internal(format!("serialize verifier payload: {err}")))?;
-        let resp = self
+        let mut req_builder = self
             .http
             .post(url)
             .bearer_auth(bearer)
-            .header("content-type", "application/json")
-            .body(encoded)
-            .send()
-            .await
-            .map_err(|_| {
-                DomainError::ServiceUnavailable("external verifier request failed".into())
-            })?;
+            .header("content-type", "application/json");
+        req_builder = match route {
+            Route::Default => req_builder,
+            Route::ResumablePrimary => req_builder.header("x-proofmesh-verifier-resume", "primary"),
+            Route::Pmev => req_builder
+                .header(VERIFIER_CHANNEL_HEADER, "pmev")
+                .timeout(PMEV_LARGE_ENQUEUE_TIMEOUT),
+        };
+        let resp = match req_builder.body(encoded).send().await {
+            Ok(resp) => resp,
+            Err(send_err) => {
+                if route == Route::Pmev {
+                    return Err(pm_domain::format_pmev_unavailable_error(
+                        if send_err.is_connect() {
+                            "PMEV grayscale verifier endpoint unreachable"
+                        } else {
+                            "PMEV grayscale verifier request failed"
+                        },
+                        send_err.is_connect(),
+                    ));
+                }
+                // An attempt to resume a deterministic primary ID could have
+                // an earlier delivery. Only fresh drafts use this local fact.
+                if send_err.is_connect()
+                    && url.ends_with("/v1/enqueue-lean")
+                    && body["request"]["capability"] == "lean4:l1-draft"
+                {
+                    return Err(DomainError::ServiceUnavailable(UNSENT_UPSTREAM.into()));
+                }
+                return Err(DomainError::ServiceUnavailable(
+                    "external verifier request failed".into(),
+                ));
+            }
+        };
         let status = resp.status().as_u16();
         if matches!(status, 200..=202) {
             let parsed = Self::read_bounded_json(resp).await?;
@@ -109,9 +234,68 @@ impl HttpExternalVerifier {
         if status == 404 && url.ends_with("/v1/status") {
             return Ok((status, Value::Null));
         }
-        // Rejection bodies can echo submitted source or host configuration.
         tracing::warn!(status, "external verifier non-success response");
-        Ok((status, Value::Null))
+        let err_json = match status {
+            413 => json!("payload_too_large"),
+            400 | 422 if url.ends_with("/v1/enqueue-lean") || url.ends_with("/v1/enqueue") => {
+                Self::read_rejection(resp).await.unwrap_or(Value::Null)
+            }
+            // Only DAG diagnostics and routing replies need a structured body.
+            400 | 422 | 429 | 503 => match tokio::time::timeout(
+                Duration::from_millis(250),
+                Self::read_bounded_bytes(resp, MAX_ERROR_RESPONSE_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(bytes)) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+                _ => Value::Null,
+            },
+            _ => Value::Null,
+        };
+        Ok((status, err_json))
+    }
+
+    async fn enqueue_primary_lean(
+        &self,
+        payload: &VerifierLeanPayload,
+        route: Route,
+    ) -> Result<String, DomainError> {
+        let cfg = self.trusted()?;
+        // Draft jobs (`lean4:l1-draft`) always travel via data-only `/v1/enqueue-lean`
+        // so they enter the unified server's in-memory draft queue instead of disk plans.
+        if payload.request.capability != "lean4:l1-draft" {
+            if let Some(local_plans) = &cfg.same_host_plans {
+                let plan_path = write_same_host_lean_plan(local_plans, payload).await?;
+                match self.post_primary_request(&payload.request, route).await {
+                    Ok(status) => return Ok(status),
+                    Err(err) => {
+                        // Only delete immediately when the verifier definitively
+                        // rejected the request. On ambiguous failure, keep
+                        // `plan_path` for worker execution / periodic GC (`C-048`).
+                        if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
+                            || super::is_confirmed_unsent(&err)
+                        {
+                            remove_same_host_plan(plan_path).await;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        let body = lean_enqueue_body(cfg, payload)?;
+        self.post_enqueue_with_options("enqueue-lean", &payload.request, &body, route)
+            .await
+    }
+
+    async fn post_primary_request(
+        &self,
+        request: &VerifierRequestEnvelope,
+        route: Route,
+    ) -> Result<String, DomainError> {
+        let body = serde_json::to_value(request)
+            .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
+        self.post_enqueue_with_options("enqueue", request, &body, route)
+            .await
     }
 
     pub(super) async fn post_enqueue(
@@ -120,9 +304,23 @@ impl HttpExternalVerifier {
         request: &VerifierRequestEnvelope,
         body: &Value,
     ) -> Result<String, DomainError> {
+        self.post_enqueue_with_options(endpoint, request, body, Route::Default)
+            .await
+    }
+
+    pub(super) async fn post_enqueue_with_options(
+        &self,
+        endpoint: &str,
+        request: &VerifierRequestEnvelope,
+        body: &Value,
+        route: Route,
+    ) -> Result<String, DomainError> {
         let cfg = self.trusted()?;
         let url = format!("{}/v1/{endpoint}", cfg.url);
-        let error = match self.post_json(&url, &cfg.submit_token, body).await {
+        let error = match self
+            .post_json_with_options(&url, &cfg.submit_token, body, route)
+            .await
+        {
             Ok((200..=202, reply)) => {
                 if let Some(status @ ("enqueued" | "replayed")) = reply["status"].as_str() {
                     if reply["request_id"] == request.request_id {
@@ -136,10 +334,86 @@ impl HttpExternalVerifier {
                     "external verifier request conflict".into(),
                 ))
             }
-            Ok((400 | 413 | 422, _)) => {
-                return Err(DomainError::BadRequest(
-                    "external verifier rejected verification request".into(),
-                ))
+            Ok((status @ (400 | 413 | 422), _))
+                if route == Route::Pmev
+                    && request.capability == "lean4:l1"
+                    && request.request_id.starts_with(super::formal::PREFIX) =>
+            {
+                // A formal pilot write may still be in flight behind the router.
+                // Probe below. Only a bound negative ack can release the reservation.
+                pm_domain::format_pmev_unavailable_error(
+                    &format!("PMEV formal enqueue unconfirmed (HTTP {status})"),
+                    false,
+                )
+            }
+            Ok((status @ (400 | 413 | 422), reason))
+                if endpoint != "enqueue-dag" || status == 413 =>
+            {
+                let code = reason.as_str().and_then(super::known_rejection);
+                return Err(DomainError::BadRequest(match code {
+                    Some(code) => format!("{} ({code})", super::REJECTED),
+                    None => super::REJECTED.into(),
+                }));
+            }
+            Ok((400 | 422, reply)) => {
+                let raw_detail = reply["detail"]
+                    .as_str()
+                    .or_else(|| reply["message"].as_str());
+                return Err(match reply["error"].as_str() {
+                    Some(code) if code == pm_domain::DEFINITIONS_BUDGET_EXCEEDED_CODE => {
+                        let detail = sanitize_verifier_error_detail(
+                            raw_detail,
+                            "definitions modules exceed 2 MiB grayscale budget",
+                        );
+                        DomainError::BadRequest(format!(
+                            "{}: {detail}",
+                            pm_domain::DEFINITIONS_BUDGET_EXCEEDED_CODE
+                        ))
+                    }
+                    Some(code) if code == pm_domain::PMEV_MANIFEST_REJECTED_CODE => {
+                        let detail = sanitize_verifier_error_detail(
+                            raw_detail,
+                            "DAG manifest or module failed Mode-M validation",
+                        );
+                        DomainError::BadRequest(format!(
+                            "{}: {detail}",
+                            pm_domain::PMEV_MANIFEST_REJECTED_CODE
+                        ))
+                    }
+                    _ => DomainError::BadRequest(super::REJECTED.into()),
+                });
+            }
+            Ok((429, reply))
+                if request.capability == "lean4:l1-draft"
+                    && route == Route::Default
+                    && reply == json!({"error":"draft_queue_capacity_exceeded"}) =>
+            {
+                // The pinned PMV checks capacity before inserting a draft.
+                return Err(DomainError::ServiceUnavailable(UNSENT_UPSTREAM.into()));
+            }
+            Ok((503, reply))
+                if route == Route::Pmev
+                    && matches!(
+                        reply["error"].as_str(),
+                        Some("busy" | "queue_busy" | "database_busy")
+                    ) =>
+            {
+                pm_domain::format_pmev_unavailable_error(
+                    "PMEV grayscale verifier is temporarily unavailable",
+                    false,
+                )
+            }
+            Ok((503, reply))
+                if matches!(
+                    reply["error"].as_str(),
+                    Some(pm_domain::PMEV_GRAYSCALE_UNAVAILABLE_CODE | "upstream_unavailable")
+                ) =>
+            {
+                let err = route_unavailable(request, &reply);
+                if super::is_confirmed_unsent(&err) {
+                    return Err(err);
+                }
+                err
             }
             Ok((status, _)) => {
                 let error = DomainError::ServiceUnavailable(format!(
@@ -150,12 +424,18 @@ impl HttpExternalVerifier {
                 }
                 error
             }
-            Err(error) => error,
+            Err(error) => {
+                if super::is_confirmed_unsent(&error) {
+                    return Err(error);
+                }
+                error
+            }
         };
         // A lost response or proxy failure can hide a successful enqueue. Only
         // acknowledge it if the verifier confirms the original request binding.
         match self.probe_trusted_status(request).await {
             Ok(_) => Ok("enqueued".into()),
+            Err(probe) if super::is_confirmed_unsent(&probe) => Err(probe),
             Err(_) => Err(error),
         }
     }
@@ -163,6 +443,38 @@ impl HttpExternalVerifier {
 
 #[async_trait]
 impl ExternalVerifierApi for HttpExternalVerifier {
+    fn router_notifications(&self) -> bool {
+        self.terminal_token.is_some()
+    }
+
+    async fn record_router_terminal(
+        &self,
+        request: &VerifierRequestEnvelope,
+        status: &str,
+        late: bool,
+        refunded: bool,
+    ) -> Result<(), DomainError> {
+        let token = self.terminal_token.as_deref().ok_or_else(|| {
+            DomainError::ServiceUnavailable("router notifications disabled".into())
+        })?;
+        let (code, reply) = self
+            .post_json(
+                &format!("{}/v1/record_terminal", self.trusted()?.url),
+                token,
+                &json!({
+                    "request_id": request.request_id, "request": request, "status": status,
+                    "late": late, "refunded": refunded,
+                }),
+            )
+            .await?;
+        if code != 200 || reply["ok"] != true || reply["request_id"] != request.request_id {
+            return Err(DomainError::ServiceUnavailable(format!(
+                "unconfirmed terminal notification (HTTP {code})"
+            )));
+        }
+        Ok(())
+    }
+
     fn trusted_scope(&self) -> Option<(&str, &str)> {
         self.config
             .trusted
@@ -185,28 +497,42 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         &self,
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError> {
-        let cfg = self.trusted()?;
-        // Draft jobs (`lean4:l1-draft`) always travel via data-only `/v1/enqueue-lean`
-        // so they enter the unified server's in-memory draft queue instead of disk plans.
-        if payload.request.capability != "lean4:l1-draft" {
-            if let Some(local_plans) = &cfg.same_host_plans {
-                let plan_path = write_same_host_lean_plan(local_plans, payload).await?;
-                match self.enqueue_trusted_request(&payload.request).await {
-                    Ok(status) => return Ok(status),
-                    Err(err) => {
-                        // Only delete immediately when the verifier definitively
-                        // rejected the request. On ambiguous failure, keep
-                        // `plan_path` for worker execution / periodic GC (`C-048`).
-                        if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
-                            remove_same_host_plan(plan_path).await;
-                        }
-                        return Err(err);
-                    }
-                }
-            }
+        self.enqueue_primary_lean(payload, Route::Default).await
+    }
+
+    async fn enqueue_resumable_primary_lean(
+        &self,
+        payload: &VerifierLeanPayload,
+    ) -> Result<String, DomainError> {
+        if payload.request.capability == "lean4:l1-draft" || payload.allow_sorry {
+            return Err(DomainError::BadRequest(
+                "resumable primary dispatch requires a formal request".into(),
+            ));
         }
+        self.enqueue_primary_lean(payload, Route::ResumablePrimary)
+            .await
+    }
+
+    async fn enqueue_pmev_lean(
+        &self,
+        payload: &VerifierLeanPayload,
+    ) -> Result<String, DomainError> {
+        let cfg = self.trusted()?;
         let body = lean_enqueue_body(cfg, payload)?;
-        self.post_enqueue("enqueue-lean", &payload.request, &body)
+        check_pmev_lean_body_size(&body)?;
+        self.post_enqueue_with_options("enqueue-lean", &payload.request, &body, Route::Pmev)
+            .await
+    }
+
+    async fn enqueue_trusted_dag(
+        &self,
+        payload: &VerifierDagPayload,
+    ) -> Result<String, DomainError> {
+        let _cfg = self.trusted()?;
+        check_pmev_dag_body_size(payload)?;
+        let body = serde_json::to_value(payload)
+            .map_err(|err| DomainError::Internal(format!("serialize DAG payload: {err}")))?;
+        self.post_enqueue_with_options("enqueue-dag", &payload.request, &body, Route::Pmev)
             .await
     }
 
@@ -221,9 +547,7 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         &self,
         request: &VerifierRequestEnvelope,
     ) -> Result<String, DomainError> {
-        let body = serde_json::to_value(request)
-            .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
-        self.post_enqueue("enqueue", request, &body).await
+        self.post_primary_request(request, Route::Default).await
     }
 
     fn lean_replay_scope(&self) -> Value {
@@ -289,10 +613,27 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                     "external verifier request not found".into(),
                 ));
             }
+            503 if matches!(
+                reply["error"].as_str(),
+                Some(pm_domain::PMEV_GRAYSCALE_UNAVAILABLE_CODE | "upstream_unavailable")
+            ) =>
+            {
+                return Err(route_unavailable(request, &reply));
+            }
             _ => {
                 return Err(DomainError::ServiceUnavailable(format!(
                     "external verifier status failed with HTTP {status}"
                 )));
+            }
+        }
+        if self.router_notifications() && request.capability == "lean4:l1-draft" {
+            let draft = &reply["draft_result"];
+            if !draft.is_null()
+                && (reply["state"] != "completed"
+                    || !draft["failure_class"].is_null() && !draft["failure_class"].is_string()
+                    || !draft["detail"].is_null() && !draft["detail"].is_string())
+            {
+                return Err(DomainError::Internal("invalid draft status fields".into()));
             }
         }
         let mut keys = Vec::with_capacity(1 + cfg.fallback_receipt_keys.len());
@@ -300,7 +641,14 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         for fallback in &cfg.fallback_receipt_keys {
             keys.push(fallback.as_str());
         }
-        let parsed = verify_signed_status(&reply, request, &keys, &cfg.worker_id)?;
+        let pmev_keys: Vec<&str> = cfg.pmev_receipt_keys.iter().map(String::as_str).collect();
+        let parsed = verify_signed_status_with_pmev_keys(
+            &reply,
+            request,
+            &keys,
+            &pmev_keys,
+            &cfg.worker_id,
+        )?;
         if matches!(
             parsed,
             TrustedJobStatus::Completed { .. }

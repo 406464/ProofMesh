@@ -2,6 +2,7 @@
 async fn leader_cancellation_hands_off_to_follower_and_drains_map() {
     let coalescer = Arc::new(InFlightLiveCoalescer::default());
     let key = LiveCoalesceKey {
+        catalogue: Default::default(),
         sections_index: 3,
         tier_digest: "digest-1".into(),
         scope: PrivateScope::SharedMember,
@@ -80,7 +81,7 @@ async fn leader_cancellation_hands_off_to_follower_and_drains_map() {
     assert_eq!(coalescer.in_flight_len(), 0);
 
     let (recovered, hit) = coalescer
-        .get_or_load(key, async {
+        .get_or_load(key.clone(), async {
             Ok(LiveSnapshot {
                 payload: serde_json::json!({"ok": true}),
                 etag: "W/\"recovered\"".into(),
@@ -91,4 +92,63 @@ async fn leader_cancellation_hands_off_to_follower_and_drains_map() {
     assert!(!hit);
     assert_eq!(recovered.etag, "W/\"recovered\"");
     assert_eq!(coalescer.in_flight_len(), 0);
+
+    check_invalidated_replacement(key).await;
+}
+
+// Both completion and cancellation of an invalidated flight must leave its
+// replacement under the same key intact.
+async fn check_invalidated_replacement(key: LiveCoalesceKey) {
+    let snapshot = |id: &str| LiveSnapshot {
+        payload: serde_json::json!({"id": id}),
+        etag: id.into(),
+    };
+
+    for cancel in [false, true] {
+        let cache = InFlightLiveCoalescer::with_ttl(Duration::from_secs(60));
+        let (release_old, old) = tokio::sync::oneshot::channel();
+        let mut previous = Box::pin(cache.get_or_load(key.clone(), async move {
+            old.await.unwrap();
+            Ok(snapshot("old"))
+        }));
+        tokio::select! {
+            biased;
+            _ = &mut previous => panic!("old load finished early"),
+            _ = std::future::ready(()) => {}
+        }
+        cache.invalidate();
+        let (release_new, new) = tokio::sync::oneshot::channel();
+        let mut replacement = Box::pin(cache.get_or_load(key.clone(), async move {
+            new.await.unwrap();
+            Ok(snapshot("new"))
+        }));
+        tokio::select! {
+            biased;
+            _ = &mut replacement => panic!("replacement finished early"),
+            _ = std::future::ready(()) => {}
+        }
+        if cancel {
+            drop(previous);
+        } else {
+            release_old.send(()).unwrap();
+            assert_eq!(previous.await.unwrap().0.etag, "old");
+        }
+        assert_eq!(cache.in_flight_len(), 1);
+
+        // A late result must neither refill the cache nor evict the next loader.
+        let mut follower = Box::pin(cache.get_or_load(key.clone(), async {
+            panic!("expected to join the new load")
+        }));
+        tokio::select! {
+            biased;
+            _ = &mut follower => panic!("stale result escaped invalidation"),
+            _ = std::future::ready(()) => {}
+        }
+        release_new.send(()).unwrap();
+        assert_eq!(replacement.await.unwrap().0.etag, "new");
+        let (value, hit) = follower.await.unwrap();
+        assert!(hit);
+        assert_eq!(value.etag, "new");
+        assert_eq!(cache.in_flight_len(), 0);
+    }
 }

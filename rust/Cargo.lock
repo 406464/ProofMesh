@@ -180,6 +180,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -859,6 +861,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jobserver"
+version = "0.1.36"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
+dependencies = [
+ "getrandom 0.4.4",
+ "libc",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1148,7 +1160,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pm-bench"
-version = "4.8.1"
+version = "4.9.0"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1157,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "pm-data"
-version = "4.8.1"
+version = "4.9.0"
 dependencies = [
  "async-trait",
  "log",
@@ -1174,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "pm-domain"
-version = "4.8.1"
+version = "4.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1184,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "pm-host"
-version = "4.8.1"
+version = "4.9.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1207,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "pm-router"
-version = "4.8.1"
+version = "4.9.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1226,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "pm-schema-bundle"
-version = "4.8.1"
+version = "4.9.0"
 dependencies = [
  "pm-domain",
  "serde",
@@ -1236,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "pm-service"
-version = "4.8.1"
+version = "4.9.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1253,11 +1265,12 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing",
+ "zstd",
 ]
 
 [[package]]
 name = "pm-tools"
-version = "4.8.1"
+version = "4.9.0"
 dependencies = [
  "flate2",
  "getrandom 0.2.17",
@@ -2859,3 +2872,31 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
+dependencies = [
+ "cc",
+ "pkg-config",
+]

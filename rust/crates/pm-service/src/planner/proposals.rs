@@ -160,6 +160,11 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         crate::mcp::skeleton::check_scoped_fragment(&proposal.glue_helpers, "glue_helpers", true)?;
         for child in &proposal.child_specs {
             validate_entity_id("child_spec.node_id", &child.node_id)?;
+            pm_domain::checked_guidance(&child.planner_guidance).map_err(|_| {
+                DomainError::BadRequest(
+                    "This proposal contains private planner guidance. Ask the proposer to remove or replace child_specs[].planner_guidance and resubmit with replan_node(action='propose') and an updated rationale. Review the new proposal ID.".into(),
+                )
+            })?;
             if child.statement.trim().is_empty() {
                 return Err(DomainError::BadRequest(
                     "child_spec.statement is required".into(),

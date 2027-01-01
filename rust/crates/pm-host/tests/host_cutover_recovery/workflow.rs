@@ -25,6 +25,7 @@ pub(super) async fn seed_task(host: &Host) -> (String, String) {
         )
         .await;
     assert_eq!(created["task_id"], task_id);
+    assert_eq!(created["backend"], "lean", "explicit Lean on a mock Host");
     (task_id, node_id)
 }
 

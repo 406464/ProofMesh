@@ -38,6 +38,7 @@ pub(super) fn closure_client() -> Result<HttpExternalVerifier, DomainError> {
             receipt_key,
             submit_token,
             fallback_receipt_keys: Vec::new(),
+            pmev_receipt_keys: Vec::new(),
             capability: "lean4:closure-v1".into(),
             required_modules: Default::default(),
             same_host_plans: None,
@@ -83,7 +84,7 @@ pub(super) async fn poll_closure(
                 )));
             }
             Err(DomainError::NotFound(_)) => {
-                api.enqueue_trusted_lean(&payload).await?;
+                api.enqueue_resumable_primary_lean(&payload).await?;
                 return Ok(ClosureStatus::Enqueued);
             }
             Ok(TrustedJobStatus::Pending { .. }) => return Ok(ClosureStatus::Pending),

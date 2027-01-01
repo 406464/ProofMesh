@@ -48,7 +48,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "initialize" => {
                 initialize::reply(session, rpc_id, &params, session.reward_mode().await)
             }
-            "ping" => rpc_ok(rpc_id, json!({})),
+            "ping" => {
+                if let (Some(member), Some(pat)) = (&session.auth.member_id, &session.auth.pat_id) {
+                    self.config.presence.record_pat_ping(member, pat, now);
+                }
+                rpc_ok(rpc_id, json!({}))
+            }
             "tools/list" => {
                 self.touch_mcp_presence(session, "tools/list", None, now)
                     .await;
@@ -127,7 +132,23 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             Ok(resolved) => resolved,
             Err(err) => return tool_error(rpc_id, err.to_string()),
         };
-        let target = resolved.target;
+        // Keep the legacy Planner-only array handler inaccessible to Provers.
+        // Existing Planner clients opt in to the compact envelope via paging or tags.
+        let target = if resolved.target == "list_tasks"
+            && (session.prover_task_discovery()
+                || (!session.is_instance()
+                    && matches!(primary_role, "planner" | "admin")
+                    && ["limit", "offset", "required_tags"]
+                        .iter()
+                        .any(|key| args.get(key).is_some())))
+        {
+            if primary_role == "prover" && args.get("managed_only") == Some(&Value::Bool(true)) {
+                return rpc_error(rpc_id, -32003, "planner role required");
+            }
+            "list_task_catalog"
+        } else {
+            resolved.target
+        };
 
         // Stage 3: strict RBAC boundaries on the resolved underlying native tool.
         if session.is_instance() && !is_prover_tool(target) {
@@ -179,7 +200,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 if matches!(
                     tool_name,
                     "list_work" | "inspect_task" | "claim_node" | "submit_proof"
-                ) && payload.get("ok").and_then(Value::as_bool) != Some(false)
+                ) && target != "verify_refutation"
+                    && payload.get("ok").and_then(Value::as_bool) != Some(false)
                     && session.reward_mode().await
                 {
                     if !payload.is_object() {
@@ -233,7 +255,23 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 // are logged server-side (inside the active `pm_req` span with
                 // request_id) and never returned to MCP callers (#807 / #876).
                 let projection = pm_domain::project_client_error(&err);
-                if projection.redacted_for_client {
+                if !projection.redacted_for_client {
+                    for (code, retryable) in pm_domain::PMEV_STRUCTURED_ERROR_CODES {
+                        if let Some(rest) = projection.client_message.strip_prefix(code) {
+                            let detail = pm_domain::clean_pmev_structured_detail(rest);
+                            return tool_ok(
+                                rpc_id,
+                                &json!({
+                                    "ok": false,
+                                    "error": code,
+                                    "error_code": code,
+                                    "retryable": retryable,
+                                    "message": if detail.is_empty() { code } else { detail },
+                                }),
+                            );
+                        }
+                    }
+                } else {
                     tracing::error!(
                         target: "proofmesh.mcp",
                         kind = ?projection.kind,
@@ -272,6 +310,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         if matches!(
             tool_name,
             "list_tasks"
+                | "list_task_catalog"
                 | "get_task_summary"
                 | "get_merged_proof"
                 | "get_leaderboard"
@@ -312,14 +351,17 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "list_active_leases" => self.handle_list_active_leases(session, args, now).await,
             "save_checkpoint" => self.handle_save_checkpoint(session, args, clock).await,
             "report_failure" => self.handle_report_failure(session, args, now).await,
-            "verify_draft" | "submit_proof" => {
+            "verify_draft" | "verify_refutation" | "submit_proof" => {
                 let operation = jobs::ProofDeliveryOperation::parse(tool_name)?;
                 let command = jobs::decode_proof_delivery_command(operation, args)?;
                 self.deliver_proof(session, command, clock).await
             }
             "get_verification_job" => {
                 let job_id = required_str(args, "job_id")?;
-                self.read_verification_job(session, job_id, clock).await
+                let include_source =
+                    optional_bool(args, "include_refutation_source")?.unwrap_or(false);
+                self.read_verification_job(session, job_id, clock, include_source)
+                    .await
             }
             "submit_skeleton" => self.handle_submit_skeleton(session, args, clock).await,
             "submit_refinement" => self.handle_submit_refinement(session, args, clock).await,

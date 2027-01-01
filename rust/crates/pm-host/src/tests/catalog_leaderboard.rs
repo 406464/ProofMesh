@@ -25,6 +25,7 @@ async fn catalog_filters_before_paging_and_partitions_validators() {
             h.get("", "/web/bootstrap", 200).await["task_catalog_pages"],
             true
         );
+        assert_eq!(h.get("", "/web/bootstrap", 200).await["task_catalog_scope"], true);
         h.get("", "/tasks?view=catalog&limit=0", 401).await;
         h.get("Worker", "/tasks?view=catalog", 403).await;
         for suffix in [
@@ -40,34 +41,49 @@ async fn catalog_filters_before_paging_and_partitions_validators() {
             h.get("Ada", &format!("/tasks?view=catalog&{suffix}"), 400)
                 .await;
         }
-        let all = h.read("/tasks").await;
+        // Keep the full fixture as a stable reference for pagination and search.
+        let all = h.read("/tasks?include_archived=true").await;
         let rows = all.as_array().unwrap();
         assert_eq!(rows.len(), 9);
         assert!(rows.iter().all(|r| r["recent_activity_at"] == 42.0));
-        let first_catalog = h.read("/tasks?view=catalog").await;
-        assert_eq!(first_catalog["items"], all);
+        assert_eq!(rows[2]["task_id"], "t3");
+        assert_eq!(rows[2]["status"], "ARCHIVED");
+        let expanded = h.read("/tasks?view=catalog&include_archived=true").await;
+        assert_eq!(expanded["total"], 9);
+        assert_eq!(expanded["items"], all);
         assert_eq!(
-            first_catalog["status_counts"],
+            expanded["status_counts"],
             json!({
-                "ALL": 9,
-                "ACTIVE": 8,
-                "NEEDS_REPLAN": 1,
-                "PENDING_PROPOSALS": 0,
-                "MERGED": 0,
-                "MERGE_FAILED": 0,
-                "ARCHIVED": 1,
+                "ALL": 9, "ACTIVE": 8, "NEEDS_REPLAN": 1, "PENDING_PROPOSALS": 0,
+                "MERGED": 0, "MERGE_FAILED": 0, "ARCHIVED": 1,
             })
         );
-        assert_eq!(first_catalog["attention_count"], 1);
+        assert_eq!(expanded["attention_count"], 1);
+        let visible = h.read("/tasks").await;
+        assert_eq!(
+            visible,
+            json!([1, 2, 4, 5, 6, 7, 8, 9].map(|i| rows[i - 1].clone()))
+        );
+        let default_page = h.read("/tasks?view=catalog").await;
+        assert_eq!(default_page["total"], 8);
+        assert_eq!(default_page["items"], visible);
+        assert_eq!(default_page["status_counts"]["ALL"], 8);
+        assert_eq!(default_page["status_counts"]["ARCHIVED"], 0);
+        assert_eq!(default_page["attention_count"], 1);
+        let archived = h.read("/tasks?view=catalog&status=ARCHIVED").await;
+        assert_eq!(archived["total"], 1);
+        assert_eq!(archived["items"], json!([rows[2]]));
         let managed = "/tasks?view=catalog&managed_only=true&status=ACTIVE&limit=2";
         h.get("Ada", managed, 403).await;
         assert_eq!(h.get("Root", managed, 200).await["total"], 8);
-        let plan_page = h.get("Plan", managed, 200).await;
+        let plan_page = h.get("Plan", &format!("{managed}&include_archived=true"), 200).await;
         assert_eq!(plan_page["status_counts"]["ALL"], 7);
         assert_eq!(plan_page["status_counts"]["ACTIVE"], 6);
         assert_eq!(plan_page["status_counts"]["ARCHIVED"], 1);
         assert_eq!(plan_page["attention_count"], 1);
-        let legacy = h.get("Plan", "/tasks?managed_only=true", 200).await;
+        let legacy = h
+            .get("Plan", "/tasks?managed_only=true&include_archived=true", 200)
+            .await;
         assert_eq!(legacy.as_array().unwrap().len(), 7);
         let mut found = vec![];
         for page in 1..=4 {
@@ -81,6 +97,10 @@ async fn catalog_filters_before_paging_and_partitions_validators() {
             found.extend(items.iter().cloned());
         }
         assert_eq!(found, [2, 4, 5, 6, 8, 9].map(|i| rows[i - 1].clone()));
+        assert_eq!(
+            h.get("Plan", "/tasks?managed_only=true", 200).await,
+            json!(found)
+        );
         let search = h
             .get(
                 "Plan",
@@ -90,6 +110,9 @@ async fn catalog_filters_before_paging_and_partitions_validators() {
             .await;
         assert_eq!(search["total"], 3);
         assert_eq!(search["items"], json!([rows[7]]));
+        assert_eq!(search["status_counts"]["ALL"], 6);
+        assert_eq!(search["status_counts"]["ARCHIVED"], 0);
+        assert_eq!(search["attention_count"], 1);
         assert_eq!(
             h.read("/tasks?view=catalog&attention=1&status=NEEDS_REPLAN")
                 .await["items"],
@@ -123,6 +146,69 @@ async fn catalog_filters_before_paging_and_partitions_validators() {
             if expected == 200 {
                 assert_ne!(r.headers()["etag"], tag);
             }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn catalog_scopes_precede_page_and_status_counts() {
+    run_with_pg_pool("pm_catalog_scope", |db, config| async move {
+        sqlx::raw_sql(DIRECTORY).execute(db.pool()).await.unwrap();
+        sqlx::raw_sql(
+            "UPDATE tasks SET module_name='Conjectures.Erdos' WHERE task_id <> 't1';
+             UPDATE tasks SET parent_task_id='t1' WHERE task_id='t4';
+             UPDATE tasks SET tags='[\" ZUOCHAI \"]' WHERE task_id='t6';
+             UPDATE tasks SET catalogue_archived=true WHERE task_id='t5';",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let h = Host::start(config).await;
+        for extra in ["", "&q=erdos"] {
+            let path = format!("/tasks?view=catalog&topic=erdos&limit=1{extra}");
+            let page = h.read(&format!("{path}&page=2")).await;
+            assert_eq!(page["total"], 4);
+            assert_eq!(page["status_counts"]["ALL"], 4);
+            assert_eq!(page["status_counts"]["NEEDS_REPLAN"], 1);
+            assert_eq!(page["attention_count"], 1);
+            assert_eq!(page["items"][0]["task_id"], "t7");
+            assert_eq!(page["items"][0]["recent_activity_at"], 42.0);
+            let outside = h.read(&format!("{path}&page=5")).await;
+            assert_eq!(outside["total"], 4);
+            assert_eq!(outside["status_counts"], page["status_counts"]);
+            assert_eq!(outside["items"], json!([]));
+            assert_eq!(outside["has_more"], false);
+
+            let managed = h
+                .get(
+                    "Plan",
+                    &format!("{path}&managed_only=true&ready_only=true"),
+                    200,
+                )
+                .await;
+            assert_eq!(managed["total"], 2);
+            assert_eq!(managed["status_counts"]["ALL"], 3);
+            assert_eq!(managed["items"][0]["task_id"], "t8");
+            let expanded = h
+                .read(&format!(
+                    "{path}&include_internal=true&include_archived=true"
+                ))
+                .await;
+            assert_eq!(expanded["total"], 8);
+            assert_eq!(expanded["status_counts"]["ARCHIVED"], 1);
+        }
+        for extra in ["", "&q=synthetic", "&q=erdos"] {
+            let page = h
+                .read(&format!("/tasks?view=catalog&include_internal=true{extra}"))
+                .await;
+            let expected = match extra {
+                "" => 7,
+                "&q=synthetic" => 1,
+                _ => 6,
+            };
+            assert_eq!(page["total"], expected);
+            assert_eq!(page["status_counts"]["ALL"], 7);
         }
     })
     .await;

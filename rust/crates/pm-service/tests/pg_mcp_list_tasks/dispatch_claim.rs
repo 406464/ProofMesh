@@ -369,3 +369,209 @@ async fn planner_quota_serializes_direct_and_auto_claims_and_blocks_takeover() {
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn pressure_uses_current_version_streak_and_rechecks_filters_on_claim() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('t','Demo.T','True','[]','lean');
+         INSERT INTO nodes(task_id,node_id,statement,imports,lease_epoch,version)
+         VALUES ('t','pit','True','[]',38,2),('t','fresh','True','[]',0,2);
+         UPDATE nodes SET planner_guidance='run /data07/example/env.sh' WHERE node_id='pit';
+         INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
+            lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest)
+         SELECT 'pit',2,CASE WHEN i=2 THEN 'OTHER' ELSE 'LOCAL_STUCK' END,
+            i::text,'','','','','unknown','','' FROM generate_series(1,23) AS sample(i) ORDER BY sample.i;
+         INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
+            lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest)
+         VALUES ('pit',1,'OTHER','older','','','','','unknown','',''),
+                ('fresh',1,'LOCAL_STUCK','older','','','','','unknown','','')",
+    ).execute(pool.pool()).await.unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    let workbench = WorkbenchService::new(repo.clone(), tiers());
+    let planner =
+        RepositoryPlannerTools::new(repo.clone(), "lean").with_workbench(workbench.clone());
+    let session = session();
+    let snapshot = TierSnapshot::prepare(tiers());
+    let mut q = DispatchQuery {
+        model_id: "dispatch-test".into(),
+        ready_only: true,
+        limit: 50,
+        ..Default::default()
+    };
+    let queue = workbench
+        .dispatch_queue(&session.auth, NOW, &q, "lean")
+        .await
+        .unwrap();
+    assert_eq!(queue["queue"][0]["node_id"], "fresh");
+    assert_eq!(queue["queue"][0]["local_stuck_streak"], 0);
+    assert_eq!(queue["queue"][1]["lease_epoch"], 38);
+    assert_eq!(queue["queue"][1]["local_stuck_streak"], 21);
+    let candidates = planner
+        .claim_candidates(&session, &q, NOW, &snapshot)
+        .await
+        .unwrap();
+    assert_eq!(candidates[0].node_id, "fresh");
+    assert_eq!(candidates[1].node_id, "pit");
+    q.max_failures = Some(20);
+    assert_eq!(
+        planner
+            .claim_candidates(&session, &q, NOW, &snapshot)
+            .await
+            .unwrap(),
+        &candidates[..1]
+    );
+    q.max_failures = Some(21);
+    q.max_lease_epoch = Some(37);
+    assert_eq!(
+        planner
+            .claim_candidates(&session, &q, NOW, &snapshot)
+            .await
+            .unwrap(),
+        &candidates[..1]
+    );
+    q.max_lease_epoch = Some(38);
+    q.difficulty = Some("hard".into());
+    assert!(planner
+        .claim_candidates(&session, &q, NOW, &snapshot)
+        .await
+        .unwrap()
+        .is_empty());
+    // Even a stale or manually assembled preview must obey all three filters.
+    let mut request = ClaimNextNodeRequest {
+        candidates: candidates[1..].to_vec(),
+        agent_id: "Tester:1".into(),
+        member_key: "Tester".into(),
+        model_id: q.model_id,
+        lease_ttl_seconds: 1800.,
+        initial_activity_ttl_seconds: 600.,
+        now: NOW,
+        max_failures: Some(20),
+        ..Default::default()
+    };
+    assert!(repo.claim_next_node(&request).await.unwrap().is_none());
+    request.max_failures = Some(21);
+    request.max_lease_epoch = Some(37);
+    assert!(repo.claim_next_node(&request).await.unwrap().is_none());
+    request.max_lease_epoch = Some(38);
+    request.difficulty = Some("chore".into());
+    assert!(repo.claim_next_node(&request).await.unwrap().is_none());
+    request.difficulty = Some("normal".into());
+    let lease = repo.claim_next_node(&request).await.unwrap().unwrap();
+    assert_eq!(lease.node_id, "pit");
+    assert_eq!(lease.lease_epoch, 39);
+    assert!(!lease.planner_guidance.contains("data07"));
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn hidden_guidance_can_be_replaced_but_does_not_override_concurrent_edits() {
+    use pm_data::{PlannerWriteRepository, TaskRepository};
+    use pm_domain::{DomainError, GuidanceBaseline, PlannerActor};
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
+         VALUES ('t','Demo.T','True','[]','lean','owner');
+         INSERT INTO nodes(task_id,node_id,statement,imports,planner_guidance)
+         VALUES ('t','n','True','[]','source /data07/example/env.sh')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    let actor = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("owner".into()),
+    };
+    let read = async || {
+        let detail = repo.node_detail("t", "n").await.unwrap().unwrap();
+        GuidanceBaseline {
+            version: detail.version,
+            planner_guidance: detail.planner_guidance,
+        }
+    };
+    let initial = read().await;
+    assert!(!initial.planner_guidance.contains("data07"));
+    assert!(matches!(
+        repo.set_node_guidance(&actor, "n", "see /home/private/a", None)
+            .await,
+        Err(DomainError::BadRequest(_))
+    ));
+    sqlx::query("UPDATE nodes SET planner_guidance='/home/second/a' WHERE node_id='n'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.set_node_guidance(&actor, "n", "new", Some(&initial))
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+    repo.set_node_guidance(&actor, "n", "use simp", Some(&read().await))
+        .await
+        .unwrap();
+    assert_eq!(read().await.planner_guidance, "use simp");
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn streak_includes_expired_leases_and_counterexamples_without_altering_family_scope() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('t','Demo.T','True','[]','lean');
+         INSERT INTO nodes(task_id,node_id,status,statement,imports,lease_expires_at) VALUES
+            ('t','expired','LEASED','True','[]',100), ('t','fresh','OPEN','True','[]',NULL);
+         INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
+            lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest,count_counterexample)
+         VALUES ('expired',1,'LOCAL_STUCK','a','','','','','expired','','',NULL),
+                ('fresh',1,'LOCAL_STUCK','b','','','','','same','','',NULL),
+                ('fresh',1,'LOCAL_STUCK','c','','','','','same','','',NULL),
+                ('fresh',1,'OTHER','d','','','','','excluded','','','receipt')",
+    ).execute(pool.pool()).await.unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    for preview in [false, true] {
+        let batch = repo
+            .dispatch_read_batch(&["t".into()], NOW, preview, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            batch.cache_families["t"],
+            vec![(String::from("fresh"), String::from("same"))]
+        );
+        let rows = &batch.nodes["t"];
+        assert_eq!(rows[0].node_id, "expired");
+        assert_eq!(rows[0].local_stuck_streak, 1);
+        assert_eq!(rows[1].local_stuck_streak, 0);
+    }
+    // With no effective OPEN candidate, skip the family read. The preview
+    // still needs history for an OPEN node past its session deadline.
+    sqlx::query("UPDATE nodes SET session_deadline_at=100 WHERE node_id='fresh'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE nodes SET lease_expires_at=101 WHERE node_id='expired'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    for preview in [false, true] {
+        let batch = repo
+            .dispatch_read_batch(&["t".into()], NOW, preview, false)
+            .await
+            .unwrap();
+        assert_eq!(batch.nodes["t"][0].status, "LEASED");
+        assert_eq!(batch.nodes["t"][1].status, "EXPIRED");
+        assert!(batch.cache_families.is_empty());
+        assert_eq!(batch.failures.contains_key("t"), preview);
+    }
+    pool.close().await;
+    cleanup.finish().await;
+}

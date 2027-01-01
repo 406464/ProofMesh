@@ -8,6 +8,11 @@ pub(in crate::repo::external_verifier) async fn record_external_verification_run
     result_json: &str,
     now: f64,
 ) -> Result<(), DataError> {
+    // The durable job is the audit trail for ¬P. It must never count as a
+    // successful or failed proof of P in contribution statistics.
+    if job.operation == "verify_refutation" {
+        return Ok(());
+    }
     let val: Value = serde_json::from_str(result_json).unwrap_or(Value::Null);
     let auto_closed_proof = val
         .get("decomposition")

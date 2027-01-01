@@ -130,11 +130,19 @@ pub struct ClusterTotalsRecord {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskListFilter {
+    #[serde(default)]
+    pub include_internal: bool,
+    #[serde(default)]
+    pub include_archived: bool,
     pub managed_member: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskSummaryRecord {
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
+    #[serde(default)]
+    pub catalogue_archived: bool,
     pub task_id: String,
     pub module_name: String,
     pub status: String,
@@ -261,6 +269,12 @@ pub struct DispatchNodeRow {
     pub version: i32,
     pub dispatch_paused: bool,
     pub has_checkpoint: bool,
+    #[serde(default)]
+    pub lease_epoch: i32,
+    #[serde(default)]
+    pub local_stuck_streak: i64,
+    #[serde(default)]
+    pub open_seconds: f64,
     /// Claims only test child presence. Previews carry the ordered IDs below.
     #[serde(default)]
     pub has_unlisted_shared_children: bool,
@@ -351,6 +365,37 @@ pub struct LiveUsage {
     pub notes_count: i64,
 }
 
+/// Same snapshot as the corresponding task rows. Only private readers need
+/// task identifiers for the replan alert.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveTaskRollup {
+    pub status_counts: std::collections::BTreeMap<String, i64>,
+    pub open_nodes: i64,
+    pub leased_nodes: i64,
+    pub needs_replan_nodes: i64,
+    pub paused_count: i64,
+    pub pending_replan_proposals: i64,
+    pub replan_task_ids: Vec<String>,
+}
+
+impl LiveTaskRollup {
+    pub fn from_tasks(tasks: &[TaskSummaryRecord], private: bool) -> Self {
+        let mut summary = Self::default();
+        for t in tasks {
+            *summary.status_counts.entry(t.status.clone()).or_default() += 1;
+            summary.open_nodes += t.open_nodes;
+            summary.leased_nodes += t.leased_nodes;
+            summary.needs_replan_nodes += t.needs_replan_nodes;
+            summary.paused_count += t.paused_count;
+            summary.pending_replan_proposals += t.pending_replan_proposals;
+            if private && t.needs_replan_nodes > 0 {
+                summary.replan_task_ids.push(t.task_id.clone());
+            }
+        }
+        summary
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClusterLiveRaw {
     /// Effective node rows for tasks with a dispatchable frontier, from this snapshot.
@@ -368,6 +413,9 @@ pub struct ClusterLiveRaw {
     pub maintenance: MaintenanceState,
     pub schedule: SchedulePolicyRecord,
     pub tasks: Vec<TaskSummaryRecord>,
+    /// Present instead of individual rows when a compact dashboard omits tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_rollup: Option<LiveTaskRollup>,
     pub totals: ClusterTotalsRecord,
     pub presence: Vec<MemberPresenceRecord>,
     pub active_leases: Vec<ActiveLeaseRecord>,

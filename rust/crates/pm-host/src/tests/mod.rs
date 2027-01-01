@@ -7,7 +7,9 @@ mod live_singleflight;
 mod model_tiers_pg;
 mod multi_merge_pg;
 mod presence_pg;
+mod profiles;
 mod proof_tree_pages;
+mod task_creation_pg;
 mod task_http;
 mod tier_reload_pg;
 mod verifiers_admin_pg;
@@ -128,13 +130,20 @@ fn unwired_config() -> HostConfig {
         max_active_leases_per_planner: None,
         release_after_submit: false,
         planner_can_create_tasks: true,
+        task_admission: Default::default(),
         scoring_mode: Default::default(),
         points_service_url: None,
         points_service_token: None,
         pmev_settlement_token: None,
+        pmev_admission: false,
+        pmev_max_member_large_inflight: pm_domain::DEFAULT_PMEV_MAX_MEMBER_LARGE_INFLIGHT,
+        pmev_max_global_dag_inflight: pm_domain::DEFAULT_PMEV_MAX_GLOBAL_DAG_INFLIGHT,
         external_verifier: None,
         delivery_verifiers: Vec::new(),
+        verifier_stats_pools: Default::default(),
         verifier_quarantine_token: None,
+        verifier_router_terminal_token: None,
+        formal_compute: None,
         multi_merge: None,
     }
 }
@@ -147,7 +156,8 @@ fn prover_auth() -> AuthContext {
         trusted_verifier: false,
         instance_enabled: None,
         agent_id: None,
-        via_pat: false,
+        pat_id: None,
+        task_credential: None,
     }
 }
 

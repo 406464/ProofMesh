@@ -6,6 +6,7 @@
 pub mod account;
 pub mod auth;
 pub mod dispatch;
+pub mod formal_compute;
 pub mod live;
 pub mod mcp;
 pub mod metrics;
@@ -13,6 +14,7 @@ pub mod planner;
 pub mod planning;
 pub mod points;
 pub mod presence;
+pub mod profiles;
 pub mod projects;
 pub mod reward_quotes;
 pub mod verifier;

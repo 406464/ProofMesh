@@ -341,6 +341,15 @@ impl PgPoolHandle {
         self.begin_transaction(&self.pool, None).await
     }
 
+    /// Each statement after a lock wait must see the latest committed
+    /// settings and grants, even when the database default is stricter.
+    pub(crate) async fn begin_read_committed(
+        &self,
+    ) -> Result<Transaction<'_, Postgres>, DataError> {
+        self.begin_transaction(&self.pool, Some("BEGIN ISOLATION LEVEL READ COMMITTED"))
+            .await
+    }
+
     async fn begin_transaction(
         &self,
         pool: &PgPool,

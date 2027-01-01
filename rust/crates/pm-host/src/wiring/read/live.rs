@@ -55,7 +55,15 @@ where
         // Anonymous variants must never share a validator or a cached body.
         let index = live_sections_index(sections);
         let started = std::time::Instant::now();
-        if !auth.authenticated() {
+        let catalogue = match sections {
+            pm_service::live::LiveSections::Dashboard {
+                tasks_summary: true,
+                catalogue,
+                ..
+            } => catalogue,
+            _ => Default::default(),
+        };
+        if !auth.authenticated() && catalogue == Default::default() {
             let registry = Arc::clone(&self.registry);
             let auth_owned = auth.clone();
             let load = async move {
@@ -80,9 +88,11 @@ where
         // Authenticated requests use singleflight coalescing with optional short
         // TTL + bounded SWR, partitioned by sections, active tier digest, and
         // privacy scope (#890).
-        let public_effective = public || auth.verifier_only();
+        let public_effective = public || !auth.authenticated() || auth.verifier_only();
         let tier_snapshot = self.registry.live.tier_snapshot();
-        let scope = if public_effective {
+        let scope = if !auth.authenticated() {
+            PrivateScope::Anonymous
+        } else if public_effective {
             PrivateScope::Public
         } else if auth.is_host_admin() {
             PrivateScope::Admin
@@ -128,6 +138,7 @@ where
                 .await
         };
         let key = LiveCoalesceKey {
+            catalogue,
             sections_index: index as u8,
             tier_digest: tier_snapshot.digest.clone(),
             scope,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::routes::mcp::MAX_MCP_BODY_BYTES;
 use axum::body::{Bytes, HttpBody};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use http_body::Frame;
@@ -6,7 +7,7 @@ use std::io::{Read, Write};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-const LIMIT: usize = 4 * 1024 * 1024;
+const LIMIT: usize = MAX_MCP_BODY_BYTES;
 const PING: &[u8] = br#"{"jsonrpc":"2.0","id":17,"method":"ping"}"#;
 
 fn app() -> Router {
@@ -233,7 +234,7 @@ async fn response_encoding_is_independent_of_request_encoding() {
 
 #[tokio::test]
 async fn verification_jobs_do_not_inherit_the_mcp_codec() {
-    let mut request = post(gzip(PING), "gzip");
+    let mut request = post(gzip(b"not-json"), "gzip");
     *request.uri_mut() = "/api/verification-jobs".parse().unwrap();
     request
         .headers_mut()

@@ -2,7 +2,7 @@ use super::{optional_nonempty_str, optional_str_list};
 use crate::mcp::skeleton::{
     check_child_statement_attributes, check_scoped_fragment, validate_module_names,
 };
-use pm_domain::{clean_planner_text, ChildNodeSpec, DomainError};
+use pm_domain::{checked_guidance, ChildNodeSpec, DomainError};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -115,7 +115,9 @@ pub(in crate::mcp) fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpe
             min_tier,
             preferred_tier,
             hypothesis_changes,
-            planner_guidance: clean_planner_text(raw_guidance),
+            planner_guidance: checked_guidance(raw_guidance).map_err(|_| DomainError::BadRequest(
+                "Use portable references in planner_guidance. For an earlier refinement, query get_verification_job with the original submission key before retrying.".into()
+            ))?,
         });
     }
     Ok(out)
@@ -164,4 +166,19 @@ pub(in crate::mcp) fn parse_refinement_keep_child_id(
         ));
     }
     Ok(Some(keep_child_id.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_child_guidance_rejected_before_decomposition_or_replan() {
+        let spec = serde_json::json!({"child_specs": [
+            {"node_id":"child","statement":"True","planner_guidance":"run /data07/local/env.sh"}
+        ]});
+        let error = parse_child_specs(&spec).unwrap_err().to_string();
+        assert!(error.contains("portable references"));
+        assert!(!error.contains("data07"));
+    }
 }

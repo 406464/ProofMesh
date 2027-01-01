@@ -21,6 +21,7 @@ const MAX_BYTES: usize = 180 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 struct Approval {
     task_id: String,
+    project_id: Option<String>,
     merge_version: i32,
     manifest_sha256: String,
     dag_sha256: String,
@@ -43,7 +44,10 @@ struct ApprovedModule {
 struct Module {
     module_name: String,
     approval_kind: String,
+    // Client #142 reads path. Discussion #6 names the archive path rel_path.
     path: String,
+    rel_path: String,
+    shard_asset: String,
     size_bytes: u64,
     source_sha256: String,
     olean_sha256: String,
@@ -110,14 +114,17 @@ fn approved_inputs(
     let dag_bytes = read(root, "dag.json")?;
     let lake = read(root, "lake-manifest.json")?;
     let tc = read(root, "lean-toolchain")?;
-    if approval.task_id.trim().is_empty()
-        || approval.task_id.len() > 512
-        || approval.task_id.chars().any(char::is_control)
+    let invalid_id =
+        |id: &str| id.trim().is_empty() || id.len() > 512 || id.chars().any(char::is_control);
+    if invalid_id(&approval.task_id)
+        || approval.project_id.as_deref().is_some_and(invalid_id)
         || approval.merge_version < 0
         || sha256_hex(&dag_bytes) != approval.dag_sha256
         || sha256_hex(&lake) != approval.lake_manifest_sha256
         || !serde_json::from_slice::<serde_json::Value>(&lake).is_ok_and(|v| v.is_object())
-        || approval.lean_toolchain.is_empty()
+        || !regex::Regex::new(r"^leanprover/lean4:v[0-9][0-9A-Za-z.+-]{0,90}$")
+            .unwrap()
+            .is_match(&approval.lean_toolchain)
         || std::str::from_utf8(&tc).map(str::trim) != Ok(approval.lean_toolchain.as_str())
     {
         return Err("approval does not match DAG or Lake baseline".into());
@@ -140,6 +147,7 @@ pub(super) fn run(flags: &Flags) -> Result<(), String> {
                 | "--slice"
                 | "--module-prefix"
                 | "--modules"
+                | "--allowlist-file"
                 | "--min-fanout"
                 | "--max-depth"
                 | "--cache-dir"
@@ -336,6 +344,8 @@ pub(super) fn run(flags: &Flags) -> Result<(), String> {
             module_name: name.clone(),
             approval_kind: proof.kind.clone(),
             path: m.olean_rel_path.clone(),
+            rel_path: m.olean_rel_path.clone(),
+            shard_asset: String::new(),
             size_bytes: bytes.len() as u64,
             source_sha256: proof.source_sha256.clone(),
             olean_sha256: hash,
@@ -350,11 +360,12 @@ pub(super) fn run(flags: &Flags) -> Result<(), String> {
     }
     modules.sort_by(|a, b| a.path.cmp(&b.path));
     fs::create_dir(&dest).map_err(|e| e.to_string())?;
-    let shards = pack::write(&build, &dest, &modules, cap)?;
+    let shards = pack::write(&build, &dest, &mut modules, cap)?;
     let result = serde_json::json!({
         "schema_version": 1,
         "artifact_layout": "single-olean-v1",
         "task_id": dag.task_id,
+        "project_id": approval.project_id,
         "merge_version": dag.merge_version,
         "manifest_sha256": approval.manifest_sha256,
         "approval_sha256": req_flag(flags,"--approval-sha256")?,

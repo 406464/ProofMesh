@@ -112,6 +112,7 @@ impl DispatchQuery {
             task_ids: None,
             exclude_task_ids: Vec::new(),
             preferred_task_id: None,
+            ..Self::default()
         })
     }
 }

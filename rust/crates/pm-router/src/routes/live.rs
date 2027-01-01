@@ -56,7 +56,21 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
     } else {
         let omit = query_value(&pairs, "omit").unwrap_or_default();
         let includes = |section| !omit.split(',').any(|s| s == section);
+        let filters = pairs
+            .iter()
+            .filter(|(key, _)| {
+                matches!(
+                    key.as_str(),
+                    "topic" | "include_internal" | "include_archived"
+                )
+            })
+            .map(|(key, value)| (key.as_str(), value.as_str()));
+        let catalogue = match pm_domain::TaskQuery::parse(filters) {
+            Ok(query) => query.scope,
+            Err(error) => return ApiError::from(error).into_response(),
+        };
         pm_service::live::LiveSections::Dashboard {
+            catalogue,
             tasks_summary: includes("tasks_summary"),
             leaderboards: includes("leaderboards"),
         }
@@ -234,6 +248,31 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
     {
         return response;
     }
+    let board = load_leaderboard(&state, now, historical_only, member_filter).await;
+    match board {
+        Ok(mut payload) => {
+            state.service().redact_value(&mut payload);
+            if let Some(profiles) = state.profiles() {
+                profiles.mark_public(&mut payload).await;
+            }
+            state.traffic.apply(
+                request.method(),
+                &auth,
+                Query::BOARD,
+                super::validated_json_response(&payload, request.headers()),
+            )
+        }
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
+/// Share the season choice and native fallback with the profile rank.
+pub(super) async fn load_leaderboard(
+    state: &AppState,
+    now: f64,
+    historical_only: bool,
+    member_filter: Option<&str>,
+) -> Result<serde_json::Value, pm_domain::DomainError> {
     let points_fut = async {
         if historical_only || member_filter.is_some() {
             None
@@ -248,7 +287,7 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
         .service()
         .leaderboard(now, state.online_window_seconds());
     let (points_board, native_board) = tokio::join!(points_fut, native_fut);
-    let board = match (points_board, native_board, member_filter) {
+    match (points_board, native_board, member_filter) {
         (_, Ok(native), Some(target)) => Ok(pm_service::points::extract_historical_member(
             &native, target,
         )),
@@ -258,18 +297,6 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
         (Some(points), Err(_), None) => Ok(points),
         (None, native, None) => native,
         (_, Err(error), Some(_)) => Err(error),
-    };
-    match board {
-        Ok(mut payload) => {
-            state.service().redact_value(&mut payload);
-            state.traffic.apply(
-                request.method(),
-                &auth,
-                Query::BOARD,
-                super::validated_json_response(&payload, request.headers()),
-            )
-        }
-        Err(error) => ApiError::from(error).into_response(),
     }
 }
 

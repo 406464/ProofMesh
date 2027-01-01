@@ -26,7 +26,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "invalid guidance (maximum 4096 bytes)".into(),
             ));
         }
-        let cleaned = clean_planner_text(guidance);
+        let cleaned = pm_domain::checked_guidance(guidance)?;
         self.repo
             .set_node_guidance(actor, node_id, &cleaned, expected)
             .await

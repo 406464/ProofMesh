@@ -1,13 +1,14 @@
 //! HTTP client, same-host plan writer, and HMAC-SHA256 receipt verifier for
 //! external unified `ProofMesh-Verifier` (`pm-verifier-server`).
 
+pub(super) mod formal;
 mod http;
 mod metrics;
 mod plans;
 mod receipts;
 mod runner;
 
-pub use receipts::verify_signed_status;
+pub use receipts::{verify_signed_status, verify_signed_status_with_pmev_keys};
 pub use runner::VerifierRunnerPayload;
 
 use async_trait::async_trait;
@@ -15,13 +16,14 @@ use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 #[cfg(test)]
 use plans::{payload_requires_mathlib, same_host_plan_path, write_same_host_lean_plan_sync};
-use pm_domain::DomainError;
+use pm_domain::{
+    DomainError, MAX_PMEV_DAG_JSON_BYTES, MAX_PMEV_LEAN_JSON_BYTES, PMEV_DAG_L2_CAPABILITY,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-#[cfg(test)]
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Component, Path, PathBuf},
     time::Duration,
@@ -31,6 +33,51 @@ const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
 /// Matches `pm-worker::service::plan::MAX_PLAN_BYTES` (2 MiB total JSON plan).
 pub const MAX_SAME_HOST_PLAN_BYTES: usize = 2 * 1024 * 1024;
 const SAME_HOST_PLAN_SIZE_ERROR_PREFIX: &str = "assembled same-host Lean plan is ";
+
+const REJECTED: &str = "external verifier rejected verification request";
+
+// Error bodies are not part of the signed protocol. Never return free text,
+// including messages, source excerpts, paths or unrecognized reason codes.
+pub(in crate::verifier) fn known_rejection(code: &str) -> Option<&str> {
+    matches!(
+        code,
+        "invalid_request"
+            | "invalid_signatures"
+            | "invalid_lean_source"
+            | "payload_too_large"
+            | "scope_mismatch"
+            | "plan_rejected"
+            | "lean_payload_required"
+    )
+    .then_some(code)
+}
+
+/// Only accept the exact public error format from post_enqueue. Other bridge
+/// implementations can return arbitrary BadRequest messages.
+pub(in crate::verifier) fn lean_rejection_code(message: &str) -> Option<&str> {
+    known_rejection(
+        message
+            .strip_prefix(REJECTED)?
+            .strip_prefix(" (")?
+            .strip_suffix(')')?,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Default,
+    ResumablePrimary,
+    Pmev,
+}
+
+// Only emitted locally on a confirmed pre-send failure or a matching
+// negative acknowledgement. Never populated from a remote diagnostic.
+pub(super) const UNSENT_UPSTREAM: &str = "external verifier did not accept the request";
+
+pub(super) fn is_confirmed_unsent(error: &DomainError) -> bool {
+    pm_domain::is_uncommitted_pmev_unavailable(error)
+        || matches!(error, DomainError::ServiceUnavailable(msg) if msg == UNSENT_UPSTREAM)
+}
 
 pub(crate) fn is_same_host_plan_size_rejection(error: &DomainError) -> bool {
     matches!(
@@ -80,6 +127,7 @@ pub struct TrustedVerifierConfig {
     pub submit_token: String,
     pub receipt_key: String,
     pub fallback_receipt_keys: Vec<String>,
+    pub pmev_receipt_keys: Vec<String>,
     pub worker_id: String,
     pub capability: String,
     pub environment_id: String,
@@ -97,6 +145,7 @@ impl fmt::Debug for TrustedVerifierConfig {
                 "fallback_receipt_keys_count",
                 &self.fallback_receipt_keys.len(),
             )
+            .field("pmev_receipt_keys_count", &self.pmev_receipt_keys.len())
             .field("worker_id", &self.worker_id)
             .field("capability", &self.capability)
             .field("environment_id", &self.environment_id)
@@ -161,6 +210,18 @@ pub struct VerifierLeanPayload {
     pub submitter_member_id: Option<String>,
 }
 
+/// Multi-file Mode-M `lean4:dag-l2` verification payload sent to
+/// `POST /v1/enqueue-dag` (`pmev_server::dag_api::Submission`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifierDagPayload {
+    pub request: VerifierRequestEnvelope,
+    pub manifest: String,
+    pub sources: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitter_member_id: Option<String>,
+}
+
 /// Reconciled status of a unified `pm-verifier-server` job after HMAC and
 /// 11-field binding verification (for formal jobs) or unsigned draft
 /// extraction (for `lean4:l1-draft` jobs).
@@ -201,14 +262,46 @@ pub enum ExhaustionReason {
 
 // pm-verifier-server::payload::MAX_LEAN_PAYLOAD_BYTES, including JSON escaping.
 const MAX_LEAN_PAYLOAD_BYTES: usize = 2_621_440;
+/// PMEV grayscale single-file `/v1/enqueue-lean` JSON payload ceiling (`12 MiB`).
+pub const MAX_PMEV_LEAN_PAYLOAD_BYTES: usize = MAX_PMEV_LEAN_JSON_BYTES;
+/// PMEV grayscale multi-file `/v1/enqueue-dag` JSON payload ceiling (`24 MiB`).
+pub const MAX_PMEV_DAG_PAYLOAD_BYTES: usize = MAX_PMEV_DAG_JSON_BYTES;
 
 fn check_lean_body_size(body: &impl Serialize) -> Result<(), DomainError> {
-    let size = serde_json::to_vec(body)
-        .map_err(|err| DomainError::Internal(format!("serialize lean payload: {err}")))?
-        .len();
-    if size > MAX_LEAN_PAYLOAD_BYTES {
+    check_json_body_size(body, MAX_LEAN_PAYLOAD_BYTES, "Lean")
+}
+
+pub(crate) fn check_pmev_lean_body_size(body: &impl Serialize) -> Result<(), DomainError> {
+    check_json_body_size(body, MAX_PMEV_LEAN_PAYLOAD_BYTES, "PMEV Lean")
+}
+
+pub(crate) fn check_pmev_dag_body_size(payload: &VerifierDagPayload) -> Result<(), DomainError> {
+    if payload.request.capability != PMEV_DAG_L2_CAPABILITY {
         return Err(DomainError::BadRequest(format!(
-            "encoded Lean payload is {size} bytes, exceeds {MAX_LEAN_PAYLOAD_BYTES} bytes"
+            "DAG enqueue requires capability {PMEV_DAG_L2_CAPABILITY:?}, got {:?}",
+            payload.request.capability
+        )));
+    }
+    let digest = hex::encode(Sha256::digest(payload.manifest.as_bytes()));
+    if payload.request.content_sha256 != digest {
+        return Err(DomainError::BadRequest(
+            "DAG request content_sha256 does not match manifest digest".into(),
+        ));
+    }
+    check_json_body_size(payload, MAX_PMEV_DAG_PAYLOAD_BYTES, "PMEV DAG_L2")
+}
+
+fn check_json_body_size(
+    body: &impl Serialize,
+    max_bytes: usize,
+    label: &str,
+) -> Result<(), DomainError> {
+    let size = serde_json::to_vec(body)
+        .map_err(|err| DomainError::Internal(format!("serialize {label} payload: {err}")))?
+        .len();
+    if size > max_bytes {
+        return Err(DomainError::BadRequest(format!(
+            "encoded {label} payload is {size} bytes, exceeds {max_bytes} bytes"
         )));
     }
     Ok(())
@@ -216,6 +309,22 @@ fn check_lean_body_size(body: &impl Serialize) -> Result<(), DomainError> {
 
 #[async_trait]
 pub trait ExternalVerifierApi: Send + Sync {
+    fn router_notifications(&self) -> bool {
+        false
+    }
+
+    async fn record_router_terminal(
+        &self,
+        _request: &VerifierRequestEnvelope,
+        _status: &str,
+        _late: bool,
+        _refunded: bool,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "router notifications disabled".into(),
+        ))
+    }
+
     fn trusted_scope(&self) -> Option<(&str, &str)>;
 
     fn supports_draft(&self) -> bool {
@@ -282,6 +391,38 @@ pub trait ExternalVerifierApi: Send + Sync {
         &self,
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError>;
+
+    /// For deterministic, status-first primary jobs only (approval, merge,
+    /// closure). A router may permit another attempt on the same binding
+    /// after a confirmed zero-byte connect failure.
+    async fn enqueue_resumable_primary_lean(
+        &self,
+        payload: &VerifierLeanPayload,
+    ) -> Result<String, DomainError> {
+        self.enqueue_trusted_lean(payload).await
+    }
+
+    /// Enqueues a PMEV grayscale single-file Lean payload (`<= 12 MiB` JSON) via
+    /// `POST /v1/enqueue-lean` carrying `X-ProofMesh-Verifier-Channel: pmev`.
+    async fn enqueue_pmev_lean(
+        &self,
+        payload: &VerifierLeanPayload,
+    ) -> Result<String, DomainError> {
+        check_pmev_lean_body_size(payload)?;
+        self.enqueue_trusted_lean(payload).await
+    }
+
+    /// Enqueues a PMEV grayscale multi-file Mode-M DAG payload (`<= 24 MiB` JSON)
+    /// via `POST /v1/enqueue-dag` carrying `X-ProofMesh-Verifier-Channel: pmev`.
+    async fn enqueue_trusted_dag(
+        &self,
+        payload: &VerifierDagPayload,
+    ) -> Result<String, DomainError> {
+        let _ = payload;
+        Err(DomainError::ServiceUnavailable(
+            "trusted DAG enqueue is not supported by this verifier client".into(),
+        ))
+    }
 
     async fn enqueue_trusted_runner(
         &self,
@@ -424,6 +565,7 @@ fn lean_enqueue_body(
 pub struct HttpExternalVerifier {
     http: reqwest::Client,
     config: ExternalVerifierConfig,
+    terminal_token: Option<String>,
 }
 
 #[cfg(test)]

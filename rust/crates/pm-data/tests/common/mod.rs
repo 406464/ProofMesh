@@ -23,13 +23,15 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         paused_count: 1,
         pending_replan_proposals: 1,
         recent_activity_at: Some(92.),
+        ..Default::default()
     };
     for member in [None, Some("owner"), Some("co")] {
         assert_eq!(
             repo.task_summaries(
                 100.,
                 &TaskListFilter {
-                    managed_member: member.map(String::from)
+                    managed_member: member.map(String::from),
+                    ..Default::default()
                 }
             )
             .await
@@ -41,7 +43,8 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         .task_summaries(
             100.,
             &TaskListFilter {
-                managed_member: Some("other".into())
+                managed_member: Some("other".into()),
+                ..Default::default()
             }
         )
         .await

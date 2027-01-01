@@ -1,4 +1,5 @@
 use super::*;
+use crate::verifier::client::{known_rejection, lean_rejection_code};
 use crate::verifier::reconciler::{
     caller_identity_can_read_job, job_is_retryable_failure, random_job_id,
 };
@@ -89,6 +90,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     verifier_request_json: request_json.clone(),
                     lease_ttl_seconds: 0.0,
                     now: input.now + started.elapsed().as_secs_f64(),
+                    ..Default::default()
                 })
                 .await
                 .map_err(DataError::into_domain)?;
@@ -171,17 +173,29 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 job_id: Some(job_id),
             });
         }
-        if result["error_code"] == "INVALID_INPUT" {
+        // A fast worker can finish during the initial MCP call. Give the
+        // caller the same sanitized evidence as an authorized status poll.
+        // Rejected is a tool error and cannot apply or approve the proposal.
+        if result["error_code"] == "INVALID_INPUT"
+            || (result["verification_only"] == true
+                && matches!(
+                    result["outcome"].as_str(),
+                    Some("infra_fault" | "exhausted")
+                ))
+        {
             result["job_id"] = json!(job_id);
             return Ok(ReplanGlueVerifyOutcome::Rejected(result));
         }
         if result["error_code"] == "VERIFIER_DISPATCH_REJECTED" {
             let message = format!("verifier rejected the replan request (job_id={job_id})");
-            return Err(if result["reason"] == "request_conflict" {
-                DomainError::Conflict(message)
-            } else {
-                DomainError::BadRequest(message)
-            });
+            if result["reason"] == "request_conflict" {
+                return Err(DomainError::Conflict(message));
+            }
+            let reason = result["reason"].as_str().and_then(known_rejection);
+            return Err(DomainError::BadRequest(match reason {
+                Some(code) => format!("{message} ({code})"),
+                None => message,
+            }));
         }
         if result["execution_class"] != "PROOF_REJECTED" {
             return Err(DomainError::ServiceUnavailable(format!(
@@ -233,6 +247,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             self.import_metrics.record(ImportPath::Replan, profile);
             match self.api.enqueue_trusted_lean(payload).await {
                 Ok(_) => {}
+                Err(err) if reservation.inserted && is_confirmed_unsent(&err) => {
+                    let fault = unsent_replan_fault(&payload.request.request_id);
+                    return self
+                        .complete_mcp_fault(job, &fault.to_string(), now)
+                        .await
+                        .map(Some);
+                }
                 Err(err @ (DomainError::BadRequest(_) | DomainError::Conflict(_))) => {
                     let mut fault = replan_fault(
                         &payload.request.request_id,
@@ -241,8 +262,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         "verifier rejected the replan request",
                         false,
                     );
-                    if matches!(err, DomainError::Conflict(_)) {
-                        fault["reason"] = json!("request_conflict");
+                    let reason = match &err {
+                        DomainError::Conflict(_) => Some("request_conflict"),
+                        DomainError::BadRequest(message) => lean_rejection_code(message),
+                        _ => None,
+                    };
+                    if let Some(reason) = reason {
+                        fault["reason"] = json!(reason);
                     }
                     return self
                         .complete_mcp_fault(job, &fault.to_string(), now)
