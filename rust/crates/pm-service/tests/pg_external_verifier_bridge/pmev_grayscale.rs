@@ -1032,6 +1032,79 @@ async fn pmev_signature_limit_admits_one_marked_proof_or_one_charged_draft() {
 }
 
 #[tokio::test]
+async fn pmev_corrupt_formal_payload_retires_without_accepting_the_proof() {
+    let Some((rig, mut args, _)) = pmev_signature_rig().await else {
+        return;
+    };
+    // Large enough to keep the proof only in zstd, small enough for the pilot.
+    args["proof_body"] = json!(format!("-- {}\nby trivial", "x".repeat(72 * 1024)));
+    let submitted = rig
+        .mcp_service()
+        .enqueue_verification_job_http(&prover_session("Ada", "1"), &args, T0 + 1.)
+        .await
+        .unwrap();
+    let id = submitted["job_id"].as_str().unwrap();
+    let request = rig.repo.get_external_job(id).await.unwrap().unwrap();
+    assert!(request.verifier_request_id.starts_with("pmformal-"));
+    assert!(request.payload_zst.is_some());
+    let payload: Value = serde_json::from_str(&request.payload_json).unwrap();
+    assert_eq!(payload["proof_body_in_zst"], true);
+    sqlx::query("UPDATE external_verification_jobs SET payload_zst = $1 WHERE job_id = $2")
+        .bind(&b"bad-zstd"[..])
+        .bind(id)
+        .execute(rig.pool.pool())
+        .await
+        .unwrap();
+    rig.api.set_completed("passed", true, None);
+
+    // A local fault is neither a signed rejection nor a valid proof. Protect
+    // the original lease and wait for the ordinary proof reconciliation window.
+    for when in [T0 + 10., T0 + 11., T0 + 3605.] {
+        assert!(
+            rig.bridge
+                .poll_mcp_job(id, when)
+                .await
+                .unwrap()
+                .unwrap()
+                .pending
+        );
+    }
+    let done = rig
+        .bridge
+        .poll_mcp_job(id, T0 + 3620.)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!done.pending);
+    let job = rig.repo.get_external_job(id).await.unwrap().unwrap();
+    let result: Value = serde_json::from_str(job.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(result["execution_class"], "CORRUPT_PAYLOAD");
+    assert_eq!(result["retryable"], false);
+    assert_eq!(result["verified"], false);
+    // The business reservation is closed. The deployment drain check must
+    // still include this ID while the original execution awaits late audit.
+    assert!(!job.pending);
+    assert_eq!(rig.repo.pending_proof_job_ids().await.unwrap(), [id]);
+    let audit: bool = sqlx::query_scalar(
+        "SELECT late AND status IS NULL AND next_attempt_at IS NOT NULL
+         FROM external_verifier_followup WHERE job_id = $1",
+    )
+    .bind(id)
+    .fetch_one(rig.pool.pool())
+    .await
+    .unwrap();
+    assert!(audit);
+    let node: (String, Option<String>) =
+        sqlx::query_as("SELECT status, verifying_job_id FROM nodes WHERE node_id = 'n-sig'")
+            .fetch_one(rig.pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(node, ("OPEN".into(), None));
+    assert_eq!(rig.api.pmev_enqueued.lock().unwrap().len(), 1);
+    rig.finish().await;
+}
+
+#[tokio::test]
 async fn pmev_signature_legacy_oversize_reservation_recovers_only_the_frozen_request() {
     let Some((mut rig, args, _)) = pmev_signature_rig().await else {
         return;

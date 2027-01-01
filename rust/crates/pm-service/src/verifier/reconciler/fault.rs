@@ -127,6 +127,17 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
         let result = corrupt_payload_fault(&job, message);
+        if is_formal_pilot(&job) {
+            // A local storage fault cannot supply a signed negative decision.
+            // Keep the lease and late-receipt safeguards of an unresolved proof.
+            let current = self
+                .repo
+                .reconcile_unconfirmed_proof(&job, &result, now)
+                .await
+                .map_err(DataError::into_domain)?
+                .unwrap_or(job);
+            return Ok(current.to_public());
+        }
         self.complete_mcp_fault(job, &result, now).await
     }
 }
