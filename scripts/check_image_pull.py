@@ -29,7 +29,7 @@ import time
 import urllib.error
 import urllib.request
 
-DEFAULT_IMAGE = "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.5.5"
+DEFAULT_IMAGE = "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.5.6"
 MANIFEST_ACCEPT = ", ".join(
     [
         "application/vnd.oci.image.index.v1+json",

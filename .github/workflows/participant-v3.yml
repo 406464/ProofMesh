@@ -53,7 +53,7 @@ jobs:
         with:
           repository: ProofMesh-org/proofmesh-client
           path: stable-client
-          ref: 19b4ddb813d9fea4520eedb189d83a59fc3b8afe
+          ref: 85f34c71281774ce72fc799ae80fc4d512f642e4
           persist-credentials: false
       - name: Check reviewed Client Compose against the participant image
         if: github.event_name != 'push'
