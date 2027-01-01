@@ -113,22 +113,25 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         };
         let outcome = self
             .repo
-            .save_checkpoint(&SaveCheckpointRequest {
-                node_id: node_id.to_string(),
-                agent_id,
-                member_key,
-                lease_epoch,
-                expected_version,
-                checkpoint_code: parsed.checkpoint_code,
-                release,
-                input_tokens,
-                output_tokens,
-                total_tokens,
-                lease_ttl_seconds: Some(lease_ttl_seconds),
-                submission_id,
-                request_digest,
-                now: clock.now(),
-            })
+            .save_checkpoint_scoped(
+                &SaveCheckpointRequest {
+                    node_id: node_id.to_string(),
+                    agent_id,
+                    member_key,
+                    lease_epoch,
+                    expected_version,
+                    checkpoint_code: parsed.checkpoint_code,
+                    release,
+                    input_tokens,
+                    output_tokens,
+                    total_tokens,
+                    lease_ttl_seconds: Some(lease_ttl_seconds),
+                    submission_id,
+                    request_digest,
+                    now: clock.now(),
+                },
+                self.config.planner_lease_scope(session).as_ref(),
+            )
             .await
             .map_err(DataError::into_domain)?;
         let mut reply = json!(outcome);

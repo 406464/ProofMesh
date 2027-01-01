@@ -249,7 +249,7 @@ where
     // Coalesce and short-cache `AdminOverview.live` across concurrent admin polls
     // while fetching `config`, `broadcasts`, `github`, and `maintenance`
     // concurrently on every request.
-    let planner_fut = deps.operator_settings.planner_permission();
+    let planner_fut = deps.operator_settings.planner_controls();
     let live_fut = async {
         let live_started = std::time::Instant::now();
         let (live, live_hit) = deps
@@ -288,7 +288,7 @@ where
             Err(err) => Err(err),
         }
     };
-    let (planner_perm, live, broadcasts, maintenance, github) = tokio::try_join!(
+    let ((planner_perm, hourly_limit), live, broadcasts, maintenance, github) = tokio::try_join!(
         planner_fut,
         live_fut,
         broadcasts_fut,
@@ -307,6 +307,22 @@ where
         "boolean": true,
         "text": false,
         "integer": false,
+        "json": false,
+        "choices": Value::Null,
+        "disabled_choices": [],
+    }, {
+        "key": pm_domain::PLANNER_HOURLY_TASK_LIMIT_DEFAULT,
+        "label": "Planner 默认每小时建题上限",
+        "help": "按最近一小时统计，0 表示禁止建题。成员单独配额优先，Host 与管理员豁免。",
+        "value": hourly_limit.value,
+        "startup": hourly_limit.startup,
+        "overridden": hourly_limit.overridden,
+        "version": hourly_limit.version,
+        "min": 0,
+        "max": pm_domain::MAX_PLANNER_HOURLY_LIMIT,
+        "boolean": false,
+        "text": false,
+        "integer": true,
         "json": false,
         "choices": Value::Null,
         "disabled_choices": [],

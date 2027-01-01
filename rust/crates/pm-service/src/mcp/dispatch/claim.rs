@@ -90,6 +90,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let (model_family, harness, harness_version) = bounds::claim_attribution_fields(args)?;
         let max_active_leases_per_member =
             self.config.active_lease_limit(session, &member_key).await;
+        let mut scope = self.config.planner_lease_scope(session);
+        if let Some(scoped) = &mut scope {
+            scoped.prover_limit = self.config.prover_lease_limit(session, &member_key).await;
+        }
         let req = ClaimNodeRequest {
             node_id: node_id.to_string(),
             agent_id,
@@ -135,7 +139,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             }
             "claim_node" => self
                 .repo
-                .claim_node(&req, &eligible)
+                .claim_node_scoped(&req, &eligible, scope.as_ref())
                 .await
                 .map_err(DataError::into_domain)?,
             _ => return Err(DomainError::BadRequest("unknown lease action".into()).into()),
@@ -183,9 +187,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         };
         let max_active_leases_per_member =
             self.config.active_lease_limit(session, &member_key).await;
-        let lease = self
-            .repo
-            .claim_next_node(&ClaimNextNodeRequest {
+        let lease = {
+            let scope = self.config.planner_lease_scope(session);
+            let request = ClaimNextNodeRequest {
                 task_ids: query.task_ids,
                 exclude_task_ids: query.exclude_task_ids,
                 required_tags: query.required_tags,
@@ -207,8 +211,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                 now,
                 max_active_leases_per_member,
-            })
-            .await;
+            };
+            self.repo
+                .claim_next_node_scoped(&request, scope.as_ref())
+                .await
+        };
         Ok(match lease {
             Ok(Some(lease)) => {
                 let mut reply = json!(lease);
@@ -269,14 +276,17 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         };
         let status = self
             .repo
-            .renew_lease(&RenewLeaseRequest {
-                node_id: node_id.to_string(),
-                agent_id,
-                lease_epoch,
-                lease_ttl_seconds,
-                now: clock.now(),
-                planner_override: is_planner,
-            })
+            .renew_lease_scoped(
+                &RenewLeaseRequest {
+                    node_id: node_id.to_string(),
+                    agent_id,
+                    lease_epoch,
+                    lease_ttl_seconds,
+                    now: clock.now(),
+                    planner_override: is_planner,
+                },
+                self.config.planner_lease_scope(session).as_ref(),
+            )
             .await
             .map_err(DataError::into_domain)?;
         Ok(json!(status))

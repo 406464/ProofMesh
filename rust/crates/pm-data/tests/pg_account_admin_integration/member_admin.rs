@@ -137,11 +137,21 @@ pub(super) async fn check_github_admin_view(pool: &PgPoolHandle, repo: &PgReposi
         keys.sort_unstable();
         assert_eq!(
             keys,
-            ["github_id", "joined_at", "login", "member_id", "roles"]
+            [
+                "github_id",
+                "hourly_task_limit",
+                "joined_at",
+                "login",
+                "member_id",
+                "profile_version",
+                "roles"
+            ]
         );
     }
     let row = members.iter().find(|m| m["github_id"] == 1031).unwrap();
     assert_eq!(row["member_id"], "ViewMember");
+    assert!(row["hourly_task_limit"].is_null());
+    assert_eq!(row["profile_version"], 0);
     assert_eq!(row["roles"], serde_json::json!(["prover"]));
     assert_eq!(row["low_quality_split_count"], 0);
     assert_eq!(view["member_search"], true);

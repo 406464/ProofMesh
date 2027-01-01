@@ -8,6 +8,7 @@ use std::sync::Arc;
 mod admission;
 mod bridge;
 mod repository;
+mod settings;
 
 use bridge::PlannerToolsBridge;
 use repository::InMemoryPlannerRepo;
@@ -347,6 +348,59 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
         assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
     }
     assert_eq!(repo.created_count(), 3);
+}
+
+#[tokio::test]
+async fn manage_task_reports_the_authenticated_planners_quota_without_charging_admin_assignment() {
+    let repo = InMemoryPlannerRepo::default();
+    let exhausted = PlannerQuota {
+        hourly_task_limit: 2,
+        hourly_task_limit_overridden: false,
+        used_in_last_hour: 2,
+        remaining_this_hour: 0,
+        next_reset_in_secs: 1840,
+    };
+    repo.exhausted
+        .lock()
+        .unwrap()
+        .insert("Alice".into(), exhausted);
+    let svc = PlannerWriteService::new(repo.clone()).with_planner_can_create_tasks(true);
+    for (role, member_id) in [("admin", Some("Admin")), ("planner", None)] {
+        let actor = PlannerActor {
+            role: role.into(),
+            member_id: member_id.map(str::to_owned),
+        };
+        svc.create_task(&actor, sample_input(role, Some("Alice")))
+            .await
+            .unwrap();
+    }
+    let backend = Arc::new(PlannerToolsBridge { repo: repo.clone() });
+    let service = McpService::new(
+        repo.clone(),
+        McpConfig::default().with_planner_tools(backend),
+    );
+    let session = session_with(Some("Alice"), Some("planner"), true);
+    let req = json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"manage_task","arguments":{
+            "action":"create", "task_id":"t_quota", "root_node_id":"root_quota",
+            "module_name":"Demo.Quota", "frozen_statement":"theorem goal : True"
+        }}
+    });
+    let McpOutcome::Reply(reply) = service.dispatch(&session, &req, 1_700_000_000.0).await else {
+        panic!("expected MCP reply");
+    };
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let payload = &reply["result"]["structuredContent"];
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), payload);
+    assert_eq!(payload["error"], "PLANNER_TASK_RATE_LIMITED");
+    assert_eq!(payload["limit_per_hour"], 2);
+    assert_eq!(payload["used_in_last_hour"], 2);
+    assert_eq!(payload["retry_after_seconds"], 1840);
+    assert_eq!(payload["feedback_url"], "/account?tab=feedback");
+    assert!(payload["ai_hint"].as_str().unwrap().contains("请勿重试"));
+    assert_eq!(repo.created_count(), 2);
 }
 
 #[tokio::test]

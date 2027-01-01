@@ -14,17 +14,24 @@ use std::time::Instant;
 pub(crate) async fn save_checkpoint(
     repo: &PgRepositories,
     req: &SaveCheckpointRequest,
+    scope: Option<&PlannerLeaseScope>,
 ) -> Result<SaveCheckpointOutcome, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     let first_proof = req.release
         && crate::repo::first_proof_settle::lock_family(&mut tx, &req.node_id, false).await?;
 
+    if let Some(scope) = scope.filter(|_| !req.release) {
+        super::super::scope::lock_direct_planner(&mut tx, scope).await?;
+    }
+
     // Only KEEP_LEASE can extend quota. Take the claim gates before the node
     // lock that serializes receipt replay with the original execution.
-    if !req.release {
-        lock_claim_gates(&mut tx, &req.member_key, &req.agent_id, true).await?;
-    }
+    let instance = if req.release {
+        None
+    } else {
+        lock_claim_gates(&mut tx, &req.member_key, &req.agent_id, true).await?
+    };
     let row = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
                 initial_activity_deadline_at, session_deadline_at, lease_member_key
@@ -65,6 +72,12 @@ pub(crate) async fn save_checkpoint(
         }
     }
 
+    let fallback =
+        super::super::scope::fallback_ttl(&mut tx, &task_id, scope.filter(|_| !req.release))
+            .await?;
+    if !req.release && scope.is_some() && fallback.is_none() {
+        super::super::scope::require_direct_agent(instance)?;
+    }
     let (requested_at, checked_at) = super::extension_times(&mut tx, req.now, started).await?;
     if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
@@ -100,7 +113,7 @@ pub(crate) async fn save_checkpoint(
             .await?;
     } else {
         let policy = current_schedule_policy(&mut tx, checked_at).await?;
-        let ttl = effective_checkpoint_lease_ttl(req.lease_ttl_seconds);
+        let ttl = effective_checkpoint_lease_ttl(fallback.or(req.lease_ttl_seconds));
         let capped_proposed = capped_expiry(&policy, &task_id, requested_at + ttl);
         let initial_deadline_after = if has_draft {
             None

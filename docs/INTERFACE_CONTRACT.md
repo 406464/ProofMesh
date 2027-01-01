@@ -179,8 +179,8 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `claim_node`：传 `node_id` 认领指定节点；省略 `node_id` 自动认领下一可派发节点。
     指定认领前可查看 `list_work(view="open_nodes")` 的 `has_checkpoint`。它与派单队列一样标记是否存有断点，
     包括只有备注的情况。开放列表不带断点正文，实际交接内容以领取回包的 `draft_checkpoint` 为准。
-    - 按成员合计活跃租约，普通成员和实例认领默认上限为 4，每个实例仍限一份。非实例 Planner/Admin 认领默认上限为 16。指定领取、自动领取及强制接管达到上限均返回 `LEASE_LIMIT_REACHED` 冲突，强制接管失败时原租约不变。
-    - 租约释放后，最近持有成员默认需等待 300 秒才能再领同一节点（`PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS=0` 关闭）。同一成员的不同实例共享冷却。其他合格成员可立即领取，原成员仍可领其他节点。新租约覆盖上一任记录。Planner 的指定领取沿用原有覆盖权限。
+    - 按成员合计活跃租约，普通成员和实例认领默认上限为 4，每个实例仍限一份。非实例 Planner/Admin 自动领取及指定领取可管理课题的默认上限为 16。指定领取、自动领取及强制接管达到上限均返回 `LEASE_LIMIT_REACHED` 冲突，强制接管失败时原租约不变。
+    - 租约释放后，最近持有成员默认需等待 300 秒才能再领同一节点（`PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS=0` 关闭）。同一成员的不同实例共享冷却。其他合格成员可立即领取，原成员仍可领其他节点。新租约覆盖上一任记录。具名 Planner 在本人负责、协管或旧版无主任务上可指定接管。对于其他任务，指定领取、续租与保存草稿按普通成员的期限和派发限制执行，强制接管返回权限错误。管理员和未绑定成员的 Host 保留原有权限。
     - 主动释放、失败释放、强制释放从释放时起算，过期租约从 `lease_expires_at` 起算，无需等待后台回收。到期瞬间即可再领。续租、保留租约、重放释放回执均不会启动或延长冷却。成功证明仍返回 `VERIFIED`，原成功回执可照常重放。
     - 远程终审因 `ENV_FAULT`（对外报 `WORKER_ENV_FAULT`）或 `TRANSPORT` 被动退回 `OPEN` 时，原成员可立即申请重领。系统仍结束旧会话，不预留节点、不自动重投。领取成功后须使用新 `lease_epoch`。无效输入（`invalid_input`）、证明被拒（`PROOF_REJECTED`）及资源超限（`RESOURCE_LIMIT`）仍按原规则冷却。
     - 指定领取遇到冷却时沿用 `isError=true` 的冲突回复，文本含 `RECLAIM_COOLDOWN` 和向上取整的剩余秒数。自动派单跳过冷却节点。若没有领到节点且有符合其他条件的冷却候选，仍返回 `node_id=null`、`claimed=false`、`dispatched=false`，`reason` 含 `RECLAIM_COOLDOWN`，另附最早可重试的 `retry_after_seconds` 正整数。该提示不预留节点。普通空派单、调度暂停和成功领取不附此字段。

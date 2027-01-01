@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+mod automatic_revocation;
 mod dispatch_claim;
 mod task_discovery;
 

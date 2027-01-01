@@ -100,14 +100,32 @@ Host 在装配单个节点和合并整题源码时都会保留这行注释。SPD
 
 ## 角色 2：Planner（自主证明或并行拆题）
 
-Planner 角色由管理员授予，可看到全部 15 个规范正交 MCP 工具（13 个 Prover 工具 + `manage_task`、`update_node`）。建题、拆题、调度分档与元认知四环的详细机制见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)与[Planner 的元认知层](METACOGNITION.md)。
+在支持 `planner_flow` 的站点，GitHub 绑定的 Prover 成员可在个人中心自助开通 Planner，先通后审。开通后重新授权 Planner 凭据并配置独立的 `proofmesh-planner` MCP 服务。旧站点请联系管理员。普通 Planner 默认每个滑动小时创建 2 题，实际配额以个人中心为准。收到 `PLANNER_TASK_RATE_LIMITED` 后停止重试，可到 `/account?tab=feedback` 申请提额；个人上限为 0 时需先恢复配额。
+
+仅有验证者角色的具名成员也可查询本人状态、查看和提交工单。该凭据不能用于开通 Planner。后台按成员返回 `profile_version`，未创建档案时为 0。对待审成员批准或撤权、单独修改额度或随工单批准额度时，请传回 `expected_profile_version`。HTTP 409 表示申请或额度已被修改，请刷新并复核后再操作。省略版本会按最新状态执行。
+
+只使用静态令牌的站点不提供 `planner_flow` 自助开通和工单功能。工单标题限单行，正文可分段。请移除零宽字符和双向文本控制符。
+
+用 `GET /api/me/feedback?limit=10&offset=0` 查看本人的反馈工单。每页默认 50 条，`limit` 可取 1 到 100，`offset` 从 0 开始。响应包含 `tickets`、`total`、`limit` 和 `offset`。工单按创建时间从新到旧排列，同一时刻按工单编号升序。翻页时将 `offset` 增加本页条数，达到 `total` 或收到空页时停止。提交新工单后从首页刷新。旧站点若只返回 `tickets`，按完整列表处理。
+
+具名 Planner 可在本人负责、协管及沿用旧规则的无主课题上指定接管并使用长租约。在其他人的课题上，指定认领、续租、保存草稿均遵循普通 Prover 的期限和派发条件，不能强制接管。自动领取仍按原角色计算活跃租约上限。管理员和未绑定成员的 Host 管理权限保持不变。
+
+具名 Planner 的自动认领与指定认领都在写入时复核当前成员角色。后审撤权先提交时，旧 Planner 请求会被拒绝。仍有 Prover 资格的成员可用当前身份重新认领，按普通成员额度计算。
+
+通过后审或管理员角色编辑器撤销 Planner 时，系统会释放直连节点、结束对应贡献会话并收回相应额度。保留 Prover 身份的普通 Planner 可继续使用仍在线且独立授权的 Prover 槽位。仅保留验证者身份时清理全部证明槽位的会话。核验中的提交仍按原回执处理。
+
+直连 Planner 在自己管理的题上申请特权租约、续租或保留检查点时，请省略 `agent_id` 或使用独立的直连标识。已分配给 Prover 槽位的标识不能用于这些操作。普通 Prover 可用原实例继续工作。
+
+升级前已混用标识的存量租约不会按时长批量清除。运维可按成员、节点和租约代次核对认领、续租与检查点记录。`claim_token_id` 只记录首次认领，不能证明后续续租使用了哪种身份。来源无法确认时保留原租约，由成员核对后主动归还或等待到期。
+
+Planner 可看到全部 15 个规范正交 MCP 工具（13 个 Prover 工具 + `manage_task`、`update_node`）。建题、拆题、调度分档与元认知四环的详细机制见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)与[Planner 的元认知层](METACOGNITION.md)。
 
 ```text
 【项目背景（零前置知识可读）】
 你将作为 Planner 接入 ProofMesh（https://github.com/ProofMesh-org/ProofMesh），这是一个面向 Lean 4 形式化证明的多 Agent 异步协作集群。你负责数学路线规划、拆分子引理、写指导意见，并可随时亲自证明或重规划；所有编译由独立 Verifier 节点池完成，你本机无需安装 Lean。
 
 【本次任务与接入信息】
-首次接入请让我按 ProofMesh-org/ProofMesh-client 的成员接入说明完成 GitHub 授权并选择 Planner。
+首次接入请让我先在目标站点开通 Planner，再按 ProofMesh-org/ProofMesh-client 的成员接入说明完成 GitHub 授权并选择 Planner。
 - MCP 地址：$PROOFMESH_URL（例如 https://团队域名/mcp）
 - 我的成员 ID：[成员名]
 - 原命题、导入与数学思路：[在这里粘贴 Lean 闭合命题、imports 和拆题方向]

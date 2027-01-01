@@ -123,6 +123,7 @@ pub(super) async fn member_internal_credits(
 
 pub(super) async fn manage_github(
     repo: &PgRepositories,
+    actor: &str,
     action: GitHubManagement,
     now: f64,
 ) -> Result<serde_json::Value, DataError> {
@@ -134,8 +135,9 @@ pub(super) async fn manage_github(
             // Count admins across the entire team, independent of this page.
             let page = sqlx::query_scalar(
                 "WITH matches AS (
-                     SELECT github_id, login, member_id, roles, joined_at
-                     FROM github_members
+                     SELECT github_id, login, member_id, roles, joined_at, hourly_task_limit,
+                        coalesce(profile_version,0) AS profile_version
+                     FROM github_members LEFT JOIN member_planner_profiles USING(member_id)
                      WHERE ($3::bigint IS NULL OR github_id = $3)
                        AND ($1 = '' OR strpos(lower(member_id), lower($1)) > 0
                            OR strpos('@' || lower(login), lower($1)) > 0
@@ -236,6 +238,15 @@ pub(super) async fn manage_github(
                 .bind(uid)
                 .execute(&mut *tx)
                 .await?;
+            crate::repo::planner_flow::sync_github_roles(
+                &mut tx,
+                &member,
+                actor,
+                &current_roles,
+                roles.as_deref().unwrap_or_default(),
+                now,
+            )
+            .await?;
             // Invalidate sessions strictly AFTER CAS and last-admin validation so
             // a 409 Conflict never revokes an active session (`SEAM-02`).
             if removed {
@@ -245,6 +256,7 @@ pub(super) async fn manage_github(
                     .await?;
             }
             lock_member_pat(&mut tx, &member).await?;
+            let mut planner_demotion = None;
             if removed {
                 sqlx::query(
                     "WITH locked AS MATERIALIZED (
@@ -282,67 +294,34 @@ pub(super) async fn manage_github(
                         to_revoke.push(token_id);
                     }
                 }
-                if !to_revoke.is_empty() {
-                    sqlx::query(
-                        "UPDATE member_tokens SET revoked_at = COALESCE(revoked_at, $1)
-                         WHERE token_id = ANY($2) AND revoked_at IS NULL",
-                    )
-                    .bind(now)
-                    .bind(&to_revoke)
-                    .execute(&mut *tx)
-                    .await?;
+                let revoked: Vec<String> = sqlx::query_scalar(
+                    "UPDATE member_tokens SET revoked_at = COALESCE(revoked_at, $1)
+                     WHERE token_id = ANY($2) AND revoked_at IS NULL RETURNING token_hash",
+                )
+                .bind(now)
+                .bind(&to_revoke)
+                .fetch_all(&mut *tx)
+                .await?;
+                if member_allows_role(&normalize_role_set(&current_roles), "planner")
+                    && !member_allows_role(&allowed_set, "planner")
+                {
+                    // Admin overrides do not use the named Planner slot fence.
+                    // Preserve full instance cleanup on admin demotion.
+                    let keep_prover = !was_admin && member_allows_role(&allowed_set, "prover");
+                    planner_demotion = Some((keep_prover, revoked));
                 }
             }
-            // Canonical lock order: prover_instances (member_id ASC, slot ASC) ->
-            // nodes (node_id ASC) -> contribution_sessions (session_id ASC).
-            let agents: Vec<String> = sqlx::query_scalar(
-                "SELECT agent_id FROM prover_instances
-                 WHERE LOWER(member_id) = LOWER($1)
-                 ORDER BY member_id ASC, slot ASC FOR UPDATE",
-            )
-            .bind(&member)
-            .fetch_all(&mut *tx)
-            .await?;
-            if !agents.is_empty() {
-                sqlx::query(
-                    "UPDATE prover_instances
-                     SET session_hash = NULL, issuer_hash = NULL
-                     WHERE agent_id = ANY($1)",
-                )
-                .bind(&agents)
-                .execute(&mut *tx)
-                .await?;
-            }
-            if removed {
-                let (_, checked_at) = prover_sessions::release_leased_nodes(
+            if let Some((keep_prover, revoked)) = planner_demotion {
+                crate::repo::planner_flow::release_planner_leases(
                     &mut tx,
-                    Some(&member),
-                    &agents,
-                    Some(now),
+                    &member,
+                    keep_prover,
+                    &revoked,
+                    now,
                 )
-                .await?;
-                sqlx::query(
-                    "WITH locked AS MATERIALIZED (
-                         SELECT session_id FROM contribution_sessions s
-                         WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node_id = s.node_id
-                             AND n.lease_epoch = s.lease_epoch AND n.status = 'VERIFYING')
-                         AND outcome = 'ACTIVE' AND (
-                             member_key = $1 OR agent_id = ANY($2)
-                         )
-                         ORDER BY session_id ASC FOR UPDATE
-                     )
-                     UPDATE contribution_sessions
-                     SET outcome = 'RELEASED', ended_at = $3,
-                         active_seconds = GREATEST(0.0, last_activity_at - started_at)
-                     WHERE session_id IN (SELECT session_id FROM locked)",
-                )
-                .bind(&member)
-                .bind(&agents)
-                .bind(checked_at)
-                .execute(&mut *tx)
                 .await?;
             } else {
-                release_agents_nodes_then_sessions(&mut tx, &agents, Some(now)).await?;
+                clear_membership_leases(&mut tx, &member, removed, now).await?;
             }
         }
     }
@@ -358,8 +337,9 @@ pub(super) async fn manage_github(
                              THEN pm_json_extract_jsonb(roles, '$')
                              ELSE '[]'::jsonb
                         END AS roles,
-                        joined_at
-                 FROM github_members ORDER BY github_id LIMIT 1000
+                        joined_at, hourly_task_limit,
+                        coalesce(profile_version,0) AS profile_version
+                 FROM github_members LEFT JOIN member_planner_profiles USING(member_id) ORDER BY github_id LIMIT 1000
              ) m),
              'requests', '[]'::jsonb,
              'audit', '[]'::jsonb,
@@ -370,4 +350,59 @@ pub(super) async fn manage_github(
     .await?;
     tx.commit().await?;
     Ok(view)
+}
+
+async fn clear_membership_leases(
+    db: &mut PgConnection,
+    member: &str,
+    removed: bool,
+    now: f64,
+) -> Result<(), DataError> {
+    // Canonical lock order: prover_instances (member_id ASC, slot ASC) ->
+    // nodes (node_id ASC) -> contribution_sessions (session_id ASC).
+    let agents: Vec<String> = sqlx::query_scalar(
+        "SELECT agent_id FROM prover_instances
+         WHERE LOWER(member_id) = LOWER($1)
+         ORDER BY member_id ASC, slot ASC FOR UPDATE",
+    )
+    .bind(member)
+    .fetch_all(&mut *db)
+    .await?;
+    if !agents.is_empty() {
+        sqlx::query(
+            "UPDATE prover_instances
+             SET session_hash = NULL, issuer_hash = NULL
+             WHERE agent_id = ANY($1)",
+        )
+        .bind(&agents)
+        .execute(&mut *db)
+        .await?;
+    }
+    if removed {
+        let (_, checked_at) =
+            prover_sessions::release_leased_nodes(db, Some(member), &agents, Some(now)).await?;
+        sqlx::query(
+            "WITH locked AS MATERIALIZED (
+                 SELECT session_id FROM contribution_sessions s
+                 WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node_id = s.node_id
+                     AND n.lease_epoch = s.lease_epoch AND n.status = 'VERIFYING')
+                 AND outcome = 'ACTIVE' AND (
+                     member_key = $1 OR agent_id = ANY($2)
+                 )
+                 ORDER BY session_id ASC FOR UPDATE
+             )
+             UPDATE contribution_sessions
+             SET outcome = 'RELEASED', ended_at = $3,
+                 active_seconds = GREATEST(0.0, last_activity_at - started_at)
+             WHERE session_id IN (SELECT session_id FROM locked)",
+        )
+        .bind(member)
+        .bind(&agents)
+        .bind(checked_at)
+        .execute(&mut *db)
+        .await?;
+    } else {
+        release_agents_nodes_then_sessions(db, &agents, Some(now)).await?;
+    }
+    Ok(())
 }

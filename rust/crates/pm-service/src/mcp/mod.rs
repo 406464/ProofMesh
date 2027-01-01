@@ -269,13 +269,29 @@ impl McpConfig {
         if session.auth.planner() && !session.is_instance() {
             Some(self.max_active_leases_per_planner)
         } else {
-            let baseline = self.max_active_leases_per_member?;
-            let bonus = match (&session.points, session.auth.member_id.as_deref()) {
-                (Some(points), Some(id)) if id == member => points.lease_bonus(member).await,
-                _ => 0,
-            };
-            Some(baseline.saturating_add(bonus))
+            self.prover_lease_limit(session, member).await
         }
+    }
+
+    fn planner_lease_scope(&self, session: &McpSession) -> Option<pm_domain::PlannerLeaseScope> {
+        if !session.auth.planner() || session.is_instance() || session.auth.is_host_admin() {
+            return None;
+        }
+        Some(pm_domain::PlannerLeaseScope {
+            member_id: session.auth.member_id.clone()?,
+            prover_ttl: self.default_lease_ttl_seconds,
+            initial_activity_ttl: self.initial_activity_ttl_seconds,
+            prover_limit: self.max_active_leases_per_member,
+        })
+    }
+
+    async fn prover_lease_limit(&self, session: &McpSession, member: &str) -> Option<i64> {
+        let baseline = self.max_active_leases_per_member?;
+        let bonus = match (&session.points, session.auth.member_id.as_deref()) {
+            (Some(points), Some(id)) if id == member => points.lease_bonus(member).await,
+            _ => 0,
+        };
+        Some(baseline.saturating_add(bonus))
     }
 
     pub fn with_import_evidence(mut self, evidence: Arc<dyn ImportEvidence>) -> Self {

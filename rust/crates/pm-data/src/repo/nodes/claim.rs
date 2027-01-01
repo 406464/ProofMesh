@@ -5,6 +5,7 @@ mod handoff;
 mod lease;
 mod next;
 mod notes;
+mod scope;
 mod sql;
 mod targeted;
 #[cfg(test)]

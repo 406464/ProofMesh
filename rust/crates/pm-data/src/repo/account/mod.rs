@@ -23,10 +23,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 pub(crate) use auth::member_removed;
-use prover_sessions::{
-    ensure_prover_slots, fetch_prover_slots, release_agents_nodes_then_sessions,
-    release_prover_agent_tx,
-};
+use prover_sessions::{ensure_prover_slots, fetch_prover_slots, release_prover_agent_tx};
+pub(super) use prover_sessions::{lock_prover_slots, release_agents_nodes_then_sessions};
 
 #[async_trait]
 pub trait SchemaMigrationRepository: Send + Sync {
@@ -108,7 +106,7 @@ pub trait AccountAdminRepository: Send + Sync {
         reserved: &[String],
         open_registration: bool,
         now: f64,
-    ) -> Result<Option<(String, Vec<String>)>, DataError>;
+    ) -> Result<Option<DeviceMemberGrants>, DataError>;
     async fn create_device_tokens(
         &self,
         github_id: i64,
@@ -173,6 +171,14 @@ pub trait AccountAdminRepository: Send + Sync {
         action: GitHubManagement,
         now: f64,
     ) -> Result<serde_json::Value, DataError>;
+    async fn manage_github_as(
+        &self,
+        _actor: &str,
+        action: GitHubManagement,
+        now: f64,
+    ) -> Result<serde_json::Value, DataError> {
+        self.manage_github(action, now).await
+    }
     async fn github_activity(
         &self,
         member: &str,

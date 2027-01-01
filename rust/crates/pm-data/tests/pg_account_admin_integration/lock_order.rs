@@ -35,6 +35,19 @@ async fn assert_nowait_lockable(db: &sqlx::PgPool, queries: &[&str]) {
     probe.rollback().await.unwrap();
 }
 
+async fn assert_member_released(db: &sqlx::PgPool) {
+    let remaining: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM prover_instances WHERE member_id = 'LockTest' AND session_hash IS NOT NULL),
+            (SELECT count(*) FROM nodes WHERE task_id = 'lock-task' AND status = 'LEASED'),
+            (SELECT count(*) FROM contribution_sessions WHERE task_id = 'lock-task' AND outcome = 'ACTIVE')",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(remaining, (0, 0, 0));
+}
+
 pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRepositories) {
     let db = pool.pool();
     sqlx::query(
@@ -119,16 +132,7 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
     holder.commit().await.unwrap();
     task_a.await.unwrap().unwrap();
 
-    let after_remove: (i64, i64, i64) = sqlx::query_as(
-        "SELECT
-            (SELECT count(*) FROM prover_instances WHERE member_id = 'LockTest' AND session_hash IS NOT NULL),
-            (SELECT count(*) FROM nodes WHERE task_id = 'lock-task' AND status = 'LEASED'),
-            (SELECT count(*) FROM contribution_sessions WHERE task_id = 'lock-task' AND outcome = 'ACTIVE')",
-    )
-    .fetch_one(db)
-    .await
-    .unwrap();
-    assert_eq!(after_remove, (0, 0, 0));
+    assert_member_released(db).await;
 
     // Path B (role change): nodes (ascending node_id) must be locked BEFORE contribution_sessions.
     sqlx::query(
@@ -184,6 +188,9 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
         .await
         .unwrap();
     let repo_b = repo.clone();
+    // A Planner demotion preserves live Prover slots. Expire both heartbeats
+    // so this role change must lock and release the two nodes.
+    let demoted_at = 4050.0 + PROVER_HEARTBEAT_TTL_SECS + 1.0;
     let task_b = tokio::task::spawn_local(async move {
         repo_b
             .manage_github(
@@ -192,7 +199,7 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
                     roles: Some(vec!["prover".into()]),
                     expected_roles: None,
                 },
-                4100.0,
+                demoted_at,
             )
             .await
     });
@@ -207,6 +214,7 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
     .await;
     holder_b.commit().await.unwrap();
     task_b.await.unwrap().unwrap();
+    assert_member_released(db).await;
 
     // Path C (prover_revoke -> release_prover_agent_tx): nodes BEFORE contribution_sessions.
     sqlx::query(

@@ -14,6 +14,7 @@ pub use merge::{
 };
 mod nodes;
 mod planner;
+mod planner_flow;
 mod points_outbox;
 mod points_quotes;
 mod projects;
@@ -37,7 +38,8 @@ pub type SkeletonEligibility<'a> = dyn Fn(&SkeletonHoleReceipt) -> bool + Send +
 
 pub(crate) use nodes::first_proof_settle;
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
-pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
+pub use planner::{planner_quota, PlannerWriteRepository, RuntimeSettingsRepository};
+pub use planner_flow::PlannerFlowRepository;
 use pm_domain::*;
 pub use projects::{ProjectRepository, ProjectRunnerPreflight};
 use rows::DecodeRow;
