@@ -23,13 +23,27 @@ pub(super) fn observations(status: &TrustedJobStatus, view: &Value) -> Verificat
         TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. } => {
             (&Value::Null, None, None)
         }
-        TrustedJobStatus::Pending { .. } => return VerificationMetrics::default(),
+        // The first lease can be measured before completion, even when the
+        // verifier has requeued the job. Ignore any stale execution metrics.
+        TrustedJobStatus::Pending { .. } => {
+            return VerificationMetrics {
+                queue_wait_ms: view["metrics"]["queue_wait_ms"].as_u64(),
+                ..Default::default()
+            }
+        }
     };
     let metrics = &view["metrics"];
     let unsigned = |key: &str| receipt[key].as_u64().or_else(|| metrics[key].as_u64());
-    let peak_rss_mb = extract_peak_rss_mb(receipt)
-        .or(draft_peak)
-        .or_else(|| extract_peak_rss_mb(metrics));
+    // Old draft_result rounds to two decimals; metrics retains the original
+    // KiB precision. Rounding can cross the 95% threshold on a timeout.
+    // Formal signed receipts still take precedence over unsigned metrics.
+    let reported = extract_peak_rss_mb(receipt).or(draft_peak);
+    let observed = extract_peak_rss_mb(metrics);
+    let peak_rss_mb = if matches!(status, TrustedJobStatus::DraftCompleted { .. }) {
+        observed.or(reported)
+    } else {
+        reported.or(observed)
+    };
     let memory_limit_mb = [receipt, metrics].into_iter().find_map(|source| {
         source["memory_limit_mb"]
             .as_f64()
@@ -79,6 +93,59 @@ mod tests {
             detail: None,
             worker_id: None,
             peak_rss_mb: None,
+        }
+    }
+
+    #[test]
+    fn draft_timeout_uses_the_unrounded_probe_peak_at_the_95_percent_boundary() {
+        // Verifier #155 sends both a two-decimal legacy draft peak and the
+        // original KiB converted to MiB. Both sides round to 7782.40 MiB.
+        for (kb, expected) in [
+            (7_969_177, None),
+            (7_969_178, Some(MemorySignal::NearLimit)),
+        ] {
+            let exact = f64::from(kb) / 1024.;
+            let view = json!({
+                "draft_result":{"peak_rss_mb":7782.40},
+                "metrics":{"peak_rss_mb":exact,"memory_limit_mb":8192}
+            });
+            let read = observations(&draft("timeout"), &view);
+            assert_eq!(read.memory_signal, expected);
+            assert_eq!(read.peak_rss_mb, Some(exact));
+        }
+        for missing in [Value::Null, json!(0), json!("unavailable")] {
+            let view =
+                json!({"draft_result":{"peak_rss_mb":210.12},"metrics":{"peak_rss_mb":missing}});
+            assert_eq!(
+                observations(&draft("timeout"), &view).peak_rss_mb,
+                Some(210.12)
+            );
+        }
+    }
+
+    #[test]
+    fn pending_retains_only_a_measured_queue_wait() {
+        for state in ["leased", "queued"] {
+            let status = TrustedJobStatus::Pending {
+                state: state.into(),
+            };
+            for (raw, expected) in [
+                (json!(34), Some(34)),
+                (json!(0), Some(0)),
+                (json!(-2), None),
+                (json!("1"), None),
+                (Value::Null, None),
+            ] {
+                let view = json!({"metrics":{"queue_wait_ms":raw, "compile_ms":120, "peak_rss_mb":9.5,
+                    "memory_limit_mb":10,"memory_signal":"OOM_NEAR_LIMIT"}});
+                assert_eq!(
+                    observations(&status, &view),
+                    VerificationMetrics {
+                        queue_wait_ms: expected,
+                        ..Default::default()
+                    }
+                );
+            }
         }
     }
 
@@ -151,8 +218,7 @@ mod tests {
             failure_class: None,
             receipt_json: json!({"compile_ms":40, "peak_rss_kb":1024}),
         };
-        let view =
-            json!({"metrics":{"queue_wait_ms":0,"compile_ms":10, "memory_signal":"MEMORY_LIMIT"}});
+        let view = json!({"metrics":{"queue_wait_ms":0,"compile_ms":10, "peak_rss_mb":128, "memory_signal":"MEMORY_LIMIT"}});
         let observed = observations(&status, &view);
         assert_eq!(observed.queue_wait_ms, Some(0));
         assert_eq!(observed.compile_ms, Some(40));
