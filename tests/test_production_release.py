@@ -734,6 +734,35 @@ def test_retention_report_keeps_separate_rollback_targets_and_newest_three(tmp_p
 
 
 @linux
+def test_retention_report_is_local_only_and_keeps_unmanaged_backups(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["receive.py", "--retention-report"])
+    monkeypatch.delenv("SSH_ORIGINAL_COMMAND", raising=False)
+    active = tmp_path / "releases" / ("a" * 40)
+    active.mkdir(parents=True)
+    (active / "release.json").write_text(json.dumps({"engine": active.name}))
+    for name in ("host", "assets"):
+        (tmp_path / name).symlink_to(active)
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    for stamp in (1, 2, 3, 4):
+        (backups / f"{stamp}-{active.name}.dump").touch()
+    manual = backups / "manual.dump"
+    manual.write_bytes(b"manual backup")
+    (backups / f"0-{active.name}.dump").symlink_to(manual)
+    receive.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["review_backups"] == [f"1-{active.name}.dump"]
+    assert report["reserve_bytes"] == 4 * 1024**3
+    assert len(list(backups.iterdir())) == 6 and manual.read_bytes() == b"manual backup"
+
+    # A forced SSH command cannot opt into the local disk inventory.
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "status")
+    receive.main()
+    assert capsys.readouterr().out.strip() == active.name
+
+
+@linux
 def test_preflight_failure_leaves_no_release_or_switched_links(tmp_path, monkeypatch):
     monkeypatch.setattr(receive, "BASE", tmp_path)
     old = "a" * 40

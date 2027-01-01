@@ -47,11 +47,12 @@ fn json_response(stream: &mut impl BufRead, status: u16) -> Value {
 }
 
 fn check_mcp(stream: &mut BufReader<impl Read + Write>, host: &Host) {
+    // Keep the raw single-connection reader on fixed-length identity JSON.
     let body = r#"{"jsonrpc":"2.0","method":"tools/list","id":890}"#;
     write!(
         stream.get_mut(),
         "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+         Accept-Encoding: identity\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         host.token(MEMBER),
         body.len()
     )
@@ -158,6 +159,27 @@ async fn retired_worker_then_mcp_on_one_caddy_connection() {
         stream.set_write_timeout(Some(TIMEOUT)).unwrap();
         saturate_drains(&host, &stream);
         mixed_requests(stream, &host);
+
+        // When the client omits Accept-Encoding, Caddy can negotiate gzip
+        // upstream and send decoded JSON with chunked framing downstream.
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .no_gzip()
+            .unix_socket(socket)
+            .timeout(TIMEOUT)
+            .build()
+            .unwrap()
+            .post("http://localhost/mcp")
+            .bearer_auth(host.token(MEMBER))
+            .json(&json!({"jsonrpc":"2.0", "id":791, "method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("content-encoding"));
+        let reply: Value = response.json().await.unwrap();
+        assert_eq!(reply["id"], 791);
+        assert!(!reply["result"]["tools"].as_array().unwrap().is_empty());
     })
     .await;
 }

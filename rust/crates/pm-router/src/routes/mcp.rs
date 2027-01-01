@@ -1,6 +1,8 @@
 //! Phase 3 MCP JSON-RPC 2.0 (`POST /mcp`) and verification-job REST routes
 //! (`POST /api/verification-jobs`, `GET /api/verification-jobs/{job_id}`).
 
+mod body;
+
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -299,37 +301,9 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         return err.into_response();
     }
 
-    let (parts, body) = request.into_parts();
-    let bytes = match read_bounded_request_body(
-        &parts.headers,
-        body,
-        MAX_MCP_BODY_BYTES,
-        MAX_GZIP_COMPRESSED_BODY_BYTES,
-    )
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err(BodyReadError::TooLarge) => {
-            let mut resp = ApiError::payload_too_large("request too large").into_response();
-            attach_mcp_headers(&mut resp, Some(tools_hash));
-            return resp;
-        }
-        Err(BodyReadError::UnsupportedEncoding) => {
-            let mut resp = ApiError::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "unsupported content-encoding",
-            )
-            .into_response();
-            attach_mcp_headers(&mut resp, Some(tools_hash));
-            return resp;
-        }
-        Err(BodyReadError::InvalidEncoding) => {
-            return mcp_parse_error_response(Some(tools_hash));
-        }
-    };
-    let message: Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(_) => return mcp_parse_error_response(Some(tools_hash)),
+    let message = match body::read_json(request).await {
+        Ok(message) => message,
+        Err(error) => return error.response(tools_hash),
     };
 
     let rpc_method = message

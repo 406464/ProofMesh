@@ -1,4 +1,5 @@
 mod auth_csrf_ratelimit;
+mod mcp_encoding;
 mod read_http;
 mod route_matrix;
 mod runtime_bootstrap;

@@ -1,7 +1,8 @@
 use super::*;
 use axum::extract::Request;
-use axum::http::{header, HeaderValue, Method, Uri, Version};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
+use tower_http::compression::{CompressionLayer, CompressionLevel};
 
 mod retired_worker;
 
@@ -247,8 +248,12 @@ pub fn build_router(state: AppState) -> Router {
         );
     }
     if routes.contains(&RouteGroup::Mcp) {
+        // Negotiate only successful MCP replies, after charging their full JSON size.
+        let compression = CompressionLayer::new()
+            .quality(CompressionLevel::Fastest)
+            .compress_when(|status, _, _: &HeaderMap, _: &Extensions| status == StatusCode::OK);
         app = app
-            .route("/mcp", any(routes::mcp::mcp_handler))
+            .route("/mcp", any(routes::mcp::mcp_handler).layer(compression))
             .route(
                 "/api/verification-jobs",
                 post_route!(routes::mcp::enqueue_verification_job),
