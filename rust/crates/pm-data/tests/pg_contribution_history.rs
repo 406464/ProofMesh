@@ -334,3 +334,146 @@ async fn check_scan_budget(pool: PgPoolHandle, pin_xmin: bool) {
     assert_eq!(after_delta.usage.proof_tokens, 500_000_300);
     assert_eq!(after_delta.totals.active_seconds_total, 3_000_030.);
 }
+
+#[tokio::test]
+async fn compact_live_and_board_share_counts_and_retain_sibling_templates() {
+    run_case(|pool| async move {
+        setup(&pool).await;
+        sqlx::raw_sql(
+            "UPDATE nodes SET status='DECOMPOSED', glue_proof='by trivial', glue_helpers='glue';
+             INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,contributor,verified_body,verified_helpers)
+             VALUES ('t','a','n','VERIFIED','x 1','[]','Ada','by trivial','a b'),
+                    ('t','b','n','OPEN','x 2','[]',NULL,'old','unused'),
+                    ('t','c','n','PRUNED','pruned','[]','Ada','old','unused')",
+        ).execute(pool.pool()).await.unwrap();
+        let repo = PgRepositories::new(pool.clone());
+        let first = repo.live_projection_compact(100., 10., false, false).await.unwrap();
+        let board = repo.leaderboard_projection_compact(100., 10.).await.unwrap();
+        let nodes = &first.contributions.nodes;
+        assert_eq!(nodes, &board.contributions.nodes);
+        assert_eq!(nodes.iter().map(|n| (n.statement.as_str(), n.proof_lines)).collect::<Vec<_>>(),
+            [("", Some(2)), ("x 1", Some(2)), ("x 2", None), ("", None)]);
+        assert_eq!(repo.leaderboard_projection(100., 10.).await.unwrap().contributions.nodes[0].statement, "True");
+        assert!(nodes.iter().all(|n| n.verified_helpers.is_empty() && n.verified_body.is_none()
+            && n.glue_helpers.is_empty() && n.glue_proof.is_none()));
+        // Another connection changes only whitespace, without a length or version bump.
+        let mut writer = pool.dedicated_connection().await.unwrap();
+        sqlx::query("UPDATE nodes SET verified_helpers=E'a\\nb' WHERE node_id='a'")
+            .execute(&mut writer).await.unwrap();
+        let updated = repo.leaderboard_projection_compact(100., 10.).await.unwrap();
+        assert_eq!(updated.contributions.nodes[1].proof_lines, Some(3));
+        let private = repo.live_projection_compact(100., 10., true, true).await.unwrap();
+        assert_eq!(updated.contributions.nodes, private.contributions.nodes);
+    }).await;
+}
+
+#[tokio::test]
+async fn blocked_live_and_board_reads_leave_pool_capacity_for_other_requests() {
+    use sqlx::Connection;
+    use std::time::Duration;
+
+    run_case(|fixture| async move {
+        setup(&fixture).await;
+        let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+            .fetch_one(fixture.pool())
+            .await
+            .unwrap();
+        for read_max_connections in [None, Some(2)] {
+            let pool = PgPoolHandle::connect_isolated(&PgPoolConfig {
+                max_connections: 2,
+                read_max_connections,
+                ..PgPoolConfig::new(env::var("PROOFMESH_DATABASE_URL").unwrap())
+                    .with_schema(&schema)
+            })
+            .await
+            .unwrap();
+            let repo = PgRepositories::new(pool.clone());
+            let mut writer = fixture.dedicated_connection().await.unwrap();
+            let mut tx = writer.begin().await.unwrap();
+            sqlx::query("LOCK TABLE nodes IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let mut reads = tokio::task::JoinSet::new();
+            for i in 0..8 {
+                let reader = repo.clone();
+                reads.spawn(async move {
+                    if i % 2 == 0 {
+                        reader.leaderboard_projection_compact(100., 10.).await
+                    } else {
+                        reader.live_projection_compact(100., 10., true, true).await
+                    }
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE relation='nodes'::regclass
+                        AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let mut light = pool.begin_read_only().await.unwrap();
+                let count: i64 = sqlx::query_scalar("SELECT count(*) FROM member_presence")
+                    .fetch_one(&mut *light)
+                    .await
+                    .unwrap();
+                assert_eq!(count, 1);
+                light.commit().await.unwrap();
+            })
+            .await
+            .expect("dashboard waiters exhausted the read pool");
+            tx.rollback().await.unwrap();
+            while let Some(result) = reads.join_next().await {
+                assert_eq!(result.unwrap().unwrap().contributions.nodes.len(), 1);
+            }
+            pool.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn omitted_task_rows_match_full_live_counts_and_private_alert_order() {
+    use pm_domain::LiveTaskRollup;
+    run_case(|pool| async move {
+        let repo = PgRepositories::new(pool.clone());
+        let empty = repo.live_projection_compact(100., 10., false, false).await.unwrap();
+        assert_eq!(empty.task_rollup, Some(LiveTaskRollup::default()));
+        sqlx::raw_sql(
+            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,status,dispatch_enabled)
+             VALUES ('z','Z','True','[]','lean','ACTIVE',1),
+                    ('a','A','True','[]','lean','MERGE_FAILED',0),
+                    ('b','B','True','[]','lean','PREFLIGHT_PASSED',1);
+             INSERT INTO nodes(task_id,node_id,status,statement,imports,lease_expires_at,dispatch_paused)
+             VALUES ('z','late','LEASED','True','[]',100,0),
+                    ('z','active','LEASED','True','[]',110,0),
+                    ('z','parent','OPEN','True','[]',NULL,0),
+                    ('z','child','NEEDS_REPLAN','True','[]',NULL,1),
+                    ('a','another','NEEDS_REPLAN','True','[]',NULL,0),
+                    ('b','pruned','PRUNED','True','[]',NULL,1);
+             INSERT INTO node_edges(task_id,parent_id,child_id) VALUES ('z','parent','child');
+             INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,
+                    glue_proof,rationale,target_version,created_at)
+             VALUES ('proposal','z','child','Ada','[]','','example',1,100);",
+        ).execute(pool.pool()).await.unwrap();
+        for private in [false, true] {
+            let full = repo.live_projection_compact(100., 10., private, true).await.unwrap();
+            let compact = repo.live_projection_compact(100., 10., private, false).await.unwrap();
+            assert!(compact.tasks.is_empty() && compact.task_nodes.is_empty() && compact.task_failures.is_empty());
+            assert_eq!(compact.tasks_total(),full.tasks.len());
+            let rollup = compact.task_rollup.unwrap();
+            assert_eq!(rollup, LiveTaskRollup::from_tasks(&full.tasks, private));
+            assert_eq!((rollup.open_nodes,rollup.leased_nodes,rollup.needs_replan_nodes,
+                rollup.paused_count,rollup.pending_replan_proposals), (1,1,2,1,1));
+            if private {
+                assert_eq!(rollup.replan_task_ids, ["a","z"]);
+            } else {
+                assert!(rollup.replan_task_ids.is_empty());
+            }
+        }
+    }).await;
+}
