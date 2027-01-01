@@ -1,13 +1,15 @@
 //! External verifier dispatch and reconciliation bridge for both MCP leaf proof
-//! submissions (`submit_proof` / `verify_draft`) and v4 project deliveries.
+//! submissions (`submit_proof` / `verify_draft` / `verify_refutation`) and v4 project deliveries.
 
 mod admission;
 mod auto_close;
 mod decomposition;
 mod delivery;
+mod diagnostics;
 mod dispatch;
 mod fault;
 mod implicit;
+mod leaf;
 mod merge;
 mod replan;
 mod trusted;
@@ -96,25 +98,8 @@ fn build_diagnostic_fields(
     compiler_checked: bool,
     operation: &str,
     raw_detail: Option<&str>,
-) -> (String, String, Vec<String>, &'static str) {
-    let diagnostic: String = raw_detail
-        .map(str::trim)
-        .unwrap_or("")
-        .chars()
-        .take(4096)
-        .collect();
-    let lean_error_digest: String = diagnostic
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(300)
-        .collect();
-    let errors = if ok || diagnostic.is_empty() {
-        Vec::new()
-    } else {
-        vec![diagnostic.clone()]
-    };
+) -> (diagnostics::Diagnostics, &'static str) {
+    let fields = diagnostics::Diagnostics::from_detail(ok, raw_detail);
     let is_draft = operation == "verify_draft";
     let is_glue = is_decomposition_operation(operation);
     let verifiable_fact = match (compiler_checked, ok, is_draft, is_glue) {
@@ -125,7 +110,7 @@ fn build_diagnostic_fields(
         (true, true, false, true) => "Lean compiled the decomposition glue",
         (true, true, false, false) => "Lean compiled the frozen theorem",
     };
-    (diagnostic, lean_error_digest, errors, verifiable_fact)
+    (fields, verifiable_fact)
 }
 
 fn infra_execution_class(failure_class: Option<&str>) -> &'static str {
@@ -181,7 +166,7 @@ impl<R> ExternalVerifierBridge<R> {
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     /// Protect worker inputs until normal reconciliation retires the job.
     /// A positive status may remove a plan, but GC cannot infer rejection
-    /// from a missing status or from the age of a pending proof.
+    /// from a missing status or from the age of a pending proof or refutation.
     pub async fn sweep_stale_same_host_plans(&self, max_age: Duration) -> usize {
         let ids = match self.repo.pending_proof_job_ids().await {
             Ok(ids) => ids,

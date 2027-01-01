@@ -289,6 +289,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         )
         .map_err(DataError::into_domain)?;
         let ctx = snapshot::ProjectContext {
+            scores: Arc::clone(&self.scores),
             tier_snapshot: self.tier_snapshot(),
             runtime: self.runtime()?,
             secrets: Arc::clone(&self.secrets),
@@ -402,6 +403,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         )
         .map_err(DataError::into_domain)?;
         let ctx = snapshot::ProjectContext {
+            scores: Arc::clone(&self.scores),
             tier_snapshot: self.tier_snapshot(),
             runtime: self.runtime()?,
             secrets: Arc::clone(&self.secrets),

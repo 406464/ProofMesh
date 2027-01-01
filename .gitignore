@@ -29,6 +29,9 @@ secrets/
 # Lean build artifacts
 .lake/
 *.olean
+*.olean.*
+*.ir
+*.ir.*
 *.ilean
 *.trace
 

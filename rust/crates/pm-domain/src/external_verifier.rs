@@ -5,6 +5,7 @@ use crate::PublicVerificationJobRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 /// Frozen statement and imports of a prerequisite node (`depends_on`) required
 /// to assemble a standalone Lean 4 leaf verification file.
@@ -41,6 +42,23 @@ pub struct LeafVerificationContext {
     pub deps: Vec<LeafDependencyStatement>,
 }
 
+impl LeafVerificationContext {
+    /// Resolve inheritance and prerequisites before the service validates the
+    /// module names and applies the import allowlist. An explicit [] wins.
+    pub fn leaf_import_candidates(&self, submitted: Option<&[String]>) -> Vec<String> {
+        let defaults = if self.node_imports.is_empty() {
+            &self.task_imports
+        } else {
+            &self.node_imports
+        };
+        let mut imports = submitted.unwrap_or(defaults).to_vec();
+        for dep in &self.deps {
+            imports.extend(dep.imports.iter().cloned());
+        }
+        imports
+    }
+}
+
 /// Read snapshot of a parent node, its owning task, its `depends_on`
 /// prerequisites, and any referenced `shared_child_ids` needed to assemble
 /// and verify a Lean 4 decomposition glue obligation.
@@ -54,6 +72,76 @@ pub struct DecompositionVerificationContext {
 /// Proposal approvals already have a durable proposal and a separate retry key.
 pub fn is_replan_verification_job(operation: &str) -> bool {
     matches!(operation, "propose_replan" | "replan_node")
+}
+
+/// Non-final leaf checks share one per-lease budget, including fault refunds.
+pub fn charges_verification_attempt(operation: &str) -> bool {
+    matches!(operation, "verify_draft" | "verify_refutation")
+}
+
+/// Persist only the identifiers and digests needed to scope a signed ¬P check.
+/// Ephemeral lease state is not part of a mathematical assertion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefutationScope {
+    pub statement_sha256: String,
+    pub dependency_ids: Vec<String>,
+    pub context_sha256: String,
+}
+
+impl RefutationScope {
+    pub fn from_leaf(leaf: &LeafVerificationContext) -> Result<Self, crate::DomainError> {
+        // A successful proof materializes the effective imports if omitted, or
+        // stores exactly the submitted list (including an explicit Init-only []).
+        // Compare the modules in the assembled file, not their storage location.
+        let committed = (leaf.status == "VERIFIED").then_some(leaf.node_imports.as_slice());
+        let effective: BTreeSet<_> = leaf.leaf_import_candidates(committed).into_iter().collect();
+        let hypotheses: Vec<_> = leaf
+            .deps
+            .iter()
+            .map(|d| (&d.node_id, &d.statement))
+            .collect();
+        let bytes = serde_json::to_vec(&(
+            &leaf.task_id,
+            &leaf.node_id,
+            leaf.node_version,
+            &leaf.backend,
+            &leaf.module_name,
+            &leaf.shared_prelude,
+            &leaf.statement,
+            effective,
+            leaf.task_imports.iter().collect::<BTreeSet<_>>(),
+            leaf.allowed_imports.iter().collect::<BTreeSet<_>>(),
+            hypotheses,
+        ))
+        .map_err(|e| crate::DomainError::Internal(format!("encode refutation context: {e}")))?;
+        Ok(Self {
+            statement_sha256: format!("{:x}", Sha256::digest(leaf.statement.as_bytes())),
+            dependency_ids: leaf.deps.iter().map(|dep| dep.node_id.clone()).collect(),
+            context_sha256: format!("{:x}", Sha256::digest(bytes)),
+        })
+    }
+
+    pub fn assessment(
+        &self,
+        current: Option<&LeafVerificationContext>,
+    ) -> Result<&'static str, crate::DomainError> {
+        let Some(leaf) = current else {
+            return Ok("stale");
+        };
+        Ok(
+            if matches!(leaf.status.as_str(), "PRUNED" | "DECOMPOSED")
+                || self != &Self::from_leaf(leaf)?
+            {
+                "stale"
+            } else if leaf.status == "VERIFIED" {
+                "conflict"
+            } else if !self.dependency_ids.is_empty() {
+                "conditional"
+            } else {
+                "confirmed"
+            },
+        )
+    }
 }
 
 impl DecompositionVerificationContext {
@@ -150,6 +238,9 @@ impl ExternalVerificationJobRecord {
             explicit_submission: self.explicit_submission,
             result_json: self.result_json.clone(),
             exception_type: None,
+            created_at_ms: Some((self.created_at * 1000.) as u64),
+            settled_at_ms: (!self.pending).then_some((self.updated_at * 1000.) as u64),
+            remote_state: None,
         }
     }
 }

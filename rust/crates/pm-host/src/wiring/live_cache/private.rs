@@ -1,14 +1,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use pm_domain::DomainError;
 use pm_router::LiveResponse;
 use pm_service::live::{LiveSnapshot, TierSnapshot};
 
-use super::{encode_shared_live, swr_window_for, Flight, FlightGuard};
+use super::{encode_shared_live, swr_window_for, InFlightCoalescer};
 
 /// Bounded ring of recent `(tier_digest, member_override_keys)` pairs so
 /// authenticated singleflight coalescing can safely distinguish members with
@@ -140,7 +139,7 @@ impl Drop for PrivateSwrResetGuard {
 pub(crate) struct InFlightLiveCoalescer {
     pub(crate) ttl: Duration,
     swr_window: Duration,
-    flights: Mutex<HashMap<LiveCoalesceKey, Weak<Flight<LiveResponse>>>>,
+    flights: InFlightCoalescer<LiveCoalesceKey, LiveResponse>,
     state: Arc<Mutex<PrivateCacheState>>,
 }
 
@@ -158,36 +157,19 @@ impl InFlightLiveCoalescer {
         Self {
             ttl,
             swr_window,
-            flights: Mutex::new(HashMap::new()),
+            flights: InFlightCoalescer::default(),
             state: Arc::new(Mutex::new(PrivateCacheState::default())),
         }
     }
 
     pub(crate) fn invalidate(&self) {
-        self.flights
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.flights.invalidate();
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.generation = state.generation.wrapping_add(1);
         state.cached.clear();
-    }
-
-    fn detach_if_same(&self, key: &LiveCoalesceKey, flight: &Arc<Flight<LiveResponse>>) {
-        let mut flights = self
-            .flights
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if flights
-            .get(key)
-            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(flight)))
-        {
-            flights.remove(key);
-        }
-        flight.detached.store(true, Ordering::Release);
     }
 
     fn insert_cached(
@@ -284,30 +266,8 @@ impl InFlightLiveCoalescer {
             0
         };
 
-        let flight = {
-            let mut flights = self
-                .flights
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = flights.get(&key).and_then(Weak::upgrade) {
-                existing
-            } else {
-                let fresh = Arc::new(Flight::new());
-                flights.insert(key.clone(), Arc::downgrade(&fresh));
-                fresh
-            }
-        };
-        let guard = FlightGuard {
-            flights: &self.flights,
-            key,
-            flight,
-        };
-        let mut hit = true;
-        let result = guard
-            .flight
-            .cell
-            .get_or_init(|| async {
-                hit = false;
+        self.flights
+            .get_or_load(key.clone(), async {
                 let value = match load.await {
                     Ok(snapshot) => encode_shared_live(snapshot).await,
                     Err(err) => Err(err),
@@ -319,25 +279,19 @@ impl InFlightLiveCoalescer {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         if state.generation == generation {
-                            Self::insert_cached(
-                                &mut state,
-                                guard.key.clone(),
-                                response.clone(),
-                                max_age,
-                            );
+                            // A detached loader can still finish for its original
+                            // callers. Never let it repopulate an invalidated cache.
+                            Self::insert_cached(&mut state, key, response.clone(), max_age);
                         }
                     }
                 }
-                self.detach_if_same(&guard.key, &guard.flight);
                 value
             })
             .await
-            .clone();
-        result.map(|snapshot| (snapshot, hit))
     }
 
     #[cfg(test)]
     pub(crate) fn in_flight_len(&self) -> usize {
-        self.flights.lock().expect("live singleflight").len()
+        self.flights.in_flight_len()
     }
 }

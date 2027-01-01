@@ -14,7 +14,36 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-const LEAN_COMPILE_FLAGS: &[&str] = &["-DautoImplicit=false"];
+pub(crate) const LEAN_COMPILE_FLAGS: &[&str] = &["-DautoImplicit=false"];
+
+pub(crate) fn check_manifest_digest(manifest: &MultiFileManifestSummary) -> Result<(), String> {
+    // Re-verify canonical manifest_sha256 over manifest.json contents.
+    let canonical = serde_json::json!({
+        "allowed_imports": &manifest.allowed_imports,
+        "files": &manifest.files,
+        "format_version": manifest.format_version,
+        "frozen_statement_sha256": &manifest.frozen_statement_sha256,
+        "merge_version": manifest.merge_version,
+        "module_name": &manifest.module_name,
+        "node_count": manifest.node_count,
+        "target": &manifest.target,
+        "task_id": &manifest.task_id,
+        "total_source_bytes": manifest.total_source_bytes,
+    });
+    let recomputed = sha256_hex(
+        serde_json::to_string(&canonical)
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
+    );
+    if recomputed != manifest.manifest_sha256 {
+        return Err(format!(
+            "manifest.json self-hash mismatch: expected {}, got {recomputed}",
+            manifest.manifest_sha256
+        ));
+    }
+
+    Ok(())
+}
 
 fn verify_manifest_files_on_disk(
     project_dir: &Path,
@@ -143,30 +172,7 @@ pub fn verify_exported_project(
 
     // Integrity check before compilation.
     verify_manifest_files_on_disk(&project_canon, &manifest)?;
-    // Re-verify canonical manifest_sha256 over manifest.json contents.
-    let canonical = serde_json::json!({
-        "allowed_imports": &manifest.allowed_imports,
-        "files": &manifest.files,
-        "format_version": manifest.format_version,
-        "frozen_statement_sha256": &manifest.frozen_statement_sha256,
-        "merge_version": manifest.merge_version,
-        "module_name": &manifest.module_name,
-        "node_count": manifest.node_count,
-        "target": &manifest.target,
-        "task_id": &manifest.task_id,
-        "total_source_bytes": manifest.total_source_bytes,
-    });
-    let recomputed = sha256_hex(
-        serde_json::to_string(&canonical)
-            .map_err(|e| e.to_string())?
-            .as_bytes(),
-    );
-    if recomputed != manifest.manifest_sha256 {
-        return Err(format!(
-            "manifest.json self-hash mismatch: expected {}, got {recomputed}",
-            manifest.manifest_sha256
-        ));
-    }
+    check_manifest_digest(&manifest)?;
 
     let src_hashes: BTreeMap<String, String> = manifest
         .files

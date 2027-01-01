@@ -42,7 +42,8 @@ pub struct AuthContext {
     pub trusted_verifier: bool,
     pub instance_enabled: Option<bool>,
     pub agent_id: Option<String>,
-    pub via_pat: bool,
+    /// Authenticated PAT row key. Never sourced from MCP arguments.
+    pub pat_id: Option<String>,
     /// Database-bound Planner/Admin identities only. No bearer value.
     pub task_credential: Option<pm_domain::TaskCredential>,
 }

@@ -176,7 +176,8 @@ pub(super) fn classify(tasks: Vec<Task>, options: &Options) -> Result<(Entries, 
         e.height = height;
         let t = &e.before;
         let uncertain = index.uncertain_parents.contains(id) || e.evidence == "root_conflict";
-        if !uncertain && !t.busy && children.iter().all(|c| retired.contains(c)) {
+        let idle_subtree = !uncertain && !t.busy && children.iter().all(|c| retired.contains(c));
+        if idle_subtree {
             e.action = match e.category {
                 "retired" | "smoke" | "low_value" if t.status == "ACTIVE" => "archive",
                 "smoke" | "low_value"
@@ -200,7 +201,10 @@ pub(super) fn classify(tasks: Vec<Task>, options: &Options) -> Result<(Entries, 
             };
         }
         if e.category == "archived" || matches!(e.action, "archive" | "hide") {
-            retired.insert(id.clone());
+            // An existing archive flag says nothing about work below this task.
+            if idle_subtree {
+                retired.insert(id.clone());
+            }
         } else if !uncertain
             && !t.busy
             && safe_parents.contains_key(id)

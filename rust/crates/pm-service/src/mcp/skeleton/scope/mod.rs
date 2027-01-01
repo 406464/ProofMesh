@@ -71,7 +71,8 @@ fn check_fragment_with_mode(
     };
     if code.len() > max_bytes {
         return Err(DomainError::BadRequest(format!(
-            "{name} exceeds maximum size of {max_bytes} bytes"
+            "{name} exceeds maximum size of {max_bytes} bytes (received {} UTF-8 bytes)",
+            code.len()
         )));
     }
     if !allow_empty && code.trim().is_empty() {

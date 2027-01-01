@@ -58,7 +58,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         R: RuntimeSettingsRepository,
     {
         let actor = auth.to_planner_actor()?;
-        if auth.via_pat && auth.task_credential.is_none() {
+        if auth.pat_id.is_some() && auth.task_credential.is_none() {
             return Err(DomainError::Forbidden(
                 "missing task creation authority".into(),
             ));

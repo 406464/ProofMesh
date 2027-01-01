@@ -249,10 +249,12 @@ impl<R: AuthRepository> AuthService<R> {
             if ctx.planner() {
                 // Keep the public token ID for legacy database tokens too.
                 ctx.task_credential = Some(pm_domain::TaskCredential::MemberToken {
-                    token_id: m.token_id,
+                    token_id: m.token_id.clone(),
                 });
             }
-            ctx.via_pat = secret.starts_with(pm_domain::PAT_PREFIX);
+            ctx.pat_id = secret
+                .starts_with(pm_domain::PAT_PREFIX)
+                .then_some(m.token_id);
             return Ok(ctx);
         }
         Err(unauthorized())

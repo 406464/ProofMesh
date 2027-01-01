@@ -1,18 +1,6 @@
 use super::*;
 
-async fn node(
-    db: &mut PgConnection,
-    node_id: &str,
-    lock: bool,
-) -> Result<NodeAttribution, DataError> {
-    let suffix = if lock { " FOR UPDATE" } else { "" };
-    let row = sqlx::query(&format!(
-        "SELECT node_id, task_id, status, difficulty, contributor FROM nodes WHERE node_id = $1{suffix}"
-    ))
-    .bind(node_id)
-    .fetch_optional(db)
-    .await?
-    .ok_or_else(|| DataError::NotFound("node_not_found".into()))?;
+fn decode_node_attribution(row: &sqlx::postgres::PgRow) -> Result<NodeAttribution, DataError> {
     let contributor: Option<String> = row.try_get("contributor")?;
     Ok(NodeAttribution {
         node_id: row.try_get("node_id")?,
@@ -26,34 +14,65 @@ async fn node(
     })
 }
 
+async fn lock_node(db: &mut PgConnection, node_id: &str) -> Result<NodeAttribution, DataError> {
+    let row = sqlx::query(
+        "SELECT node_id, task_id, status, difficulty, contributor
+         FROM nodes WHERE node_id = $1 FOR UPDATE",
+    )
+    .bind(node_id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| DataError::NotFound("node_not_found".into()))?;
+    decode_node_attribution(&row)
+}
+
 pub(super) async fn detail(
     repo: &PgRepositories,
     node_id: &str,
 ) -> Result<AdminNodeDetail, DataError> {
-    // A single REPEATABLE READ snapshot keeps the node and the latest change consistent.
-    let mut tx = repo.pool.begin_read_only().await?;
-    let node = node(&mut tx, node_id, false).await?;
+    // Read both the node and its top-10 contributor changes in one atomic
+    // MVCC statement snapshot on the read pool, avoiding multi-round-trip
+    // transaction start/commit overhead.
+    let pool = repo.pool.read_pool().unwrap_or(repo.pool.pool());
     let rows = sqlx::query(
-        "SELECT id, actor, old_contributor, new_contributor, reason, at
-         FROM node_contributor_changes WHERE node_id = $1 ORDER BY id DESC LIMIT 10",
+        "WITH target_node AS (
+             SELECT node_id, task_id, status, difficulty, contributor
+             FROM nodes
+             WHERE node_id = $1
+         ), recent_changes AS (
+             SELECT id, actor, old_contributor, new_contributor, reason, at
+             FROM node_contributor_changes
+             WHERE node_id = $1
+             ORDER BY id DESC
+             LIMIT 10
+         )
+         SELECT n.node_id, n.task_id, n.status, n.difficulty, n.contributor,
+                c.id AS change_id, c.actor, c.old_contributor, c.new_contributor,
+                c.reason, c.at
+         FROM target_node n
+         LEFT JOIN recent_changes c ON TRUE
+         ORDER BY c.id DESC",
     )
     .bind(node_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(pool)
     .await?;
-    tx.commit().await?;
-    let history = rows
-        .iter()
-        .map(|row| {
-            Ok(ContributorChange {
-                id: row.try_get("id")?,
+    let Some(first) = rows.first() else {
+        return Err(DataError::NotFound("node_not_found".into()));
+    };
+    let node = decode_node_attribution(first)?;
+    let mut history = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if let Some(id) = row.try_get::<Option<i64>, _>("change_id")? {
+            history.push(ContributorChange {
+                id,
                 actor: row.try_get("actor")?,
                 old_contributor: row.try_get("old_contributor")?,
                 new_contributor: row.try_get("new_contributor")?,
                 reason: row.try_get("reason")?,
                 at: row.try_get("at")?,
-            })
-        })
-        .collect::<Result<_, DataError>>()?;
+            });
+        }
+    }
     Ok(AdminNodeDetail { node, history })
 }
 
@@ -64,7 +83,7 @@ pub(super) async fn correct(
     input: ContributorCorrection,
 ) -> Result<ContributorCorrectionResult, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
-    let mut node = node(&mut tx, node_id, true).await?;
+    let mut node = lock_node(&mut tx, node_id).await?;
     // Decomposed ancestors earn a share of productive verified descendants.
     if !matches!(node.status.as_str(), "VERIFIED" | "DECOMPOSED") {
         return Err(DataError::Conflict("node_not_attributable".into()));

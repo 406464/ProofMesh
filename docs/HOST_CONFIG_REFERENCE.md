@@ -113,9 +113,9 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_RELEASE_AFTER_SUBMIT` | `0` | `config.rs` | 设为 1 允许原提交者自愿提前归还已受理正式证明占用的名额和实例槽位。关闭仅禁用入口，不影响锁题与后台结算 |
 | `PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER` | `4` | `config.rs` | 普通成员及实例认领时的成员活跃租约上限（正整数），每个实例仍限一份 |
 | `PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_PLANNER` | `16` | `config.rs` | 非实例 Planner/Admin 认领时的成员活跃租约上限（正整数），含强制接管和保留子节点 |
-| `PROOFMESH_TRAFFIC_MODE` | `observe` | `config/parsing.rs` | 查询限流模式（`off` / `observe` / `enforce`） |
-| `PROOFMESH_TRAFFIC_MEMBER_BPS` | `262144` | `config/parsing.rs` | 单成员每秒字节配额 |
-| `PROOFMESH_TRAFFIC_GLOBAL_BPS` | `4194304` | `config/parsing.rs` | 进程全局每秒字节配额 |
+| `PROOFMESH_TRAFFIC_MODE` | `observe` | `config/parsing.rs` | 查询限流模式（`off` / `observe` / `enforce`）。默认只观察。所有模式只作用于查询，与[提交上限](INTERFACE_CONTRACT.md#lean-提交上限)独立 |
+| `PROOFMESH_TRAFFIC_MEMBER_BPS` | `262144` | `config/parsing.rs` | 单成员查询响应出流量配额（字节/秒），与骨架字节上限独立 |
+| `PROOFMESH_TRAFFIC_GLOBAL_BPS` | `4194304` | `config/parsing.rs` | 进程全局查询响应出流量配额（字节/秒） |
 | `PROOFMESH_TRAFFIC_REQUEST_UNITS_PER_SEC` | `4` | `config/parsing.rs` | 查询单位每秒补充速率 |
 | `PROOFMESH_TRAFFIC_BURST_SECONDS` | `8` | `config/parsing.rs` | 令牌桶突发容忍秒数 |
 | `PROOFMESH_TRAFFIC_DAILY_BYTES` | `0`（关闭） | `config/parsing.rs` | 可选 UTC 每日查询字节上限 |

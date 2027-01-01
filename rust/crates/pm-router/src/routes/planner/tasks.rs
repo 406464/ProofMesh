@@ -23,7 +23,7 @@ use super::{
 };
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds};
-use crate::routes::{github, json_response};
+use crate::routes::{github, json_response, validated_json_response_ignoring_fields};
 use crate::AppState;
 
 const CREATE_TASK_ALLOWED_KEYS: &[&str] = &[
@@ -338,7 +338,7 @@ pub async fn task_credits(
         return ApiError::from(err).into_response();
     }
     match planner.task_credits(&task_id).await {
-        Ok(payload) => json_response(&payload),
+        Ok(payload) => validated_json_response_ignoring_fields(&payload, &[], request.headers()),
         Err(err) => ApiError::from(err).into_response(),
     }
 }

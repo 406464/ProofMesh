@@ -75,6 +75,8 @@ mod single_host_background {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shared");
         std::fs::write(&path, []).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Isolate inode replacement from the invoking account’s umask.
         let active = BackgroundWriters::open(Some(&path)).unwrap();
         let standby = BackgroundWriters::open(Some(&path)).unwrap();
         let (tx, rx) = watch::channel(false);
@@ -83,6 +85,7 @@ mod single_host_background {
         tokio::time::sleep(Duration::from_millis(200)).await;
         std::fs::rename(&path, dir.path().join("old")).unwrap();
         std::fs::write(&path, []).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         drop(active);
         tokio::time::sleep(Duration::from_secs(6)).await;
         tx.send(true).unwrap();

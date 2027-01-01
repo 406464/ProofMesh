@@ -99,31 +99,27 @@ impl<R: TaskRepository> WorkbenchService<R> {
         let filter = scope(auth, query.flags)?;
         let offset = query.offset();
         let limit = i64::from(query.limit);
-        // Web's default "recent" preserves the original catalogue's unique task_id order.
-        let simple = !query.flags.ready_only
-            && query.q.is_empty()
-            && !query.attention
-            && !query.leased
-            && query.flags.scope.topic.is_none()
-            && query.sort == CatalogSort::Recent
-            && !matches!(
-                query.status.as_deref(),
-                Some("NEEDS_REPLAN" | "PENDING_PROPOSALS")
-            );
-        let (items, total) = if simple {
-            let (rows, total) = self
+        // Topic classification uses the domain's desk/module/tag precedence.
+        // Like readiness and computed search tags, it must run before paging.
+        let sql_pushdown =
+            !query.flags.ready_only && query.q.is_empty() && query.flags.scope.topic.is_none();
+        let (items, total, pill_counts) = if sql_pushdown {
+            let (rows, total, counts) = self
                 .repo
-                .task_catalogue_page(now, &filter, query.status.as_deref(), offset, limit)
+                .task_catalogue_filtered_page(now, &filter, &query)
                 .await
                 .map_err(DataError::into_domain)?;
-            (self.entries(rows, false).collect::<Vec<_>>(), total)
+            (self.entries(rows, false).collect::<Vec<_>>(), total, counts)
         } else {
-            // Readiness and tags depend on live import evidence. Never page before evaluating them.
-            let rows = self
+            let (mut rows, mut counts) = self
                 .repo
-                .task_catalogue(now, &filter)
+                .task_catalogue_for_search(now, &filter)
                 .await
                 .map_err(DataError::into_domain)?;
+            if query.flags.scope.topic.is_some() {
+                rows.0.retain(|task| task.listed(query.flags.scope));
+                counts = Some(pm_data::compute_pill_counts(&rows.0));
+            }
             let mut entries: Vec<_> = self
                 .entries(rows, query.flags.ready_only)
                 .filter(|entry| matches(entry, &query))
@@ -137,18 +133,40 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 }
             }
             let total = entries.len() as i64;
-            (
-                entries
-                    .into_iter()
-                    .skip(offset as usize)
-                    .take(limit as usize)
-                    .collect(),
-                total,
-            )
+            let mut page_entries: Vec<_> = entries
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect();
+            let mut page_tasks: Vec<_> = page_entries.iter().map(|e| e.task.clone()).collect();
+            self.repo
+                .populate_recent_activity(&mut page_tasks)
+                .await
+                .map_err(DataError::into_domain)?;
+            for (entry, hydrated) in page_entries.iter_mut().zip(page_tasks) {
+                entry.task.recent_activity_at = hydrated.recent_activity_at;
+            }
+            (page_entries, total, counts)
         };
-        Ok(
-            json!({"items": items, "page": query.page, "limit": query.limit,
-            "total": total, "has_more": offset + limit < total}),
-        )
+        let mut response = json!({
+            "items": items,
+            "page": query.page,
+            "limit": query.limit,
+            "total": total,
+            "has_more": offset + limit < total,
+        });
+        if let Some(c) = pill_counts {
+            response["status_counts"] = json!({
+                "ALL": c.all,
+                "ACTIVE": c.active,
+                "NEEDS_REPLAN": c.needs_replan,
+                "PENDING_PROPOSALS": c.pending_proposals,
+                "MERGED": c.merged,
+                "MERGE_FAILED": c.merge_failed,
+                "ARCHIVED": c.archived,
+            });
+            response["attention_count"] = json!(c.attention);
+        }
+        Ok(response)
     }
 }

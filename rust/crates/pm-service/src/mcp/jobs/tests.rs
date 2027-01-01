@@ -57,6 +57,95 @@ fn decomp_receipt() -> Value {
     })
 }
 
+fn probe_timeout_result() -> Value {
+    json!({
+        "ok": false, "verified": false, "outcome": "infra_fault",
+        "failure_class": "timeout", "execution_class": "TRANSPORT",
+        "compiler_checked": false, "retryable": true,
+        "diagnostic": "probe exceeded its time budget",
+        "errors": ["probe exceeded its time budget"]
+    })
+}
+
+#[test]
+fn probe_timeout_submission_labels_only_a_confirmed_execution_timeout() {
+    for operation in ["submit_proof", "verify_draft"] {
+        let mut value = probe_timeout_result();
+        if operation == "verify_draft" {
+            value["warning_count"] = json!(0);
+            value["errors"] = json!([]);
+            value["diagnostic"] = json!("  probe exceeded its time budget\n");
+        }
+        let job = job_row(operation, false, "pmjob-test", Some(value.clone()));
+        let (status, _, result) = project_submission_status(operation, Some(&job), None);
+        assert_eq!(status, "failed");
+        assert_eq!(result["error_code"], "VERIFIER_EXECUTION_TIMEOUT");
+        assert_eq!(result["legacy_error_code"], "TRANSPORT_TIMEOUT");
+        assert!(result["error"].as_str().unwrap().contains("执行超时"));
+        for key in [
+            "execution_class",
+            "failure_class",
+            "retryable",
+            "diagnostic",
+        ] {
+            assert_eq!(result[key], value[key]);
+        }
+        let receipt = r#"{"verified":true}"#;
+        let (status, _, result) = project_submission_status(operation, Some(&job), Some(receipt));
+        assert_eq!(status, "succeeded");
+        assert_eq!(result, json!({"verified": true}));
+    }
+}
+
+#[test]
+fn probe_timeout_does_not_infer_execution_from_text_or_elapsed_time() {
+    let at_limit = format!("{:<4096}", "probe exceeded its time budget");
+    for (field, other) in [
+        ("ok", Value::Null),
+        ("outcome", json!("failed")),
+        ("failure_class", json!("network")),
+        ("execution_class", json!("ENV_FAULT")),
+        ("compiler_checked", json!(true)),
+        ("compiler_checked", Value::Null),
+        ("verified", json!(true)),
+        ("verified", Value::Null),
+        ("verified", json!("true")),
+        (
+            "verifiable_fact",
+            json!("Lean rejected the generated source"),
+        ),
+        ("diagnostic", Value::Null),
+        ("diagnostic", json!("request timed out")),
+        ("diagnostic", json!("error: probe exceeded its time budget")),
+        ("diagnostic", json!("probe exceeded its time budget\nother")),
+        ("diagnostic", json!(at_limit)),
+        ("errors", json!(["unexpected compiler error"])),
+        ("errors", json!(["probe exceeded its time budget", "other"])),
+        ("warning_count", json!(1)),
+        ("diagnostic_truncated", json!(true)),
+        ("diagnostic_truncated", json!(1)),
+    ] {
+        let mut value = probe_timeout_result();
+        value[field] = other;
+        value["compile_ms"] = json!(180_000);
+        let job = job_row("submit_proof", false, "pmjob-test", Some(value.clone()));
+        let (_, _, result) = project_submission_status("submit_proof", Some(&job), None);
+        assert_eq!(result, value, "unexpected classification for {field}");
+    }
+    let value = probe_timeout_result();
+    for operation in ["submit_refinement", "submit_skeleton", "replan_node"] {
+        let job = job_row(operation, false, "pmjob-test", Some(value.clone()));
+        let (_, _, result) = project_submission_status(operation, Some(&job), None);
+        assert_eq!(result, value);
+    }
+    let mut job = job_row("submit_proof", true, "pmjob-test", Some(value.clone()));
+    let (_, _, result) = project_submission_status("submit_proof", Some(&job), None);
+    assert!(result.is_null());
+    job.pending = false; // A contradictory QUEUED row is not a settled result.
+    let (_, _, result) = project_submission_status("submit_proof", Some(&job), None);
+    assert_eq!(result, value);
+}
+
 #[test]
 fn not_found_and_in_flight_statuses_follow_evidence() {
     let (status, ids, result) = project_submission_status("submit_refinement", None, None);
@@ -270,11 +359,18 @@ fn get_verification_job_schema_and_tool_count_gates() {
         roles: BTreeSet::from(["prover".to_string()]),
         ..Default::default()
     });
+    let submit = tool_schema::definition("submit_proof", &session);
+    assert_eq!(
+        submit["inputSchema"]["properties"]["mode"]["enum"],
+        json!(["final", "draft", "refutation"])
+    );
     let def = tool_schema::definition("get_verification_job", &session);
     let schema = &def["inputSchema"];
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["required"], json!([]), "{schema}");
     let props = schema["properties"].as_object().expect("properties object");
+    assert_eq!(props["include_refutation_source"]["type"], "boolean");
+    assert_eq!(props["include_refutation_source"]["default"], false);
     for key in [
         "job_id",
         "operation",
@@ -297,7 +393,8 @@ fn get_verification_job_schema_and_tool_count_gates() {
             "submit_refinement",
             "submit_skeleton",
             "submit_proof",
-            "verify_draft"
+            "verify_draft",
+            "verify_refutation"
         ])
     );
     assert_eq!(props["lease_epoch"]["type"], "integer");
@@ -316,6 +413,7 @@ fn get_verification_job_schema_and_tool_count_gates() {
         "final",
         "draft",
         "verify_draft",
+        "verify_refutation",
         "refinement",
         "submit_refinement",
         "skeleton",

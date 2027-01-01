@@ -60,6 +60,31 @@ fn graph_is_bottom_up_and_ignores_untrusted_unmarked_tasks() {
 }
 
 #[test]
+fn archived_middle_requires_an_idle_retired_subtree() {
+    for (leaf_archived, middle_busy, expected) in [
+        (false, false, "keep"),
+        (true, true, "keep"),
+        (true, false, "archive"),
+    ] {
+        let mut root = shell("L-1", "Foo");
+        root.pause_reason = Some("catalogue_paused".into());
+        let mut middle = shell("task_middle", "FooH01");
+        middle.parent_task_id = Some(root.task_id.clone());
+        middle.archived = true;
+        middle.busy = middle_busy;
+        let mut leaf = shell("task_leaf", "FooH01Z01");
+        leaf.parent_task_id = Some(middle.task_id.clone());
+        leaf.enabled = !leaf_archived;
+        if leaf_archived {
+            leaf.status = "ARCHIVED".into();
+        }
+        let (entries, _) = classify(vec![root, middle, leaf], &Options::default()).unwrap();
+        assert_eq!(entries["L-1"].action, expected);
+        assert_eq!(entries["task_middle"].action, "keep");
+    }
+}
+
+#[test]
 fn inconsistent_gold_root_or_missing_middle_prevents_backfill() {
     let mut b = shell("task_b", "FooH01Z02");
     b.notes

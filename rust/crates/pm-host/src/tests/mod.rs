@@ -7,6 +7,7 @@ mod live_singleflight;
 mod model_tiers_pg;
 mod multi_merge_pg;
 mod presence_pg;
+mod profiles;
 mod proof_tree_pages;
 mod task_creation_pg;
 mod task_http;
@@ -149,7 +150,7 @@ fn prover_auth() -> AuthContext {
         trusted_verifier: false,
         instance_enabled: None,
         agent_id: None,
-        via_pat: false,
+        pat_id: None,
         task_credential: None,
     }
 }

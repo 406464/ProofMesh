@@ -372,3 +372,30 @@ async fn counterexample_review_requires_same_origin_for_planner_cookies() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(json(&body)["error"], "route_not_taken_over");
 }
+
+#[tokio::test]
+async fn task_credits_emits_etag_and_answers_304_when_matched() {
+    let app = counterexample_app();
+    let path = "/api/tasks/demo/credits";
+    let req1 = request_with_token(path, "named-planner");
+    let (status, headers, body) = call(app.clone(), req1).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = headers
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("task_credits must emit weak ETag")
+        .to_string();
+    assert!(etag.starts_with("W/\""));
+    assert!(!body.is_empty());
+
+    let mut cond = request_with_token(path, "named-planner");
+    cond.headers_mut()
+        .insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+    let (cond_status, cond_headers, cond_body) = call(app, cond).await;
+    assert_eq!(cond_status, StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        cond_headers.get(header::ETAG).and_then(|v| v.to_str().ok()),
+        Some(etag.as_str())
+    );
+    assert!(cond_body.is_empty());
+}

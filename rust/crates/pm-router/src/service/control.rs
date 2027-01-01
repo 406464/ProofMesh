@@ -73,7 +73,7 @@ pub trait PlannerControlService: Send + Sync {
         input: CreateTaskInput,
     ) -> Result<TaskPolicyMetadata, DomainError> {
         let actor = auth.to_planner_actor()?;
-        if auth.task_credential.is_some() || auth.via_pat {
+        if auth.task_credential.is_some() || auth.pat_id.is_some() {
             return Err(DomainError::Forbidden(
                 "task credential recheck unavailable".into(),
             ));

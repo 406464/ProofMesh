@@ -49,7 +49,7 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
     // counts as activity, even when the verifier response is ambiguous.
     let node = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at, lease_member_key,
-                session_deadline_at, max_verify_attempts, verify_attempts_used
+                session_deadline_at, max_verify_attempts, verify_attempts_used, depends_on
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
     .bind(&req.node_id)
@@ -80,6 +80,20 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
     let verify_attempts_used: i32 = node.try_get("verify_attempts_used")?;
 
     let replan = pm_domain::is_replan_verification_job(&req.operation);
+    let refutation = req.operation == "verify_refutation";
+    if refutation {
+        // A missing dependency is omitted by the leaf loader. It must not
+        // silently turn a conditional refutation into unconditional evidence.
+        let payload: serde_json::Value = serde_json::from_str(&req.payload_json)
+            .map_err(|e| DataError::Decode(e.to_string()))?;
+        let ids = super::super::helpers::decode_str_vec(node.try_get("depends_on")?)?;
+        if !req.explicit_submission || payload["scope"]["dependency_ids"] != serde_json::json!(ids)
+        {
+            return Err(DataError::Conflict(
+                "incomplete or changed refutation scope for leased task".into(),
+            ));
+        }
+    }
     let checked_at = lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?;
     if replan {
         if version != req.node_version
@@ -130,7 +144,7 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
     } else if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
         || !lease_expires_at.is_some_and(|exp| exp > checked_at)
-        || (formal
+        || ((formal || refutation)
             && (req.verifier_target != "trusted"
                 || node
                     .try_get::<Option<&str>, _>("lease_member_key")?
@@ -200,7 +214,7 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
             .execute(&mut *tx)
             .await?;
         }
-        if req.operation == "verify_draft" {
+        if pm_domain::charges_verification_attempt(&req.operation) {
             if max_verify_attempts.is_some_and(|max| verify_attempts_used >= max) {
                 return Err(DataError::Conflict(
                     "max_verify_attempts budget exhausted for this lease".into(),

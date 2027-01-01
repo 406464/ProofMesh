@@ -328,7 +328,21 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
                 .saturating_add(points.lease_bonus(member_id).await),
             None => self.lease_limit,
         };
+        let work = activity.then(|| {
+            let alias = |id: &str| sha256_hex(&format!("{member_id}\0{id}"))[..10].to_owned();
+            raw.work
+                .into_iter()
+                .map(|mut item| {
+                    item.task_ref = alias(&item.task_ref);
+                    item.node_ref = alias(&item.node_ref);
+                    item.agent_ref = item.agent_ref.as_deref().map(alias);
+                    item
+                })
+                .collect()
+        });
         Ok(ProverInstancesSnapshot {
+            pat_pings: BTreeMap::new(),
+            work,
             desired_count,
             max_instances: PROVER_MAX_INSTANCES,
             lease_limit,

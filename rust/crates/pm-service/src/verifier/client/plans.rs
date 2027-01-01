@@ -200,7 +200,7 @@ pub(super) async fn remove_same_host_plan(path: PathBuf) -> bool {
 
 /// Scans up to `MAX_SWEEP_ENTRIES` files in `plans_dir`:
 /// - deletes `.tmp-*` staging files older than `min_age`;
-/// - skips pending proof inputs, including files older than 24h;
+/// - skips pending proof and refutation inputs, including files older than 24h;
 /// - deletes other `*.json` files older than `max(24h, min_age)`;
 /// - parses `request: VerifierRequestEnvelope` from `*.json` aged `min_age..24h`
 ///   so the caller can verify status with `pm-verifier-server` before deleting.

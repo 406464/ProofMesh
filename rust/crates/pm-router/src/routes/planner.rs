@@ -1,4 +1,7 @@
-//! Planner control-plane routes:
+//! Planner control-plane routes and JSON decoding shared with proposal review.
+//! Handlers check origin and permissions before reading a body. Each route
+//! chooses its byte limit and validates the fields allowed for that operation.
+//!
 //! - `POST /api/tasks` (`201 Created`)
 //! - `POST /api/tasks/{task_id}/policy` (`200 OK`)
 //! - `POST /api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release,review-count-counterexample}` (`200 OK`)
@@ -25,7 +28,9 @@ use crate::AppState;
 
 const MAX_PLANNER_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-fn require_planner_service(state: &AppState) -> Result<&dyn PlannerControlService, ApiError> {
+pub(super) fn require_planner_service(
+    state: &AppState,
+) -> Result<&dyn PlannerControlService, ApiError> {
     state
         .planner()
         .ok_or_else(|| ApiError::service_unavailable("planner_service_not_wired"))
@@ -45,7 +50,10 @@ fn check_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn reject_unknown_keys(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), ApiError> {
+pub(super) fn reject_unknown_keys(
+    map: &Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), ApiError> {
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(ApiError::bad_request(format!("unexpected argument: {key}")));
@@ -61,7 +69,10 @@ fn required_string(map: &Map<String, Value>, key: &str) -> Result<String, ApiErr
         .ok_or_else(|| ApiError::bad_request(format!("{key} must be a string")))
 }
 
-fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, ApiError> {
+pub(super) fn optional_string(
+    map: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, ApiError> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
@@ -133,8 +144,17 @@ fn task_metadata_json(meta: &TaskPolicyMetadata) -> Value {
 }
 
 async fn read_buffered_object(request: Request) -> Result<Map<String, Value>, ApiError> {
+    read_json_object(request, MAX_PLANNER_BODY_BYTES).await
+}
+
+/// Bound the incoming bytes before parsing. Proposal reviews have a smaller
+/// budget than task writes, which can include a frozen statement and prelude.
+pub(super) async fn read_json_object(
+    request: Request,
+    max_bytes: usize,
+) -> Result<Map<String, Value>, ApiError> {
     check_json_content_type(request.headers())?;
-    let bytes = axum::body::to_bytes(request.into_body(), MAX_PLANNER_BODY_BYTES)
+    let bytes = axum::body::to_bytes(request.into_body(), max_bytes)
         .await
         .map_err(|_| ApiError::payload_too_large("request too large"))?;
     let parsed: Value =

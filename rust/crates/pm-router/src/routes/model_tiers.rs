@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use crate::error::ApiError;
 use crate::extract::now_seconds;
+use crate::routes::health::no_store_etag_response;
 use crate::routes::json_response;
 use crate::AppState;
 
@@ -25,7 +26,10 @@ pub async fn admin_model_tiers(State(state): State<AppState>, request: Request) 
         return error.into_response();
     }
     match super::account::require_settings_service(&state) {
-        Ok(service) => json_response(&service.admin_model_tiers()),
+        Ok(service) => {
+            let payload = service.admin_model_tiers();
+            no_store_etag_response(&payload, request.headers())
+        }
         Err(error) => error.into_response(),
     }
 }

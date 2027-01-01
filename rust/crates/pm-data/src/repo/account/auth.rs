@@ -29,26 +29,46 @@ pub(super) async fn github_activity(
     let predicates = [
         (
             "solved",
-            "status='VERIFIED' AND (contributor=$1 OR starts_with(contributor,$1 || ':'))",
+            "status='VERIFIED' AND left(split_part(contributor, ':', 1), 64) = left(split_part($1, ':', 1), 64) AND (contributor=$1 OR starts_with(contributor,$1 || ':'))",
         ),
         (
             "active",
-            "status='LEASED' AND lease_expires_at>$2 AND (claimed_by=$1 OR starts_with(claimed_by,$1 || ':'))",
+            "status='LEASED' AND left(split_part(claimed_by, ':', 1), 64) = left(split_part($1, ':', 1), 64) AND lease_expires_at>$2 AND (claimed_by=$1 OR starts_with(claimed_by,$1 || ':'))",
         ),
     ];
     for (key, predicate) in predicates {
+        // The Web owner view derives its proof trend from solved_at when
+        // Points details are unavailable. Limit first, keeping the indexed
+        // owner scan and a single statement for the whole sample.
+        let time = if key == "solved" {
+            "(SELECT max(s.ended_at)
+              FROM nodes n JOIN contribution_sessions s USING (node_id,task_id,lease_epoch)
+              WHERE n.node_id=sample.node_id AND s.node_version=n.version
+                AND s.member_key=$1 AND s.outcome='VERIFIED'
+                AND s.ended_at>0 AND s.ended_at<253402300800)"
+        } else {
+            "NULL::double precision"
+        };
         let sql = format!(
-            "SELECT task_id,node_id,count(*) OVER() FROM nodes
-                WHERE {predicate} ORDER BY task_id,node_id LIMIT 20"
+            "SELECT task_id,node_id,total,{time} FROM (
+                SELECT task_id,node_id,count(*) OVER() AS total FROM nodes
+                WHERE {predicate} ORDER BY task_id,node_id LIMIT 20
+             ) sample ORDER BY task_id,node_id"
         );
-        let mut query = sqlx::query_as::<_, (String, String, i64)>(&sql).bind(member);
+        let mut query = sqlx::query_as::<_, (String, String, i64, Option<f64>)>(&sql).bind(member);
         if key == "active" {
             query = query.bind(now);
         }
         let rows = query.fetch_all(&mut *tx).await?;
         let nodes = rows
             .iter()
-            .map(|(task, node, _)| json!({"task_id":task,"node_id":node}))
+            .map(|(task, node, _, at)| {
+                let mut entry = json!({"task_id":task,"node_id":node});
+                if let Some(at) = at {
+                    entry["solved_at"] = json!(at);
+                }
+                entry
+            })
             .collect::<Vec<_>>();
         work[key] = json!({"total":rows.first().map_or(0,|r|r.2),"nodes":nodes});
     }
