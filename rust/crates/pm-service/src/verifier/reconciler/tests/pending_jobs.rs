@@ -1,6 +1,40 @@
 use super::*;
 
 #[tokio::test]
+async fn pmev_draft_waits_for_slow_enqueue_before_probing() {
+    let repo = MemRepo::default();
+    let mut job = sample_pending_job("vj_slow", "verify_draft", "pmjob-slow", "{}", 100.0);
+    job.verifier_channel = "pmev".into();
+    job.verifier_target = "draft".into();
+    job.verifier_request_id = "pending-slow".into();
+    job.verifier_request_json = job
+        .verifier_request_json
+        .replace("lean4:l1", "lean4:l1-draft");
+    repo.0
+        .lock()
+        .unwrap()
+        .jobs
+        .insert(job.job_id.clone(), job.clone());
+    let api = FakeApi::new(true, Err(DomainError::NotFound("still sending".into())));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    assert!(
+        bridge
+            .poll_mcp_job(&job.job_id, 145.)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Exhausted);
+    let done = bridge
+        .poll_mcp_job(&job.job_id, 195.)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!done.pending);
+}
+
+#[tokio::test]
 async fn corrupt_payload_json_completes_as_terminal_non_retryable_fault() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());

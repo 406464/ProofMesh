@@ -82,7 +82,7 @@ fn pmev_proof() -> Value {
     schema["description"] = json!(format!(
         "Single-file proofs and the assembled source including helpers and dependencies must fit in \
          {MAX_PROOF_BYTES} UTF-8 bytes on 'default' or {MAX_PMEV_SINGLE_FILE_BYTES} UTF-8 bytes on 'pmev'. \
-         The verifier may impose a lower limit.  With `modules`, proof_body is optional and counts toward the 16 MiB total, \
+         The verifier may impose a lower limit. With `modules`, proof_body is optional and counts toward the 16 MiB total, \
          with a limit of {MAX_PMEV_MODULE_SOURCE_BYTES} UTF-8 bytes."
     ));
     schema

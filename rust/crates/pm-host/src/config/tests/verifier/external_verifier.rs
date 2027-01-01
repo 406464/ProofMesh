@@ -7,6 +7,14 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
     })
     .unwrap();
     assert!(minimal.external_verifier.is_none());
+    assert!(!minimal.pmev_admission);
+    let enabled = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PROOFMESH_PMEV_ADMISSION" => Some("1".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(enabled.pmev_admission);
 
     // Partial trusted config must fail closed.
     assert!(HostConfig::from_lookup(|key| match key {

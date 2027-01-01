@@ -93,6 +93,9 @@ pub(crate) fn decode_pmev_zst(compressed: &[u8]) -> Result<PmevZstEnvelope, Doma
 
 // Allow the verifier HTTP call (15s timeout) to finish before crash recovery.
 const DISPATCH_TIMEOUT_SECS: f64 = 30.0;
+// Explicit PMEV enqueue may take 50s, followed by a status probe. A draft
+// must not be retired by a racing 404 while the original call is in flight.
+const PMEV_DISPATCH_TIMEOUT_SECS: f64 = 90.0;
 // Bounded inline wait for decomposition glue verification before returning a
 // retryable pending response (`decompose_node` contract). Kept well below
 // `pm-router`'s 30s hard request timeout so slow enqueue + poll never loses
@@ -269,7 +272,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .external_job_clock_now(now)
                 .await
                 .map_err(DataError::into_domain)?;
-            if checked_now - job.created_at <= DISPATCH_TIMEOUT_SECS {
+            let grace = if job.verifier_channel == "pmev" {
+                PMEV_DISPATCH_TIMEOUT_SECS
+            } else {
+                DISPATCH_TIMEOUT_SECS
+            };
+            if checked_now - job.created_at <= grace {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
                 return Ok(job.to_public());
             }
