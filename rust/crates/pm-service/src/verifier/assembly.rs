@@ -34,8 +34,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub use glue::assemble_glue_obligation;
+pub use leaf::assemble_leaf_obligation;
+pub use leaf::assemble_leaf_obligation_for_channel;
 pub(super) use leaf::assemble_refutation_obligation;
-pub use leaf::{assemble_leaf_obligation, assemble_leaf_obligation_for_channel};
 pub use merge::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
 pub use pmev_dag::{package_pmev_dag_modules, PackagedPmevDag};
 pub use v4_glue::assemble_v4_glue_delivery;

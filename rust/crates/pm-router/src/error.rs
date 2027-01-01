@@ -112,7 +112,19 @@ impl From<DomainError> for ApiError {
             pm_domain::ClientErrorKind::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             pm_domain::ClientErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        if projection.redacted_for_client {
+        if !projection.redacted_for_client {
+            for (structured_code, _) in pm_domain::PMEV_STRUCTURED_ERROR_CODES {
+                if let Some(rest) = projection.client_message.strip_prefix(structured_code) {
+                    let detail = pm_domain::clean_pmev_structured_detail(rest);
+                    let err = Self::new(status, structured_code);
+                    return if detail.is_empty() {
+                        err
+                    } else {
+                        err.with_message(detail)
+                    };
+                }
+            }
+        } else {
             // Internal/SQL/credential/path details stay in the structured server
             // log (carrying request_id via the active `pm_req` span) while the
             // client only receives a stable machine-readable code (#807 / #876).
@@ -122,17 +134,6 @@ impl From<DomainError> for ApiError {
                 error = %pm_domain::redact_checkpoint_text(&value.to_string()),
                 "sanitized API error"
             );
-        }
-        for (structured_code, _) in pm_domain::PMEV_STRUCTURED_ERROR_CODES {
-            if let Some(rest) = projection.client_message.strip_prefix(structured_code) {
-                let detail = pm_domain::clean_pmev_structured_detail(rest);
-                let err = Self::new(status, structured_code);
-                return if detail.is_empty() {
-                    err
-                } else {
-                    err.with_message(detail)
-                };
-            }
         }
         Self::new(status, projection.client_message)
     }

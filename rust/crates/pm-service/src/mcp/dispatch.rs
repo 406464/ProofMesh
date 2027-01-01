@@ -239,14 +239,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 // are logged server-side (inside the active `pm_req` span with
                 // request_id) and never returned to MCP callers (#807 / #876).
                 let projection = pm_domain::project_client_error(&err);
-                if projection.redacted_for_client {
-                    tracing::error!(
-                        target: "proofmesh.mcp",
-                        kind = ?projection.kind,
-                        error = %pm_domain::redact_checkpoint_text(&err.to_string()),
-                        "sanitized MCP tool error"
-                    );
-                }
                 if !projection.redacted_for_client {
                     for (code, retryable) in pm_domain::PMEV_STRUCTURED_ERROR_CODES {
                         if let Some(rest) = projection.client_message.strip_prefix(code) {
@@ -263,6 +255,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                             );
                         }
                     }
+                } else {
+                    tracing::error!(
+                        target: "proofmesh.mcp",
+                        kind = ?projection.kind,
+                        error = %pm_domain::redact_checkpoint_text(&err.to_string()),
+                        "sanitized MCP tool error"
+                    );
                 }
                 if let DomainError::Conflict(message) = &err {
                     if message.starts_with("LEASE_LIMIT_REACHED")

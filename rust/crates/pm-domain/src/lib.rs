@@ -156,7 +156,6 @@ pub mod lean_diagnostics;
 mod metrics;
 pub mod multi_merge;
 mod planner;
-pub mod pmev_grayscale;
 pub mod profiles;
 pub mod projects;
 mod proof;
@@ -173,7 +172,6 @@ pub use external_verifier::*;
 pub use metrics::*;
 pub use multi_merge::*;
 pub use planner::*;
-pub use pmev_grayscale::*;
 pub use projects::is_valid_protocol_identifier;
 pub use proof::*;
 pub use queue::*;
@@ -200,6 +198,9 @@ mod record_tests {
         );
     }
 }
+
+pub mod pmev_grayscale;
+pub use pmev_grayscale::*;
 
 mod task_tree;
 pub use task_tree::{TaskTreeQuery, TreePageQuery};
