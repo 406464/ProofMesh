@@ -94,6 +94,51 @@ def test_cluster_gate_retries_only_one_timeout(monkeypatch):
         receive.check_cluster(origin)
 
 
+@linux
+@pytest.mark.parametrize("event,fork,origin,expected", [
+    ("pull_request", "true", "", "fixture"),
+    ("pull_request", "false", "", "reject"),
+    ("push", "true", "", "reject"),
+    ("push", "false", "", "reject"),
+    ("pull_request", "true", "broken", "reject"),
+    ("push", "false", "broken", "reject"),
+    ("pull_request", "true", "https://host.test", "configured"),
+    ("push", "false", "https://host.test", "configured"),
+])
+def test_fork_build_origin_never_becomes_a_release_origin(tmp_path, event, fork, origin, expected):
+    jobs = yaml.load((ROOT / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    step = next(s for s in jobs["plan"]["steps"] if s.get("id") == "origin")
+    output = tmp_path / "outputs"
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], cwd=ROOT, capture_output=True, text=True,
+        env={"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": event, "FORK_PR": fork,
+             "PROOFMESH_PRODUCTION_ORIGIN": origin, "GITHUB_OUTPUT": str(output)},
+    )
+    if expected == "reject":
+        assert result.returncode != 0
+        assert not output.exists()
+        return
+    assert result.returncode == 0, result.stderr
+    values = dict(row.split("=", 1) for row in output.read_text().splitlines())
+    if expected == "fixture":
+        assert values == {"build_origin": FIXTURE_PRODUCTION_ORIGIN}
+    else:
+        assert values == {"build_origin": origin, "production_origin": origin}
+
+
+def test_publish_jobs_only_consume_the_configured_origin():
+    jobs = yaml.load((ROOT / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    step = next(s for s in jobs["plan"]["steps"] if s.get("id") == "origin")
+    assert step["env"]["FORK_PR"] == "${{ github.event.pull_request.head.repo.fork }}"
+    for field in ("production_origin", "build_origin"):
+        assert jobs["plan"]["outputs"][field] == "${{ steps.origin.outputs." + field + " }}"
+    for name in ("web", "client", "publish-verifier", "publish-host", "publish-channels", "publish-release"):
+        field = "build_origin" if name in ("web", "client") else "production_origin"
+        values = [s["env"]["PROOFMESH_PRODUCTION_ORIGIN"] for s in jobs[name]["steps"]
+                  if "PROOFMESH_PRODUCTION_ORIGIN" in s.get("env", {})]
+        assert values == ["${{ needs.plan.outputs." + field + " }}"]
+
+
 def test_production_contract():
     pins = plan.plan(ROOT)
     wb = json.loads((ROOT / "tests/cross_repo/workbenches-v1.json").read_text(encoding="utf-8"))

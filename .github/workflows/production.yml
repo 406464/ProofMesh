@@ -24,18 +24,31 @@ jobs:
       new_image: ${{ steps.image.outputs.new_image }}
       image_digest: ${{ steps.image.outputs.image_digest }}
       production_origin: ${{ steps.origin.outputs.production_origin }}
+      build_origin: ${{ steps.origin.outputs.build_origin }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - id: origin
-        name: Validate production origin
+        name: Validate the configured origin or select the fork PR build fixture
         env:
           PROOFMESH_PRODUCTION_ORIGIN: ${{ vars.PROOFMESH_PRODUCTION_ORIGIN }}
+          FORK_PR: ${{ github.event.pull_request.head.repo.fork }}
         run: |
-          bash scripts/validate_production_origin.sh
-          echo "production_origin=$PROOFMESH_PRODUCTION_ORIGIN" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          # Fork PRs can build and run integration tests without organization
+          # variables. Never expose the test URL as a publishable origin.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$FORK_PR" == true && -z "$PROOFMESH_PRODUCTION_ORIGIN" ]]; then
+            echo "::notice::Fork PR build only. Using the same test origin as BOM Drift."
+            build_origin=https://production.example.invalid
+            PROOFMESH_PRODUCTION_ORIGIN="$build_origin" bash scripts/validate_production_origin.sh
+          else
+            bash scripts/validate_production_origin.sh
+            build_origin="$PROOFMESH_PRODUCTION_ORIGIN"
+            echo "production_origin=$PROOFMESH_PRODUCTION_ORIGIN" >> "$GITHUB_OUTPUT"
+          fi
+          echo "build_origin=$build_origin" >> "$GITHUB_OUTPUT"
       - id: plan
         run: |
           set -euo pipefail
@@ -96,7 +109,7 @@ jobs:
           python scripts/check_bundle.py dist/hosted
           cp proofmesh_client/installers/compose.yml dist/compose.yml
         env:
-          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.build_origin }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: production-client
@@ -129,7 +142,7 @@ jobs:
           find index.html web-manifest.json assets -type f -print0 |
             LC_ALL=C sort -z | xargs -0 sha256sum > web-sha256.txt
         env:
-          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.build_origin }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: production-web
