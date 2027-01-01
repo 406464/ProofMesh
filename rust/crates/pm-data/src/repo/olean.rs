@@ -141,6 +141,10 @@ impl OleanRepository for PgRepositories {
     }
 
     async fn reserve_ticket(&self, member: &str, limit: u32) -> Result<bool, DataError> {
+        // If a grant times out while waiting for the quota row, dropping the
+        // transaction rolls back the pending UPSERT once the lock is released.
+        // An autocommit statement would still charge the member after timeout.
+        let mut tx = self.pool.begin_read_write().await?;
         // The upsert serializes concurrent grants even across Host replicas.
         // A delayed statement may never rewind the hour.
         let result = sqlx::query(
@@ -154,8 +158,9 @@ impl OleanRepository for PgRepositories {
         )
         .bind(member)
         .bind(i64::from(limit))
-        .execute(self.pool.pool())
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() == 1)
     }
 }

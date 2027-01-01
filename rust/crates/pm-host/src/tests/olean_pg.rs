@@ -58,6 +58,58 @@ async fn olean_pg_rbac_and_quota() {
     run_with_pg_pool("pm_olean", contract).await;
 }
 
+#[tokio::test]
+async fn olean_cancelled_quota_wait_does_not_debit_after_unlock() {
+    use std::time::Duration;
+    run_with_pg_pool("pm_olean_cancel", |pool, mut db| async move {
+        let mut blocker = pool.begin_read_write().await.unwrap();
+        sqlx::query(
+            "INSERT INTO olean_cache_grant_quota (member_id,window_hour,tickets)
+             VALUES ('waiting',0,1)",
+        )
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+        // Reuse the waiter's only connection so the check cannot race a late write.
+        db.max_connections = 1;
+        let waiter = pm_data::PgPoolHandle::connect(&db).await.unwrap();
+        let repo = PgRepositories::new(waiter.clone());
+        let blocked = async {
+            loop {
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM pg_locks
+                     WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                )
+                .fetch_one(&mut *blocker)
+                .await
+                .unwrap()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // Drop the reservation exactly while the UPSERT is blocked, as a timeout does.
+        tokio::select! {
+            result = repo.reserve_ticket("waiting", 1) => panic!("unexpected result: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), blocked) => {
+                result.expect("reservation did not reach the quota row");
+            }
+        }
+        blocker.rollback().await.unwrap();
+        let charged: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM olean_cache_grant_quota WHERE member_id='waiting')",
+        )
+        .fetch_one(waiter.pool())
+        .await
+        .unwrap();
+        assert!(!charged, "cancelled UPSERT must not commit after unlock");
+        assert!(repo.reserve_ticket("waiting", 1).await.unwrap());
+        waiter.close().await;
+    })
+    .await;
+}
+
 async fn contract(pool: pm_data::PgPoolHandle, db: pm_data::PgPoolConfig) {
     sqlx::raw_sql(
             "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners)
