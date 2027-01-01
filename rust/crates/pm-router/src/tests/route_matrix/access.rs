@@ -404,9 +404,13 @@ impl SettingsControlService for StubSettings {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
 
+    async fn planner_permission(&self) -> Result<pm_domain::AdminSetting, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
     async fn list_settings(
         &self,
-    ) -> Result<BTreeMap<String, pm_domain::AdminSetting>, DomainError> {
+    ) -> Result<BTreeMap<String, pm_domain::AdminSetting<Value>>, DomainError> {
         Ok(BTreeMap::new())
     }
 
@@ -415,7 +419,7 @@ impl SettingsControlService for StubSettings {
         _name: &str,
         _expected: i64,
         _value: &Value,
-    ) -> Result<pm_domain::AdminSetting, DomainError> {
+    ) -> Result<pm_domain::AdminSetting<Value>, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
 }
