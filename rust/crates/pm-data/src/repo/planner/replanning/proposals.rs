@@ -93,21 +93,37 @@ pub(crate) async fn list_replan_proposals_detail(
     if !exists {
         return Err(DomainError::NotFound(task_id.to_string()));
     }
-    let rows = sqlx::query(
-        "SELECT proposal_id, task_id, target_node_id, proposer_member,
-                proposer_model_id, proposer_model_family, proposer_harness, proposer_tier,
-                status, keep_children, shared_child_ids, child_specs,
-                glue_proof, glue_helpers, rationale, target_version,
-                reviewed_by, review_note, created_at, reviewed_at
-         FROM replan_proposals
-         WHERE task_id = $1 AND ($2::text IS NULL OR status = $2)
-         ORDER BY created_at DESC, seq DESC",
-    )
-    .bind(task_id)
-    .bind(status)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(map_sqlx)?;
+    let rows = match status {
+        Some(status) => sqlx::query(
+            "SELECT proposal_id, task_id, target_node_id, proposer_member,
+                        proposer_model_id, proposer_model_family, proposer_harness, proposer_tier,
+                        status, keep_children, shared_child_ids, child_specs,
+                        glue_proof, glue_helpers, rationale, target_version,
+                        reviewed_by, review_note, created_at, reviewed_at
+                 FROM replan_proposals
+                 WHERE task_id = $1 AND status = $2
+                 ORDER BY created_at DESC, seq DESC",
+        )
+        .bind(task_id)
+        .bind(status)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?,
+        None => sqlx::query(
+            "SELECT proposal_id, task_id, target_node_id, proposer_member,
+                        proposer_model_id, proposer_model_family, proposer_harness, proposer_tier,
+                        status, keep_children, shared_child_ids, child_specs,
+                        glue_proof, glue_helpers, rationale, target_version,
+                        reviewed_by, review_note, created_at, reviewed_at
+                 FROM replan_proposals
+                 WHERE task_id = $1
+                 ORDER BY created_at DESC, seq DESC",
+        )
+        .bind(task_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?,
+    };
     tx.commit().await.map_err(map_sqlx)?;
     rows.iter().map(decode_proposal_row).collect()
 }

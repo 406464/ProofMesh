@@ -6,7 +6,7 @@ pub(super) fn find_outer_assignment(
     code: &str,
     have_pos: usize,
     after_colon: usize,
-) -> Option<(usize, usize)> {
+) -> Result<(usize, usize), &'static str> {
     let header_indent = line_indent_at(code, have_pos);
     let mut stack: Vec<char> = Vec::new();
 
@@ -19,16 +19,18 @@ pub(super) fn find_outer_assignment(
             '⟨' => stack.push('⟩'),
             ')' | ']' | '}' | '⟩' => {
                 if stack.pop() != Some(ch) {
-                    return None;
+                    return Err("mismatched closing delimiter in proposition");
                 }
             }
             ':' if stack.is_empty() => {
                 if code[abs..].starts_with(":=") {
-                    return Some((abs, abs + 2));
+                    return Ok((abs, abs + 2));
                 }
             }
-            ';' if stack.is_empty() => return None,
-            'h' if stack.is_empty() && match_keyword_at(code, abs, "have") => return None,
+            ';' if stack.is_empty() => return Err("top-level `;` in proposition"),
+            'h' if stack.is_empty() && match_keyword_at(code, abs, "have") => {
+                return Err("top-level `have` in proposition")
+            }
             '\n' if stack.is_empty() => {
                 let rest = &code[abs + 1..];
                 let ws_len = rest
@@ -41,7 +43,7 @@ pub(super) fn find_outer_assignment(
                     if next_byte != b'\r' && next_byte != b'\n' {
                         let next_indent = lean_column_width(&rest[..ws_len]);
                         if next_indent <= header_indent && !code[next_pos..].starts_with(":=") {
-                            return None;
+                            return Err("continuation must be indented past the `have` column");
                         }
                     }
                 }
@@ -49,7 +51,11 @@ pub(super) fn find_outer_assignment(
             _ => {}
         }
     }
-    None
+    if stack.is_empty() {
+        Err("missing outer `:=`")
+    } else {
+        Err("unclosed delimiter in proposition")
+    }
 }
 
 /// Check whether `code[assign_end..]` matches `\s*(by\s+)?sorry` followed by a valid terminator.
@@ -107,4 +113,29 @@ pub(super) fn match_sorry_rhs(code: &str, assign_end: usize) -> Option<(bool, us
         return None;
     }
     Some((had_by, sorry_start, sorry_end))
+}
+
+/// A failed header can be an ordinary Lean `have`. Only diagnose a placeholder
+/// in its own span, before the next named header, using the masked source.
+pub(super) struct SkippedHeader<'a> {
+    pub start: usize,
+    pub name: &'a str,
+    pub reason: &'static str,
+}
+
+impl SkippedHeader<'_> {
+    pub fn check(&self, code: &str, end: usize) -> Result<(), pm_domain::DomainError> {
+        let span = &code[self.start..end];
+        if span
+            .match_indices(":=")
+            .any(|(pos, _)| match_sorry_rhs(span, pos + 2).is_some())
+        {
+            let line = 1 + code[..self.start].bytes().filter(|&b| b == b'\n').count();
+            return Err(pm_domain::DomainError::BadRequest(format!(
+                "invalid skeleton hole {} (line {line}): {}. Use `have {} : (STMT) := by sorry`.",
+                self.name, self.reason, self.name
+            )));
+        }
+        Ok(())
+    }
 }

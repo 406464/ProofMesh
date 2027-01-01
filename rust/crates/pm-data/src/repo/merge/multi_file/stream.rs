@@ -8,10 +8,10 @@ const STREAM_CHANNEL_CAPACITY: usize = 8;
 
 const STREAM_NODES_BATCH_SQL: &str = r#"
 SELECT n.node_id, n.seq, n.parent_node_id IS NULL AS root, n.statement,
-       CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.imports, '$')) = 'array'
-            THEN pm_json_extract_jsonb(n.imports, '$') ELSE '[]'::jsonb END AS imports,
-       CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.depends_on, '$')) = 'array'
-            THEN pm_json_extract_jsonb(n.depends_on, '$') ELSE '[]'::jsonb END AS deps,
+       CASE WHEN n.imports = '[]' THEN '[]'::jsonb
+            WHEN jsonb_typeof(imp.v) = 'array' THEN imp.v ELSE '[]'::jsonb END AS imports,
+       CASE WHEN n.depends_on = '[]' THEN '[]'::jsonb
+            WHEN jsonb_typeof(dep.v) = 'array' THEN dep.v ELSE '[]'::jsonb END AS deps,
        n.status = 'DECOMPOSED' AS decomposed,
        CASE WHEN n.status = 'VERIFIED' THEN n.verified_body ELSE n.glue_proof END AS body,
        CASE WHEN n.status = 'VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END AS helpers,
@@ -24,6 +24,8 @@ SELECT n.node_id, n.seq, n.parent_node_id IS NULL AS root, n.statement,
            WHERE e.task_id = n.task_id AND e.parent_id = n.node_id AND child.status <> 'PRUNED'
        ) c ORDER BY c.seq) AS children
 FROM nodes n
+LEFT JOIN LATERAL (SELECT pm_json_extract_jsonb(n.imports, '$') AS v WHERE n.imports <> '[]') imp ON TRUE
+LEFT JOIN LATERAL (SELECT pm_json_extract_jsonb(n.depends_on, '$') AS v WHERE n.depends_on <> '[]') dep ON TRUE
 WHERE n.task_id = $1 AND n.status <> 'PRUNED' AND n.seq > $2
 ORDER BY n.seq ASC
 LIMIT $3

@@ -1,4 +1,21 @@
 #[cfg(target_os = "linux")]
+fn loopback_caddyfile(dir: &Path) -> PathBuf {
+    // The site address restricts Host matching, not which interfaces listen.
+    // Bind the test copy explicitly and fail before spawning if the site moves.
+    let template = template("Caddyfile.example");
+    let (prefix, body) = template
+        .split_once("{$PROOFMESH_DOMAIN} {")
+        .expect("expected the example site block");
+    let file = dir.join("Caddyfile");
+    fs::write(
+        &file,
+        format!("{prefix}{{$PROOFMESH_DOMAIN}} {{\n    bind 127.0.0.1{body}"),
+    )
+    .unwrap();
+    file
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
 fn public_metrics_denied() {
@@ -15,7 +32,7 @@ fn public_metrics_denied() {
     let mut server = CaddyServer(
         caddy()
             .args(["run", "--adapter", "caddyfile", "--config"])
-            .arg(root().join("deploy/Caddyfile.example"))
+            .arg(loopback_caddyfile(dir.path()))
             .env("PROOFMESH_DOMAIN", format!("http://{addr}"))
             .env("XDG_CONFIG_HOME", dir.path().join("config"))
             .env("XDG_DATA_HOME", dir.path().join("data"))
@@ -141,9 +158,16 @@ fn draft_routes_and_internal_isolation() {
                 if !dispatch_id.is_empty() {
                     body.push_str(&dispatch_id);
                 }
+                let content_type = if path == "/mcp" {
+                    assert_eq!(body_buf, b"{}");
+                    body = serde_json::json!({"result": "example".repeat(1024)}).to_string();
+                    "application/json"
+                } else {
+                    "text/plain"
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -194,6 +218,7 @@ fn draft_routes_and_internal_isolation() {
         (status, head.to_owned(), body.to_owned())
     }
 
+    let engine_mock = spawn_mock("engine");
     let draft_mock = spawn_mock("draft");
     let web_mock = spawn_mock("web");
     let dir = tempfile::tempdir().unwrap();
@@ -204,7 +229,7 @@ fn draft_routes_and_internal_isolation() {
     let mut server = CaddyServer(
         caddy()
             .args(["run", "--adapter", "caddyfile", "--config"])
-            .arg(root().join("deploy/Caddyfile.example"))
+            .arg(loopback_caddyfile(dir.path()))
             .env("PROOFMESH_DOMAIN", format!("http://{addr}"))
             .env("XDG_CONFIG_HOME", dir.path().join("config"))
             .env("XDG_DATA_HOME", dir.path().join("data"))
@@ -212,10 +237,7 @@ fn draft_routes_and_internal_isolation() {
                 "CADDY_ADMIN",
                 format!("unix/{}/admin.sock", dir.path().display()),
             )
-            .env(
-                "PROOFMESH_ENGINE_UPSTREAM",
-                format!("unix/{}/engine.sock", dir.path().display()),
-            )
+            .env("PROOFMESH_ENGINE_UPSTREAM", engine_mock.addr.to_string())
             .env("PROOFMESH_WEB_UPSTREAM", web_mock.addr.to_string())
             .env("PROOFMESH_DRAFT_UPSTREAM", draft_mock.addr.to_string())
             .spawn()
@@ -350,5 +372,35 @@ fn draft_routes_and_internal_isolation() {
             !body.starts_with("draft:") && !body.starts_with("web:"),
             "non-allowlisted {path} leaked to upstream: {body}"
         );
+    }
+
+    // Exercise negotiation in the actual site template. A missing header or
+    // explicit refusal must not be converted to a retryable rate-limit error.
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let expected = serde_json::json!({"result": "example".repeat(1024)}).to_string();
+    for accept in [Some("gzip"), Some("identity"), Some("gzip;q=0"), None] {
+        let mut request = client.post(format!("http://{addr}/mcp")).body("{}");
+        if let Some(value) = accept {
+            request = request.header("Accept-Encoding", value);
+        }
+        let response = request.send().unwrap();
+        assert_eq!(response.status(), 200);
+        if accept == Some("gzip") {
+            assert_eq!(response.headers()["content-encoding"], "gzip");
+            let bytes = response.bytes().unwrap();
+            assert!(bytes.len() < expected.len());
+            let mut body = String::new();
+            flate2::read::GzDecoder::new(bytes.as_ref())
+                .read_to_string(&mut body)
+                .unwrap();
+            assert_eq!(body, expected);
+        } else {
+            assert!(!response.headers().contains_key("content-encoding"));
+            assert_eq!(response.text().unwrap(), expected);
+        }
     }
 }

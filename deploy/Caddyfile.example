@@ -16,6 +16,13 @@
     # import traffic.caddy
     @polling path /api/cluster/live /api/tasks /api/tasks/* /api/dispatch/queue /api/leaderboard
     encode @polling zstd gzip
+    # Negotiate response encoding only. Keep identity clients and the
+    # existing request-body limits independent of rate-limit policy.
+    @mcpPost {
+        method POST
+        path /mcp
+    }
+    encode @mcpPost zstd gzip
     # Engine and Web listen on loopback in this same-host example.
     # Keep the public origin intact when forwarding browser and OAuth requests.
     @mcp path /mcp

@@ -457,6 +457,9 @@ async fn build_with_github(
                 config.olean_cache_token.clone(),
                 config.olean_grants_per_hour,
             )?);
+            let profiles = Arc::new(pm_service::profiles::ProfileService::new(Arc::new(
+                repositories.clone(),
+            )));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
                     .with_planner_can_create_tasks(config.planner_can_create_tasks)
@@ -469,6 +472,7 @@ async fn build_with_github(
             ));
 
             WiredServices {
+                profiles: Some(profiles),
                 points: Some(points),
                 olean: Some(olean),
                 projects: Some(projects),
@@ -484,6 +488,7 @@ async fn build_with_github(
             }
         }
         None if config.allow_unwired => WiredServices {
+            profiles: None,
             points: None,
             olean: None,
             projects: None,
@@ -518,6 +523,7 @@ async fn build_with_github(
     let state = AppState::new(wired.read)
         .with_olean(wired.olean)
         .with_projects(wired.projects)
+        .with_profiles(wired.profiles)
         .with_github_web(wired.web)
         .with_traffic(config.traffic)
         .with_account_service(wired.account)

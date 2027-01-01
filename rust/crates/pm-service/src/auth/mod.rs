@@ -42,7 +42,8 @@ pub struct AuthContext {
     pub trusted_verifier: bool,
     pub instance_enabled: Option<bool>,
     pub agent_id: Option<String>,
-    pub via_pat: bool,
+    /// Authenticated PAT row key. Never sourced from MCP arguments.
+    pub pat_id: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

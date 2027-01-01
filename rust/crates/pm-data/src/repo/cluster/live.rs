@@ -1,6 +1,11 @@
 use super::*;
 use sqlx::Row;
 
+pub(super) enum LiveTasks {
+    Rows,
+    Totals { private: bool },
+}
+
 impl PgRepositories {
     pub(super) async fn leaderboard_projection_inner(
         &self,
@@ -8,11 +13,16 @@ impl PgRepositories {
         online_window_seconds: f64,
         include_raw_sessions: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
+        let _permit = self.live_cache.projection_permit().await;
         let mut tx = self.pool.begin_read_only().await?;
         let mut raw = member_presence(&mut tx, now, online_window_seconds).await?;
         let history =
             contribution::load(&mut tx, &self.live_cache, false, include_raw_sessions).await?;
-        raw.totals = totals(&mut tx, history.active_seconds).await?;
+        raw.totals = if include_raw_sessions {
+            totals(&mut tx, history.active_seconds).await?
+        } else {
+            task_totals(&mut tx, history.active_seconds).await?
+        };
         raw.contributions = history.inputs;
         tx.commit().await?;
         Ok(raw)
@@ -26,6 +36,7 @@ impl PgRepositories {
         task_details: bool,
         include_raw_sessions: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
+        let _permit = self.live_cache.projection_permit().await;
         let mut tx = self.pool.begin_read_only().await?;
         let mut value = snapshot(
             &mut tx,
@@ -33,6 +44,11 @@ impl PgRepositories {
             online_window_seconds,
             Some(&self.live_cache),
             include_raw_sessions,
+            if include_raw_sessions || task_details {
+                LiveTasks::Rows
+            } else {
+                LiveTasks::Totals { private }
+            },
         )
         .await?;
         if private {
@@ -58,11 +74,18 @@ pub(super) async fn snapshot(
     window: f64,
     contributions: Option<&live_cache::LiveCache>,
     include_raw_sessions: bool,
+    task_view: LiveTasks,
 ) -> Result<ClusterLiveRaw, DataError> {
     let notes_count = sqlx::query_scalar("SELECT count(*) FROM task_notes")
         .fetch_one(&mut *db)
         .await?;
-    let tasks = tasks::summaries_for_live(db, now).await?;
+    let (tasks, task_rollup) = match task_view {
+        LiveTasks::Totals { private } => (
+            Vec::new(),
+            Some(tasks::live_rollup(db, now, private).await?),
+        ),
+        LiveTasks::Rows => (tasks::summaries_for_live(db, now).await?, None),
+    };
     let mut history = match contributions {
         Some(cache) => contribution::load(db, cache, true, include_raw_sessions).await?,
         None => summary_only(db).await?,
@@ -74,6 +97,7 @@ pub(super) async fn snapshot(
         maintenance: maintenance(db).await?,
         schedule: policy(db, now).await?,
         tasks,
+        task_rollup,
         totals: totals(db, history.active_seconds).await?,
         recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
         recent_completions: history.recent,
@@ -92,6 +116,23 @@ async fn totals(
         verification_runs: row.try_get("verification_runs")?,
         verification_runs_passed: row.try_get("verification_runs_passed")?,
         verification_ms_total: row.try_get("verification_ms_total")?,
+        active_seconds_total,
+    })
+}
+
+/// Compact leaderboard projections only consume `tasks_total` and
+/// `tasks_merged`, avoiding a full scan of `verifications` on `/api/leaderboard`.
+async fn task_totals(
+    db: &mut PgConnection,
+    active_seconds_total: f64,
+) -> Result<ClusterTotalsRecord, DataError> {
+    let row = sqlx::query(TASK_TOTALS).fetch_one(db).await?;
+    Ok(ClusterTotalsRecord {
+        tasks_total: row.try_get("tasks_total")?,
+        tasks_merged: row.try_get("tasks_merged")?,
+        verification_runs: 0,
+        verification_runs_passed: 0,
+        verification_ms_total: 0.0,
         active_seconds_total,
     })
 }
@@ -132,6 +173,11 @@ async fn summary_only(db: &mut PgConnection) -> Result<contribution::History, Da
         ..Default::default()
     })
 }
+
+const TASK_TOTALS: &str = "
+SELECT count(*) AS tasks_total,
+       count(*) FILTER (WHERE merged_source IS NOT NULL OR merged_manifest_json IS NOT NULL) AS tasks_merged
+FROM tasks";
 
 const TOTALS: &str = "
 SELECT t.tasks_total,

@@ -32,6 +32,8 @@
 - `STAGING_RECEIVER sha256=… release=…` 分别记录锁内读取的接收器文件摘要和上传的发布 SHA。运维人员应核对 SSH 强制命令实际调用的文件，默认用 `sha256sum /usr/local/libexec/proofmesh-host-deploy`。把安装接收器时的提交号设为 `RECEIVER_REV`，在仓库中用 `git show "${RECEIVER_REV:?}:deploy/proofmesh-host-deploy.sh" | sha256sum` 比对原始字节。发布 SHA 不能代替接收器版本。
 - `STAGING_MIGRATION mode=check-only` 表示即将只读检查。`mode=approved` 仅在归档目录校验通过且本地授权已转为待恢复标记后、执行迁移前输出。仍须核对授权记录、备份及最终的 `DEPLOY_OK` 和健康检查结果。缺行可能是旧版接收器或提前失败，不能据此推断已获授权或迁移成功。
 
+用 `python3 scripts/check_staging_receipt.py --release "$GITHUB_SHA" < "$UPLOAD_LOG"` 离线核对单次上传。默认比对当前检出版本的接收器文件摘要，且仅接受 `check-only`。若使用独立安装版本，以 `--receiver` 指定对应提交的可信脚本副本。只有独立审批记录明确允许本次迁移时才加 `--mode approved`，此时还会检查归档目录校验记录是否早于迁移。工具只核对日志，不发起部署或授权。重复尝试请拆开核对，只有 `compose-v1 host … healthy` 的日志缺少接收器和迁移证据。即使回执齐全，仍须单独核实授权、备份可恢复性和外部健康结果。
+
 需要改库时，运维人员在预发主机上以 root 创建 `/opt/proofmesh/.host-migration-window`，权限 `0600`，内容为本次上传使用的完整提交 SHA（单行）。授权文件由接收器所有，禁止符号链接和组或其他用户写入。它只匹配一次指定发布，SSH 上传不能开启此模式。
 
 - 接收器在部署锁内停止 `pm-host.service`，以服务用户执行 `pg_dump -Fc` 并校验归档目录。完整备份发布到 `/opt/proofmesh/backups/`，同时保存 `.previous` 旧二进制路径和已有的 `.release` 元数据。备份失败会清理半成品并尝试恢复原先运行的服务，未消费的授权文件须由运维人员复核或撤回。

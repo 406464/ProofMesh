@@ -4,6 +4,7 @@ use super::*;
 #[derive(Clone)]
 pub struct AppState {
     pub(super) olean: Option<Arc<pm_service::olean::OleanService>>,
+    profiles: Option<Arc<pm_service::profiles::ProfileService>>,
     pub(super) service: Arc<dyn ReadService>,
     pub(super) projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     pub(super) account_service: Arc<dyn AccountControlService>,
@@ -36,6 +37,20 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn with_profiles(
+        mut self,
+        profiles: Option<Arc<pm_service::profiles::ProfileService>>,
+    ) -> Self {
+        self.profiles = profiles;
+        self
+    }
+
+    pub(crate) fn profiles(&self) -> Option<&pm_service::profiles::ProfileService> {
+        self.profiles
+            .as_deref()
+            .filter(|_| self.routes.contains(&RouteGroup::ClusterLive))
+    }
+
     pub fn with_points(mut self, points: Option<Arc<pm_service::points::PointsRuntime>>) -> Self {
         self.points = points;
         self
@@ -68,6 +83,7 @@ impl AppState {
             service,
             olean: None,
             projects: None,
+            profiles: None,
             account_service: Arc::new(UnwiredAccountControlService),
             invite_attempts: Default::default(),
             trust_proxy_hops: 0,

@@ -40,6 +40,7 @@ async fn pg16_lease_deadline_checkpoint_guards_and_zero_timeout() {
             &ClaimNodeRequest {
                 node_id: "n-renew".into(),
                 agent_id: "Ada:r1".into(),
+                claim_token_id: None,
                 member_key: "Ada".into(),
                 model_id: "test-model".into(),
                 model_family: "test".into(),
@@ -114,6 +115,7 @@ async fn pg16_lease_deadline_checkpoint_guards_and_zero_timeout() {
             &ClaimNodeRequest {
                 node_id: "n-keep".into(),
                 agent_id: "Ada:k1".into(),
+                claim_token_id: None,
                 member_key: "Ada".into(),
                 model_id: "test-model".into(),
                 model_family: "test".into(),
@@ -302,6 +304,7 @@ async fn pg16_lease_deadline_checkpoint_guards_and_zero_timeout() {
             &ClaimNodeRequest {
                 node_id: "n-blank-rel".into(),
                 agent_id: "Ada:b1".into(),
+                claim_token_id: None,
                 member_key: "Ada".into(),
                 model_id: "test-model".into(),
                 model_family: "test".into(),

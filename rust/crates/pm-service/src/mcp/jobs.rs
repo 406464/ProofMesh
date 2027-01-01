@@ -1,3 +1,5 @@
+mod refutation;
+
 use super::*;
 use pm_domain::{SubmissionExternalJobSnapshot, SubmissionReceiptKey};
 
@@ -201,7 +203,7 @@ pub(super) fn annotate_empty_checkpoint(payload: &mut Value) {
     }
 }
 
-pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Value {
+pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord, now: f64) -> Value {
     let mut parsed_result = job
         .result_json
         .as_deref()
@@ -214,12 +216,15 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Val
             let error_code = if ok {
                 Value::Null
             } else {
-                // Replan stores more specific Host/queue failures than the
-                // legacy execution classes can express. Keep old rows readable.
+                // Preserve specific Host failures that the legacy execution
+                // class mapping would otherwise misreport as a compile error.
                 let code = map
                     .get("error_code")
                     .and_then(Value::as_str)
-                    .filter(|_| pm_domain::is_replan_verification_job(&job.operation))
+                    .filter(|code| {
+                        pm_domain::is_replan_verification_job(&job.operation)
+                            || (job.operation == "verify_refutation" && *code == "CORRUPT_PAYLOAD")
+                    })
                     .unwrap_or_else(|| {
                         crate::verifier::verification_error_code(
                             map.get("execution_class").and_then(Value::as_str),
@@ -249,13 +254,36 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Val
                 .unwrap_or_else(|| json!({}));
             map.insert("error_code".into(), error_code);
             map.insert("retryable".into(), Value::Bool(retryable));
+            for name in [
+                "queue_wait_ms",
+                "compile_ms",
+                "memory_signal",
+                "memory_limit_mb",
+            ] {
+                map.entry(name).or_insert(Value::Null);
+            }
             map.insert("peak_rss_mb".into(), peak_rss);
             map.insert("resource_limits".into(), resource_limits);
         }
+        project_probe_timeout(&job.operation, &job.status, job.pending, map);
     }
+    let phase = if job.pending {
+        match job.remote_state.as_deref() {
+            Some("leased") => "running",
+            _ => "queued",
+        }
+    } else if parsed_result.as_ref().is_some_and(|r| r["ok"] == true) {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    let end_ms = job.settled_at_ms.unwrap_or((now * 1000.) as u64);
     json!({
         "job_id": job.job_id,
         "status": job.status,
+        "phase": phase,
+        "remote_state": job.remote_state,
+        "elapsed_ms": job.created_at_ms.map(|start| end_ms.saturating_sub(start)),
         "pending": job.pending,
         "operation": job.operation,
         "node_id": job.node_id,
@@ -267,11 +295,12 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Val
 }
 
 /// Delivery operation shared by HTTP (`POST /api/verification-jobs`) and MCP
-/// (`submit_proof` / `verify_draft`) (#876).
+/// (`submit_proof` with final, draft or refutation mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofDeliveryOperation {
     SubmitProof,
     VerifyDraft,
+    VerifyRefutation,
 }
 
 impl ProofDeliveryOperation {
@@ -279,6 +308,7 @@ impl ProofDeliveryOperation {
         match self {
             Self::SubmitProof => "submit_proof",
             Self::VerifyDraft => "verify_draft",
+            Self::VerifyRefutation => "verify_refutation",
         }
     }
 
@@ -286,8 +316,9 @@ impl ProofDeliveryOperation {
         match raw {
             "submit_proof" => Ok(Self::SubmitProof),
             "verify_draft" => Ok(Self::VerifyDraft),
+            "verify_refutation" => Ok(Self::VerifyRefutation),
             _ => Err(DomainError::BadRequest(
-                "operation must be verify_draft or submit_proof".into(),
+                "operation must be verify_draft, verify_refutation or submit_proof".into(),
             )),
         }
     }
@@ -319,6 +350,9 @@ pub(super) fn decode_proof_delivery_command(
     operation: ProofDeliveryOperation,
     args: &Value,
 ) -> Result<ProofDeliveryCommand, NativeToolError> {
+    if operation == ProofDeliveryOperation::VerifyRefutation {
+        refutation::check_arguments(args)?;
+    }
     let node_id = required_str(args, "node_id")?.to_string();
     let proof_body = required_str(args, "proof_body")?.to_string();
     let helpers = optional_str(args, "helpers").unwrap_or("").to_string();
@@ -460,7 +494,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 "verifier role restricted to worker endpoints".into(),
             ));
         }
-        self.read_verification_job(session, job_id, clock)
+        self.read_verification_job(session, job_id, clock, false)
             .await
             .map_err(native_error_to_domain)
     }
@@ -472,6 +506,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         job_id: &str,
         clock: DispatchClock,
+        include_refutation_source: bool,
     ) -> Result<Value, NativeToolError> {
         // Authorize against the stored DB row FIRST before triggering any
         // outbound external verifier poll or state settlement.
@@ -482,6 +517,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
         authorize_verification_job(session, &stored)?;
+        if include_refutation_source {
+            return self.read_refutation_evidence(&stored, clock.now()).await;
+        }
         let job = if stored.pending {
             if let Some(verifier) = &self.config.external_verifier {
                 verifier
@@ -495,7 +533,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             stored
         };
         let payload = self
-            .with_proof_quota(session, verification_job_payload(&job))
+            .with_proof_quota(session, verification_job_payload(&job, clock.now()))
             .await?;
         Ok(self
             .with_verification_job_reward(session, &job, payload)
@@ -627,10 +665,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .member_id
             .clone()
             .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
-        validate_paired_submission(cmd.lease_epoch, cmd.submission_id.as_deref(), false)?;
+        let refutation = cmd.operation == ProofDeliveryOperation::VerifyRefutation;
+        validate_paired_submission(cmd.lease_epoch, cmd.submission_id.as_deref(), refutation)?;
         let explicit_submission = cmd.lease_epoch.is_some();
 
-        if cmd.operation == ProofDeliveryOperation::VerifyDraft
+        if cmd.operation != ProofDeliveryOperation::SubmitProof
             && (cmd.input_tokens.is_some()
                 || cmd.output_tokens.is_some()
                 || cmd.tokens_used.is_some())
@@ -680,6 +719,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     cmd.auto_narrow_init,
                 )
                 .await?
+        } else if refutation {
+            return Err(DomainError::ServiceUnavailable(
+                "refutation requires the trusted external Lean verifier".into(),
+            )
+            .into());
         } else {
             let job = self
                 .repo
@@ -704,7 +748,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             (job, None)
         };
         authorize_verification_job(session, &job)?;
-        let mut reply = verification_job_payload(&job);
+        let mut reply = verification_job_payload(&job, clock.now());
         if let Some(hint) = import_hint {
             reply["import_hint"] = hint;
         }
@@ -720,6 +764,7 @@ const SUBMISSION_STATUS_OPERATIONS: &[&str] = &[
     "submit_skeleton",
     "submit_proof",
     "verify_draft",
+    "verify_refutation",
 ];
 
 fn child_node_ids_from_list(value: &Value) -> Vec<String> {
@@ -734,6 +779,58 @@ fn child_node_ids_from_list(value: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Presentation only. The verifier's probe budget and transport failures share
+/// a settlement class. Neither that class nor elapsed time identifies the cause.
+fn project_probe_timeout(
+    operation: &str,
+    status: &str,
+    pending: bool,
+    result: &mut serde_json::Map<String, Value>,
+) {
+    let field = |name: &str| result.get(name).unwrap_or(&Value::Null);
+    let exact_budget_marker = |value: &Value| {
+        value.as_str().is_some_and(|text| {
+            // At the diagnostic cap a non-whitespace suffix may have been lost.
+            text.chars().count() < 4096 && text.trim() == "probe exceeded its time budget"
+        })
+    };
+    if pending
+        || status != "DONE"
+        || !matches!(operation, "submit_proof" | "verify_draft")
+        || field("ok") != false
+        || field("verified") != false
+        || field("outcome") != "infra_fault"
+        || field("failure_class") != "timeout"
+        || field("compiler_checked") != false
+        || field("execution_class") != "TRANSPORT"
+        || !exact_budget_marker(field("diagnostic"))
+        || result
+            .get("diagnostic_truncated")
+            .is_some_and(|v| v != false)
+        || result.get("verifiable_fact").is_some_and(|v| v != "")
+        || result
+            .get("warning_count")
+            .is_some_and(|v| v.as_u64() != Some(0))
+    {
+        return;
+    }
+    // Older rows echoed the diagnostic as one error. Newer rows may keep
+    // non-compiler diagnostics out of the error list.
+    if let Some(errors) = result.get("errors") {
+        match errors.as_array().map(Vec::as_slice) {
+            Some([]) => {}
+            Some([only]) if exact_budget_marker(only) => {}
+            _ => return,
+        }
+    }
+    result.insert("legacy_error_code".into(), json!("TRANSPORT_TIMEOUT"));
+    result.insert("error_code".into(), json!("VERIFIER_EXECUTION_TIMEOUT"));
+    result.insert(
+        "error".into(),
+        json!("Lean 验证执行超时，尚未判定证明是否正确。"),
+    );
 }
 
 /// Pure evidence mapping for the read-only submission-key lookup (`#870`).
@@ -796,7 +893,11 @@ pub(super) fn project_submission_status(
                 };
                 ("succeeded", Some(ids), job_result.unwrap_or(Value::Null))
             } else {
-                ("failed", None, job_result.unwrap_or(Value::Null))
+                let mut result = job_result.unwrap_or(Value::Null);
+                if let Some(map) = result.as_object_mut() {
+                    project_probe_timeout(&job.operation, &job.status, job.pending, map);
+                }
+                ("failed", None, result)
             }
         }
         Some(job) if job.verifier_request_id.starts_with("pending-") => {
@@ -815,6 +916,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         args: &Value,
     ) -> Result<Value, NativeToolError> {
+        if optional_bool(args, "include_refutation_source")?.unwrap_or(false) {
+            return Err(DomainError::BadRequest(
+                "include_refutation_source requires a job_id lookup".into(),
+            )
+            .into());
+        }
         if args.get("job_id").is_some_and(|v| !v.is_null()) {
             return Err(DomainError::BadRequest(
                 "provide either job_id or submission_id lookup, not both".into(),
@@ -824,7 +931,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let operation = required_str(args, "operation")?;
         if !SUBMISSION_STATUS_OPERATIONS.contains(&operation) {
             return Err(DomainError::BadRequest(
-                "operation must be one of: submit_refinement, submit_skeleton, submit_proof, verify_draft"
+                "operation must be one of: submit_refinement, submit_skeleton, submit_proof, verify_draft, verify_refutation"
                     .into(),
             )
             .into());

@@ -1,6 +1,7 @@
 //! Untrusted peer-data spotlighting and sanitization.
 
-use serde_json::{Map, Value};
+use pm_domain::TaskNoteRecord;
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 pub(super) const PEER_POLICY: &str =
@@ -66,6 +67,26 @@ pub(super) fn spotlight_untrusted(value: &str, nonce: &str) -> String {
     let delimiter = format!("PM_UNTRUSTED_{nonce}");
     let cleaned = clean_peer_text(value).replace(&delimiter, "[delimiter removed]");
     format!("<{delimiter}>\n{cleaned}\n</{delimiter}>")
+}
+
+pub(super) fn note_payload(note: &TaskNoteRecord, delimiter: &str) -> Value {
+    let content = crate::workbench::spotlight_note_content(
+        &note.content,
+        &note.authority,
+        &note.kind,
+        delimiter,
+    );
+    json!({
+        "note_id": note.note_id,
+        "task_id": note.task_id,
+        "node_id": note.node_id,
+        "author_member": note.author_member,
+        "author_role": note.author_role,
+        "kind": note.kind,
+        "authority": note.authority,
+        "content": content,
+        "created_at": note.created_at,
+    })
 }
 
 pub(super) fn is_standard_agent_id(agent_id: &str) -> bool {

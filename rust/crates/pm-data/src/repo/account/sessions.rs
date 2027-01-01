@@ -323,6 +323,7 @@ async fn is_member_id_available(
     let taken = sqlx::query(
         "SELECT 1 FROM member_tokens WHERE LOWER(member_id) = LOWER($1) \
          UNION ALL SELECT 1 FROM github_members WHERE LOWER(member_id) = LOWER($1) \
+         UNION ALL SELECT 1 FROM contributor_profiles WHERE LOWER(member_id) = LOWER($1) \
          UNION ALL SELECT 1 FROM tasks WHERE LOWER(owner_planner) = LOWER($1) \
          UNION ALL SELECT 1 FROM tasks, \
              jsonb_array_elements_text(\

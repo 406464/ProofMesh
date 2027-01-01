@@ -385,3 +385,143 @@ fn tool_result(reply: &Value) -> Value {
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
+
+#[tokio::test]
+async fn fresh_catalog_and_online_alias_match_http_mcp_and_real_claims() {
+    super::run_with_pg_pool("pm_tiers_871", |pool, db| async move {
+        let members = format!("Ops:{ADMIN}:admin;Ada:{ADA}:prover;Ada:{ADA_PLANNER}:planner");
+        let config = HostConfig::from_lookup(lookup(&[
+            ("PROOFMESH_DATABASE_URL", &db.dsn),
+            ("PROOFMESH_RUST_PG_SCHEMA", db.schema.as_deref().unwrap()),
+            ("PROOFMESH_CAPABILITIES", "core,admin-control"),
+            ("PROOFMESH_RUST_BACKGROUND_TASKS", "false"),
+            ("PROOFMESH_RUST_PUBLIC_DASHBOARD", "true"),
+            ("PROOFMESH_RUST_MEMBER_TOKENS", &members),
+        ]))
+        .unwrap();
+        let base = spawn(build_host_router(&config).await.unwrap()).await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mcp = |name: &str, args: Value| {
+            client
+                .post(format!("{base}/mcp"))
+                .bearer_auth(if name == "list_work" {
+                    ADA_PLANNER
+                } else {
+                    ADA
+                })
+                .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":name,"arguments":args}}))
+        };
+        let classify = async |model: &str| {
+            let url = format!("{base}/api/models/tiers");
+            let anon = body(client.get(&url).query(&[("model_id", model)])).await;
+            let member = body(
+                client
+                    .get(&url)
+                    .query(&[("model_id", model)])
+                    .bearer_auth(ADA),
+            )
+            .await;
+            let c = &member["classification"];
+            assert_eq!(anon["classification"], *c);
+            let preview = body(
+                client
+                    .get(format!("{base}/api/dispatch/queue"))
+                    .query(&[("model_id", model)])
+                    .bearer_auth(ADA),
+            )
+            .await;
+            let planner = tool_result(
+                &body(mcp(
+                    "list_work",
+                    json!({"view":"dispatch_queue","model_id":model}),
+                ))
+                .await,
+            );
+            for queue in [&preview, &planner] {
+                assert_eq!(queue["caller_tier"], c["tier"], "{model}");
+                let details = queue["caller_tier_details"].as_object().unwrap();
+                assert_eq!(details["registration_status"], c["registration_status"]);
+                for (name, value) in details {
+                    assert_eq!(value, &c[name], "{model}: {name}");
+                }
+            }
+            c.clone()
+        };
+
+        for (model, tier, status) in [
+            ("Gemini_4_Hydrogen", "A", "registered"),
+            ("Moonshot/K3.1_Pro", "B", "registered"),
+            ("minimax-m4", "A", "registered"),
+            ("minimax-m3", "U", "registered"),
+            ("Codex/OpenAI/gpt-5.4-high", "B", "registered"),
+            ("deepseek-flash", "C", "registered"),
+            ("deepseek-v4.1-flash-1214", "B", "registered"),
+            ("step-5", "U", "pending"),
+            ("OpenAI/GPT_6.3_Astra-xhigh", "U", "unregistered"),
+        ] {
+            let c = classify(model).await;
+            assert_eq!(c["tier"], tier, "{model}");
+            assert_eq!(c["registration_status"], status, "{model}");
+            assert_eq!(c.get("reason").is_some(), status == "unregistered");
+            if status != "registered" {
+                assert_eq!(c["benchmark_sources"], json!([]));
+            }
+        }
+
+        sqlx::raw_sql(
+            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+             VALUES ('tier-test','Demo','True','[]','lean');
+             INSERT INTO nodes(task_id,node_id,statement,imports,min_tier)
+             VALUES ('tier-test','direct','True','[]','B'),('tier-test','auto','True','[]','B');",
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        let model = "DeepSeek/DeepSeek_Flash_1214-high";
+        let unlisted = classify(model).await;
+        assert_eq!(unlisted["reason"], "model_not_registered");
+        assert!(unlisted["registration_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/issues/new"));
+        let claim = |targeted: bool| {
+            let mut args = json!({"model_id":model});
+            if targeted {
+                args["node_id"] = json!("direct");
+            } else {
+                args["task_id"] = json!("tier-test");
+            }
+            mcp("claim_node", args)
+        };
+        let refused = body(claim(true)).await;
+        assert_eq!(refused["result"]["isError"], true);
+        assert_eq!(tool_result(&body(claim(false)).await)["dispatched"], false);
+        let epochs: i64 = sqlx::query_scalar("SELECT sum(lease_epoch) FROM nodes")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(epochs, 0);
+
+        // A fixture-only admin decision. No version inherits a grade implicitly.
+        let canonical = "deepseek-v4.1-flash-1214";
+        let before = classify(canonical).await;
+        let edit = body(
+            client
+                .put(format!("{base}/api/admin/model-tiers/{canonical}"))
+                .bearer_auth(ADMIN)
+                .query(&[("version", before["catalog_entry_version"].as_str().unwrap())])
+                .json(&json!({"tier":"B","aliases":["deepseek-flash-1214"]})),
+        )
+        .await;
+        let registered = classify(model).await;
+        assert_eq!(registered["canonical_model"], canonical);
+        assert_eq!(registered["tier"], "B");
+        assert_eq!(registered["matched_by"], "catalog");
+        assert_eq!(registered["catalog_entry_version"], edit["version"]);
+        assert!(registered.get("reason").is_none());
+        assert_eq!(tool_result(&body(claim(true)).await)["node_id"], "direct");
+        assert_eq!(tool_result(&body(claim(false)).await)["node_id"], "auto");
+    })
+    .await;
+}

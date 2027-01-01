@@ -17,9 +17,9 @@ pub(super) async fn list(
     // `q` is full-text only so the GIN(search_vector) index stays usable; the
     // former substring fallbacks over title/content/tags forced a scan of every
     // project row on each anonymous search (#1031). Separate statements keep the
-    // search predicate unconditional in the prepared plan.
+    // kind, tag, and search predicates unconditional in the prepared plan.
     macro_rules! list_sql {
-        ($search:literal) => {
+        ($kind:literal, $tag:literal, $search:literal) => {
             concat!(
                 "SELECT jsonb_build_object(
                      'project_id',project_id,'entry_id',entry_id,'kind',kind,'title',title,
@@ -27,18 +27,55 @@ pub(super) async fn list(
                      'created_at',created_at,'content_preview',left(content,512))
                  FROM pm_knowledge_entries
                  WHERE project_id=$1
-                   AND ($2::text IS NULL OR entry_id>$2)
-                   AND ($3::text IS NULL OR kind=$3)
-                   AND ($4::text IS NULL OR $4::text=ANY(tags))",
+                   AND ($2::text IS NULL OR entry_id>$2)",
+                $kind,
+                $tag,
                 $search,
                 " ORDER BY entry_id LIMIT $6"
             )
         };
     }
-    let sql = if search.is_some() {
-        list_sql!(" AND search_vector @@ websearch_to_tsquery('simple',$5::text)")
-    } else {
-        list_sql!(" AND $5::text IS NULL")
+    let sql = match (kind.is_some(), tag.is_some(), search.is_some()) {
+        (false, false, false) => list_sql!(
+            " AND $3::text IS NULL",
+            " AND $4::text IS NULL",
+            " AND $5::text IS NULL"
+        ),
+        (false, false, true) => list_sql!(
+            " AND $3::text IS NULL",
+            " AND $4::text IS NULL",
+            " AND search_vector @@ websearch_to_tsquery('simple',$5::text)"
+        ),
+        (true, false, false) => list_sql!(
+            " AND kind=$3",
+            " AND $4::text IS NULL",
+            " AND $5::text IS NULL"
+        ),
+        (true, false, true) => list_sql!(
+            " AND kind=$3",
+            " AND $4::text IS NULL",
+            " AND search_vector @@ websearch_to_tsquery('simple',$5::text)"
+        ),
+        (false, true, false) => list_sql!(
+            " AND $3::text IS NULL",
+            " AND tags @> ARRAY[$4::text]",
+            " AND $5::text IS NULL"
+        ),
+        (false, true, true) => list_sql!(
+            " AND $3::text IS NULL",
+            " AND tags @> ARRAY[$4::text]",
+            " AND search_vector @@ websearch_to_tsquery('simple',$5::text)"
+        ),
+        (true, true, false) => list_sql!(
+            " AND kind=$3",
+            " AND tags @> ARRAY[$4::text]",
+            " AND $5::text IS NULL"
+        ),
+        (true, true, true) => list_sql!(
+            " AND kind=$3",
+            " AND tags @> ARRAY[$4::text]",
+            " AND search_vector @@ websearch_to_tsquery('simple',$5::text)"
+        ),
     };
     let rows = sqlx::query_scalar(sql)
         .bind(project)

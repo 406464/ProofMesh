@@ -9,17 +9,20 @@ pub async fn task_credits<R: TaskRepository>(
     repo: &R,
     task_id: &str,
 ) -> Result<Value, DomainError> {
-    if !repo
-        .task_exists(task_id)
-        .await
-        .map_err(DataError::into_domain)?
-    {
-        return Err(DomainError::NotFound(format!("task {task_id}")));
-    }
     let rows = repo
         .task_credit_rows(task_id)
         .await
         .map_err(DataError::into_domain)?;
+    // `nodes.task_id` references `tasks.task_id`: non-empty credit rows already prove
+    // the task exists, avoiding a redundant `task_exists` round-trip on active tasks.
+    if rows.is_empty()
+        && !repo
+            .task_exists(task_id)
+            .await
+            .map_err(DataError::into_domain)?
+    {
+        return Err(DomainError::NotFound(format!("task {task_id}")));
+    }
     let contributors: Vec<Value> = rows
         .iter()
         .map(|row| {

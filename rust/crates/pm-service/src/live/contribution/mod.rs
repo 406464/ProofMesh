@@ -8,9 +8,9 @@ mod impact;
 mod tests;
 
 use super::{decimal_round as round, tiers::TierConfig};
-use attribution::{
-    known_names, public_attribution_key, MAX_PUBLIC_HARNESS_BYTES, MAX_PUBLIC_MODEL_BYTES,
-};
+#[cfg(test)]
+use attribution::MAX_PUBLIC_HARNESS_BYTES;
+use attribution::{known_names, public_attribution_key, HarnessNames, MAX_PUBLIC_MODEL_BYTES};
 use impact::proof_impact;
 use pm_domain::{canonical_member, ContributionInputs, DomainError};
 use serde_json::{json, Value};
@@ -98,6 +98,7 @@ struct Groups<'a> {
     members: BTreeMap<&'a str, Member<'a>>,
     models: BTreeMap<String, Counts>,
     harnesses: BTreeMap<&'a str, Counts>,
+    harness_names: HarnessNames<'a>,
 }
 impl<'a> Groups<'a> {
     fn record(
@@ -107,12 +108,12 @@ impl<'a> Groups<'a> {
         harness: &'a str,
     ) -> (&mut Member<'a>, &mut Counts, &mut Counts) {
         let model = public_attribution_key(model, MAX_PUBLIC_MODEL_BYTES);
-        let aggregate_harness = if harness == "unknown" {
+        let member_harness = self.harness_names.canonical(harness);
+        let aggregate_harness = if member_harness == "unknown" {
             "other"
         } else {
-            public_attribution_key(harness, MAX_PUBLIC_HARNESS_BYTES)
+            member_harness
         };
-        let member_harness = public_attribution_key(harness, MAX_PUBLIC_HARNESS_BYTES);
         let person = self.members.entry(member).or_default();
         person.models.insert(model);
         person.harnesses.insert(member_harness);
@@ -310,7 +311,12 @@ pub(super) fn aggregate(
         let score = impact;
         total += score;
         let mut row = counts.breakdown();
-        let metrics = json!({"member":name,"models":known_names(person.models),"harnesses":known_names(person.harnesses),
+        let harnesses = person
+            .harnesses
+            .into_iter()
+            .map(|key| groups.harness_names.display(key))
+            .collect();
+        let metrics = json!({"member":name,"models":known_names(person.models),"harnesses":known_names(harnesses),
             "verified_lines":person.lines,"assisted_handoffs":person.handoffs.len(),"useful_replan_triggers":person.triggers.len(),
             "active_seconds":seconds,"active_minutes":minutes,"verify_calls":person.verify_calls,"compile_seconds":round(person.compile_ms as f64 / 1000.,2),
             "self_reported_input_tokens":person.input_tokens,"self_reported_output_tokens":person.output_tokens,"impact_score":impact,
@@ -360,8 +366,13 @@ pub(super) fn aggregate(
             row
         })
         .collect();
-    let harnesses: Vec<_> = groups
+    let mut harnesses: Vec<_> = groups
         .harnesses
+        .into_iter()
+        .map(|(key, counts)| (groups.harness_names.display(key), counts))
+        .collect();
+    harnesses.sort_unstable_by_key(|(name, _)| *name);
+    let harnesses: Vec<_> = harnesses
         .into_iter()
         .map(|(name, counts)| {
             let mut row = counts.breakdown();

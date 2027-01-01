@@ -76,6 +76,7 @@ async fn claim(
         &ClaimNodeRequest {
             node_id: node_id.into(),
             agent_id: format!("{member}:1"),
+            claim_token_id: None,
             member_key: member.into(),
             model_id: format!("{model_family}-pro"),
             allowed_tiers: vec!["S".into(), "A".into(), "B".into()],

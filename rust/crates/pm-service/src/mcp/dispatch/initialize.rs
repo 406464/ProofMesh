@@ -16,6 +16,11 @@ pub(super) fn reply(
             "Use your assigned agent_id for Prover tools: {agent_id}"
         ));
     }
+    if session.notice_recipient().is_some() {
+        instructions.push(
+            r#"On connection, read _meta["proofmesh/broadcasts"] or call notices(action="list", unread=true). After reading each notice, call notices(action="ack", notice_id=<id>) to stop repeat delivery."#.to_string(),
+        );
+    }
     instructions.push(DECOMPOSITION_GUIDANCE.to_string());
     if matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance() {
         instructions.push(catalog::PLANNER_REFLECTOR.to_string());

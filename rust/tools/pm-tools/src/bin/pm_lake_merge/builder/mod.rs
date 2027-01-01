@@ -1,8 +1,8 @@
 mod export;
-mod lean;
+pub(crate) mod lean;
 #[path = "../pipes.rs"]
 mod pipes;
-mod verify;
+pub(crate) mod verify;
 
 pub use export::export_ndjson_to_project;
 pub use verify::verify_exported_project;
@@ -106,6 +106,12 @@ impl VerifyOptions {
 }
 
 impl ResolvedLeanPath {
+    pub(crate) fn cache_dirs(&self) -> Result<&[PathBuf], String> {
+        self.cacheable
+            .then_some(self.dirs.as_slice())
+            .ok_or_else(|| "missing LEAN_PATH entry".to_owned())
+    }
+
     pub fn joined(&self, build_dir: Option<&Path>) -> Result<String, String> {
         std::env::join_paths(
             build_dir

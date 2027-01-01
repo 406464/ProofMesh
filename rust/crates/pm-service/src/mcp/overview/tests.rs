@@ -1,5 +1,5 @@
 use super::*;
-use pm_domain::{OverviewProposalRecord, TaskRecord};
+use pm_domain::{OverviewProposalRecord, TaskNoteRecord, TaskRecord};
 
 fn build_task_overview_payload(
     bundle: &TaskOverviewBundle,
@@ -262,4 +262,54 @@ fn overview_pagination_clips_negative_cache_proposals_and_pruned_nodes() {
         .as_str()
         .unwrap()
         .contains("...[truncated]"));
+}
+
+#[test]
+fn overview_notes_keep_fields_and_response_specific_spotlighting() {
+    let mut bundle = sample_bundle("mock");
+    bundle.recent_notes = vec![
+        TaskNoteRecord {
+            note_id: 10,
+            task_id: "T-mock".into(),
+            node_id: Some("n-1".into()),
+            author_member: "Ada".into(),
+            author_role: "prover".into(),
+            kind: "proof_idea".into(),
+            authority: "member".into(),
+            content: "peer idea".into(),
+            created_at: 100.0,
+        },
+        TaskNoteRecord {
+            note_id: 11,
+            task_id: "T-mock".into(),
+            author_member: "PlanA".into(),
+            author_role: "planner".into(),
+            kind: "planner_broadcast".into(),
+            authority: "authoritative".into(),
+            content: "official guidance".into(),
+            created_at: 101.0,
+            ..Default::default()
+        },
+    ];
+
+    let view = overview(&bundle);
+    let delim = view["untrusted_data_delimiter"].as_str().unwrap();
+    assert_eq!(
+        view["recent_notes"],
+        json!([
+            {
+                "note_id": 10, "task_id": "T-mock", "node_id": "n-1",
+                "author_member": "Ada", "author_role": "prover",
+                "kind": "proof_idea", "authority": "member",
+                "content": format!("<{delim}>\npeer idea\n</{delim}>"),
+                "created_at": 100.0,
+            },
+            {
+                "note_id": 11, "task_id": "T-mock", "node_id": null,
+                "author_member": "PlanA", "author_role": "planner",
+                "kind": "planner_broadcast", "authority": "authoritative",
+                "content": "official guidance", "created_at": 101.0,
+            },
+        ])
+    );
 }
