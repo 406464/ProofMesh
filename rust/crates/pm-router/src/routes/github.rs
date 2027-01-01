@@ -1,4 +1,6 @@
 //! Native GitHub Web login, account snapshot, and admin GitHub membership endpoints.
+mod recovery;
+
 use crate::{
     extract::{cookie_value, credentials, now_seconds, parse_pairs, valid_session_cookie},
     ApiError, AppState,
@@ -73,7 +75,14 @@ fn redirect(location: &str) -> Result<Response, ApiError> {
         .map_err(|_| ApiError::bad_request("invalid redirect"))
 }
 
-pub async fn start(State(state): State<AppState>, req: Request) -> Result<Response, ApiError> {
+pub async fn start(State(state): State<AppState>, req: Request) -> Response {
+    let html = prefers_html(req.headers());
+    start_login(state, req)
+        .await
+        .unwrap_or_else(|error| recovery::response(error, html, false))
+}
+
+async fn start_login(state: AppState, req: Request) -> Result<Response, ApiError> {
     let flow = service(&state)?;
     let pairs = parse_pairs(req.uri())?;
     let next = param(&pairs, "next")?
@@ -94,14 +103,30 @@ pub async fn start(State(state): State<AppState>, req: Request) -> Result<Respon
     Ok(r)
 }
 
-pub async fn callback(State(state): State<AppState>, req: Request) -> Result<Response, ApiError> {
+pub async fn callback(State(state): State<AppState>, req: Request) -> Response {
+    let html = prefers_html(req.headers());
+    let mut cancelled = false;
+    finish_login(state, req, &mut cancelled)
+        .await
+        .unwrap_or_else(|error| recovery::response(error, html, cancelled))
+}
+
+async fn finish_login(
+    state: AppState,
+    req: Request,
+    cancelled: &mut bool,
+) -> Result<Response, ApiError> {
     let flow = service(&state)?;
     let pairs = parse_pairs(req.uri())?;
+    let nonce = param(&pairs, "state")?.unwrap_or_default();
+    let code = param(&pairs, "code")?.unwrap_or_default();
+    // A provider denial is only a display hint. Always run the original checks.
+    *cancelled = code.is_empty() && matches!(param(&pairs, "error"), Ok(Some("access_denied")));
     let (bearer, next) = flow
         .finish(
-            param(&pairs, "state")?.unwrap_or_default(),
+            nonce,
             cookie_value(req.headers(), STATE).unwrap_or_default(),
-            param(&pairs, "code")?.unwrap_or_default(),
+            code,
             now_seconds(),
         )
         .await?;

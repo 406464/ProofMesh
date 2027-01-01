@@ -55,7 +55,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 )
                 .await
             }
-            "ping" => rpc_ok(rpc_id, json!({})),
+            "ping" => {
+                if let (Some(member), Some(pat)) = (&session.auth.member_id, &session.auth.pat_id) {
+                    self.config.presence.record_pat_ping(member, pat, now);
+                }
+                rpc_ok(rpc_id, json!({}))
+            }
             "tools/list" => {
                 self.touch_mcp_presence(session, "tools/list", None, now)
                     .await;
@@ -186,7 +191,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 if matches!(
                     tool_name,
                     "list_work" | "inspect_task" | "claim_node" | "submit_proof"
-                ) && payload.get("ok").and_then(Value::as_bool) != Some(false)
+                ) && target != "verify_refutation"
+                    && payload.get("ok").and_then(Value::as_bool) != Some(false)
                     && session.reward_mode().await
                 {
                     if !payload.is_object() {
@@ -325,18 +331,22 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "renew_lease" => self.handle_renew_lease(session, args, clock).await,
             "get_lease_status" => self.handle_get_lease_status(session, args, now).await,
             "list_open_nodes" => self.handle_list_open_nodes(session, args, now).await,
+            "release_lease" => self.handle_release_lease(session, args, clock).await,
             "release_after_submit" => self.handle_release_after_submit(session, args, now).await,
             "list_active_leases" => self.handle_list_active_leases(session, args, now).await,
             "save_checkpoint" => self.handle_save_checkpoint(session, args, clock).await,
             "report_failure" => self.handle_report_failure(session, args, now).await,
-            "verify_draft" | "submit_proof" => {
+            "verify_draft" | "verify_refutation" | "submit_proof" => {
                 let operation = jobs::ProofDeliveryOperation::parse(tool_name)?;
                 let command = jobs::decode_proof_delivery_command(operation, args)?;
                 self.deliver_proof(session, command, clock).await
             }
             "get_verification_job" => {
                 let job_id = required_str(args, "job_id")?;
-                self.read_verification_job(session, job_id, clock).await
+                let include_source =
+                    optional_bool(args, "include_refutation_source")?.unwrap_or(false);
+                self.read_verification_job(session, job_id, clock, include_source)
+                    .await
             }
             "submit_skeleton" => self.handle_submit_skeleton(session, args, clock).await,
             "submit_refinement" => self.handle_submit_refinement(session, args, clock).await,

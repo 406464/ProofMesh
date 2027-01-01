@@ -14,6 +14,7 @@ pub mod planner_flow;
 pub mod planning;
 pub mod points;
 pub mod presence;
+pub mod profiles;
 pub mod projects;
 pub mod reward_quotes;
 pub mod verifier;

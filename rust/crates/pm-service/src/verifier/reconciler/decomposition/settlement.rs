@@ -67,11 +67,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             .cloned()
             .filter(Value::is_array)
             .unwrap_or_else(|| {
-                if diagnostic.is_empty() {
-                    json!([error_msg])
-                } else {
-                    json!([diagnostic])
-                }
+                json!(
+                    super::super::diagnostics::Diagnostics::from_detail(false, Some(&diagnostic))
+                        .errors
+                )
             });
         let verifiable_fact = val
             .get("verifiable_fact")
@@ -94,6 +93,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             "retryable": false,
             "error": "glue verification failed",
             "errors": errors,
+            "warning_count": val.get("warning_count").and_then(Value::as_u64).unwrap_or(0),
             "diagnostic": diagnostic,
             "lean_error_digest": lean_error_digest,
             "verifiable_fact": verifiable_fact,

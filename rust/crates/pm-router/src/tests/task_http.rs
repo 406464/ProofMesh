@@ -285,28 +285,42 @@ async fn task_overview_etag_salts_identical_summary_and_full_payloads() {
     assert_eq!(body, full_body);
 }
 
-#[tokio::test]
-async fn task_proposals_list_and_review_http_contract() {
-    let app = build_router(
+fn proposal_router() -> Router {
+    build_router(
         state_with(&[RouteGroup::Tasks, RouteGroup::Planner])
             .with_planner_service(Some(Arc::new(ProposalTestPlanner))),
-    );
+    )
+}
+
+#[tokio::test]
+async fn task_proposals_list_and_review_http_contract() {
+    let app = proposal_router();
 
     // Anonymous list -> 401
     let (status, _, _) = call(app.clone(), request("/api/tasks/T-1/proposals")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Authenticated member list -> 200 with full fields
-    let (status, _, body) = call(
+    // Authenticated member list -> 200 with full fields and weak ETag
+    let (status, headers, body) = call(
         app.clone(),
         request_with_token("/api/tasks/T-1/proposals?status=PENDING", "member"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let etag = headers[header::ETAG].clone();
     let payload = json(&body);
     assert_eq!(payload["task_id"], "T-1");
     assert_eq!(payload["proposals"][0]["proposal_id"], "rp_1");
     assert_eq!(payload["proposals"][0]["glue_proof"], "exact c_keep");
+
+    let mut conditional = request_with_token("/api/tasks/T-1/proposals?status=PENDING", "member");
+    conditional
+        .headers_mut()
+        .insert(header::IF_NONE_MATCH, etag.clone());
+    let (status_304, headers_304, body_304) = call(app.clone(), conditional).await;
+    assert_eq!(status_304, StatusCode::NOT_MODIFIED);
+    assert_eq!(headers_304[header::ETAG], etag);
+    assert!(body_304.is_empty());
 
     // Prover cannot review -> 403
     let (status, _, _) = call(
@@ -425,4 +439,133 @@ async fn task_proposals_list_and_review_http_contract() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body)["status"], "REJECTED");
+}
+
+#[tokio::test]
+async fn planner_and_proposal_requests_share_validation_errors() {
+    let app = proposal_router();
+    for (path, field, payload) in [
+        ("/api/tasks/T-1/nodes/n_1/release", "reason", json!({})),
+        (
+            "/api/tasks/T-1/proposals/rp_1/review",
+            "review_note",
+            json!({"decision": "approve"}),
+        ),
+    ] {
+        let post = |payload| post_json(path, Some("named-planner"), payload);
+
+        let mut request = post(payload.clone());
+        request
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        let (status, _, body) = call(app.clone(), request).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(json(&body)["error"], "expected application/json");
+
+        let mut unexpected = payload.clone();
+        unexpected["extra"] = json!(1);
+        let (status, _, body) = call(app.clone(), post(unexpected)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["error"], "unexpected argument: extra");
+
+        let mut wrong_type = payload;
+        wrong_type[field] = json!(1);
+        let (status, _, body) = call(app.clone(), post(wrong_type)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["error"], format!("{field} must be a string"));
+    }
+}
+
+#[tokio::test]
+async fn planner_and_proposal_body_limits_count_wire_bytes() {
+    let app = proposal_router();
+    for (path, limit) in [
+        ("/api/tasks/T-1/nodes/n_1/release", 16 * 1024 * 1024),
+        ("/api/tasks/T-1/proposals/rp_1/review", 1024 * 1024),
+    ] {
+        // Reach field validation at the exact limit without making a business write.
+        // The extra byte is still legal JSON whitespace and the character count fits.
+        for (size, expected, message) in [
+            (limit, StatusCode::BAD_REQUEST, "unexpected argument: extra"),
+            (
+                limit + 1,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request too large",
+            ),
+        ] {
+            let mut bytes = r#"{"extra":"∀"}"#.as_bytes().to_vec();
+            bytes.resize(size, b' ');
+            let mut req = post_json(path, Some("named-planner"), json!({}));
+            *req.body_mut() = Body::from(bytes);
+            let (status, _, body) = call(app.clone(), req).await;
+            assert_eq!(status, expected, "{path}, {size} bytes");
+            assert_eq!(json(&body)["error"], message, "{path}, {size} bytes");
+        }
+    }
+}
+
+#[tokio::test]
+async fn planner_and_proposal_check_access_before_decoding_json() {
+    let app = proposal_router();
+    for path in [
+        "/api/tasks/T-1/nodes/n_1/release",
+        "/api/tasks/T-1/proposals/rp_1/review",
+    ] {
+        let mut cross_origin = post_json(path, None, Value::Null);
+        cross_origin
+            .headers_mut()
+            .insert(header::ORIGIN, "https://other.invalid".parse().unwrap());
+        let (status, _, body) = call(app.clone(), cross_origin).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(json(&body)["error"], "same-origin request required");
+
+        for (token, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("member"), StatusCode::FORBIDDEN),
+            (Some("named-planner"), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ] {
+            let mut req = post_json(path, token, json!({}));
+            req.headers_mut().remove(header::CONTENT_TYPE);
+            *req.body_mut() = Body::from("{");
+            let (status, _, _) = call(app.clone(), req).await;
+            assert_eq!(status, expected, "{path}");
+        }
+
+        for (raw, message) in [("{", "invalid JSON body"), ("[]", "expected JSON object")] {
+            let mut req = post_json(path, Some("named-planner"), json!({}));
+            req.headers_mut().insert(
+                header::CONTENT_TYPE,
+                "Application/JSON; charset=utf-8".parse().unwrap(),
+            );
+            *req.body_mut() = Body::from(raw);
+            let (status, _, body) = call(app.clone(), req).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(json(&body)["error"], message, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn proposal_review_validates_optional_evidence_in_order_for_both_decisions() {
+    let app = proposal_router();
+    let review = |payload| {
+        post_json(
+            "/api/tasks/T-1/proposals/rp_1/review",
+            Some("named-planner"),
+            payload,
+        )
+    };
+    for decision in ["approve", "reject"] {
+        let mut payload = json!({
+            "decision": decision, "review_note": [], "small_case": 1, "counterexample": false
+        });
+        for field in ["review_note", "small_case", "counterexample"] {
+            let (status, _, body) = call(app.clone(), review(payload.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(json(&body)["error"], format!("{field} must be a string"));
+            payload[field] = Value::Null;
+        }
+        let (status, _, _) = call(app.clone(), review(payload)).await;
+        assert_eq!(status, StatusCode::OK);
+    }
 }

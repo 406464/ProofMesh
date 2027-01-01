@@ -1,4 +1,4 @@
-use super::holes::{find_outer_assignment, match_sorry_rhs};
+use super::holes::{find_outer_assignment, match_sorry_rhs, SkippedHeader};
 use super::{
     check_child_statement_attributes, contains_ident_token, is_ident_continue, lexer,
     match_keyword_at, visible_lean_source, ExpandedSkeleton, MAX_SKELETON_BYTES,
@@ -46,9 +46,15 @@ pub fn expand_skeleton(
             "default_difficulty must be hard, normal, or chore".into(),
         ));
     }
-    if skeleton_proof.trim().is_empty() || skeleton_proof.len() > MAX_SKELETON_BYTES {
+    if skeleton_proof.len() > MAX_SKELETON_BYTES {
+        return Err(DomainError::BadRequest(format!(
+            "skeleton_proof is {} UTF-8 bytes, exceeds {MAX_SKELETON_BYTES} bytes",
+            skeleton_proof.len()
+        )));
+    }
+    if skeleton_proof.trim().is_empty() {
         return Err(DomainError::BadRequest(
-            "skeleton_proof must be a non-empty bounded Lean term".into(),
+            "skeleton_proof must be a non-empty Lean term".into(),
         ));
     }
     if skeleton_proof.contains('"') || skeleton_proof.contains('«') || skeleton_proof.contains('»')
@@ -65,6 +71,7 @@ pub fn expand_skeleton(
     let mut seen_names = BTreeSet::new();
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
 
+    let mut skipped: Option<SkippedHeader> = None;
     let mut pos = 0;
     while pos < visible.len() {
         let Some(rel) = visible[pos..].find("have") else {
@@ -114,11 +121,21 @@ pub fn expand_skeleton(
         if !visible[cursor..].starts_with(':') || visible[cursor..].starts_with(":=") {
             continue;
         }
+        if let Some(header) = skipped.take() {
+            header.check(visible, have_pos)?;
+        }
         let after_colon = cursor + 1;
-        let Some((assign_start, assign_end)) =
-            find_outer_assignment(visible, have_pos, after_colon)
-        else {
-            continue;
+        let (assign_start, assign_end) = match find_outer_assignment(visible, have_pos, after_colon)
+        {
+            Ok(assignment) => assignment,
+            Err(reason) => {
+                skipped = Some(SkippedHeader {
+                    start: have_pos,
+                    name,
+                    reason,
+                });
+                continue;
+            }
         };
         let Some((had_by, sorry_start, sorry_end)) = match_sorry_rhs(visible, assign_end) else {
             continue;
@@ -175,6 +192,9 @@ pub fn expand_skeleton(
         pos = sorry_end;
     }
 
+    if let Some(header) = skipped {
+        header.check(visible, visible.len())?;
+    }
     if children.is_empty() {
         return Err(DomainError::BadRequest(
             "a skeleton requires 1 to 8 named have holes".into(),

@@ -4,7 +4,10 @@
 //! to authoritative `pm_work_items.spec` (never trusting author-submitted
 //! `frozen_statement` or author-expanded `allowed_imports`).
 
-use super::{assemble_glue_obligation, normalize_statement, spec_string_array, AssembledLeanLeaf};
+use super::{
+    assemble_glue_obligation, authoritative_v4_statement, check_v4_statement, spec_string_array,
+    AssembledLeanLeaf,
+};
 use crate::mcp::skeleton::validate_module_names;
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafVerificationContext,
@@ -117,13 +120,7 @@ pub fn assemble_v4_glue_delivery(
     if delivery_kind != "decomposition" {
         return Ok(None);
     }
-    let Some(authoritative_raw) = work_spec
-        .get("frozen_statement")
-        .or_else(|| work_spec.get("statement"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(authoritative_raw) = authoritative_v4_statement(work_spec) else {
         return Ok(None);
     };
     let Value::Object(map) = serde_json::from_str::<Value>(content).map_err(|_| {
@@ -133,22 +130,7 @@ pub fn assemble_v4_glue_delivery(
         return Ok(None);
     };
 
-    let authoritative_stmt = normalize_statement(authoritative_raw, "work spec statement")?;
-
-    // Reject forged parent statements fail-closed if echoed in delivery content.
-    if let Some(claimed_raw) = map
-        .get("frozen_statement")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let claimed = normalize_statement(claimed_raw, "delivery frozen_statement")?;
-        if claimed != authoritative_stmt {
-            return Err(DomainError::BadRequest(
-                "delivery frozen_statement does not match work spec".into(),
-            ));
-        }
-    }
+    let authoritative_stmt = check_v4_statement(authoritative_raw, &map)?;
 
     let Some(glue_proof) = delivery_glue_proof(&map)? else {
         return Ok(None);

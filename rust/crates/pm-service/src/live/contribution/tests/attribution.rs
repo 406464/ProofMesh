@@ -1,4 +1,76 @@
 #[test]
+fn custom_harness_display_does_not_depend_on_session_order() {
+    let mut raw = ContributionInputs {
+        nodes: vec![node("leaf", None, "Ada", "VERIFIED", "P")],
+        sessions: [("Bob", "MyTool"), ("Ada", "mytool")]
+            .map(|(member, name)| ContributionSession {
+                node_id: "leaf".into(),
+                member_key: member.into(),
+                harness: name.into(),
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    };
+    let first = report(&raw).leaderboards;
+    raw.sessions.reverse();
+    assert_eq!(first, report(&raw).leaderboards);
+    assert_eq!(first["harnesses"][0]["harness"], "MyTool");
+    assert_eq!(first["harnesses"][0]["sessions"], 2);
+}
+
+#[test]
+fn harness_aliases_merge_across_nodes_sessions_and_events_without_changing_scores() {
+    let mut solved = node("leaf", None, "Ada", "VERIFIED", "P");
+    solved.harness = Some("Codex-CLI".into());
+    let raw = ContributionInputs {
+        nodes: vec![solved],
+        sessions: [
+            " codex ",
+            "ANTIGRAVITY",
+            "OtherTool",
+            "othertool",
+            "UNKNOWN",
+        ]
+        .map(|name| ContributionSession {
+            node_id: "leaf".into(),
+            member_key: "Ada".into(),
+            harness: name.into(),
+            model_id: "MyModel".into(),
+            ..Default::default()
+        })
+        .into(),
+        events: ["antigravity", "cOdEx", "Google Antigravity"]
+            .map(|name| ContributionEvent {
+                operator: "Ada".into(),
+                kind: "claimed".into(),
+                harness: Some(name.into()),
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    };
+    let board = report(&raw).leaderboards;
+    let member = &board["members"][0];
+    assert_eq!(
+        member["harnesses"],
+        json!(["Antigravity", "OtherTool", "codex"])
+    );
+    assert_eq!(member["models"], json!(["MODEL", "MyModel"]));
+    assert_eq!(member["impact_score"], 14.);
+    let harnesses = board["harnesses"].as_array().unwrap();
+    assert_eq!(harnesses.len(), 4);
+    let row = |name: &str| harnesses.iter().find(|r| r["harness"] == name).unwrap();
+    assert_eq!(row("Antigravity")["sessions"], 1);
+    assert_eq!(row("Antigravity")["research_events"], 2);
+    assert_eq!(row("codex")["verified_leaves"], 1);
+    assert_eq!(row("codex")["sessions"], 1);
+    assert_eq!(row("codex")["research_events"], 1);
+    assert_eq!(row("OtherTool")["sessions"], 2);
+    assert_eq!(row("other")["sessions"], 1);
+}
+
+#[test]
 fn public_aggregates_keep_totals_without_a_named_leaderboard() {
     let raw = ContributionInputs {
         nodes: vec![node("n", None, "PrivateHandle", "VERIFIED", "example")],

@@ -29,14 +29,16 @@ pub struct MultiMergeTopologySnapshot {
 }
 
 const HEADER_SQL: &str = r#"
-SELECT task_id, merge_version, status, merge_mode, backend, module_name,
-       frozen_statement, shared_prelude,
-       CASE WHEN jsonb_typeof(pm_json_extract_jsonb(imports, '$')) = 'array'
-            THEN pm_json_extract_jsonb(imports, '$') ELSE '[]'::jsonb END AS imports,
-       CASE WHEN jsonb_typeof(pm_json_extract_jsonb(allowed_imports, '$')) = 'array'
-            THEN pm_json_extract_jsonb(allowed_imports, '$') ELSE '[]'::jsonb END AS allowed_imports
-FROM tasks
-WHERE task_id = $1
+SELECT t.task_id, t.merge_version, t.status, t.merge_mode, t.backend, t.module_name,
+       t.frozen_statement, t.shared_prelude,
+       CASE WHEN t.imports = '[]' THEN '[]'::jsonb
+            WHEN jsonb_typeof(imp.v) = 'array' THEN imp.v ELSE '[]'::jsonb END AS imports,
+       CASE WHEN t.allowed_imports = '[]' THEN '[]'::jsonb
+            WHEN jsonb_typeof(allow_imp.v) = 'array' THEN allow_imp.v ELSE '[]'::jsonb END AS allowed_imports
+FROM tasks t
+LEFT JOIN LATERAL (SELECT pm_json_extract_jsonb(t.imports, '$') AS v WHERE t.imports <> '[]') imp ON TRUE
+LEFT JOIN LATERAL (SELECT pm_json_extract_jsonb(t.allowed_imports, '$') AS v WHERE t.allowed_imports <> '[]') allow_imp ON TRUE
+WHERE t.task_id = $1
 "#;
 
 fn decode_header(

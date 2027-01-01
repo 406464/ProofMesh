@@ -164,6 +164,9 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     .await;
     let pat2_secret = pat2["token"].as_str().unwrap().to_string();
 
+    let profile_path =
+        super::profiles::browser(&c, &endpoint, origin, &cookie, &pat2_secret, &admin).await;
+
     let manage = |v: Value| post("/api/admin/github", v).bearer_auth(&admin);
     let view = expect(manage(json!({})), 200).await;
     assert!(view["deadline"].is_null());
@@ -317,6 +320,10 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     assert_eq!(member_assigned, "gh-902");
 
     expect(manage(json!({"action": "remove", "github_id": 1})), 200).await;
+    assert_eq!(
+        expect_no_store(c.get(endpoint(&profile_path)).bearer_auth(&admin), 404).await,
+        json!({"error":"profile not public"})
+    );
     assert_eq!(
         expect(
             c.get(endpoint("/auth/github/session"))

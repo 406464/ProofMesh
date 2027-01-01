@@ -36,6 +36,7 @@ pub const SUBSTANTIVE_WORK_TARGETS: &[&str] = &[
     "claim_next_node",
     "submit_proof",
     "verify_draft",
+    "verify_refutation",
     "submit_skeleton",
     "submit_refinement",
     "save_checkpoint",
@@ -103,6 +104,8 @@ pub struct PresenceActivity<'a> {
 
 #[derive(Debug, Clone)]
 struct TrackedEntry {
+    // Private account view only. A ping identifies a PAT, never an individual Agent.
+    pat_pings: BTreeMap<String, f64>,
     last_seen_at: f64,
     last_prover_seen_at: Option<f64>,
     last_work_at: Option<f64>,
@@ -206,6 +209,30 @@ impl PresenceTracker {
         }
     }
 
+    pub(crate) fn record_pat_ping(&self, member: &str, pat_id: &str, now: f64) {
+        if let Some(entry) = self.lock_inner().entries.get_mut(member) {
+            entry
+                .pat_pings
+                .retain(|_, seen| within_past(*seen, now, self.ttl_seconds));
+            entry
+                .pat_pings
+                .entry(pat_id.to_owned())
+                .and_modify(|seen| *seen = seen.max(now))
+                .or_insert(now);
+        }
+    }
+
+    pub(crate) fn pat_pings(&self, member: &str, now: f64) -> BTreeMap<String, f64> {
+        let mut inner = self.lock_inner();
+        let Some(entry) = inner.entries.get_mut(member) else {
+            return BTreeMap::new();
+        };
+        entry
+            .pat_pings
+            .retain(|_, seen| within_past(*seen, now, self.ttl_seconds));
+        entry.pat_pings.clone()
+    }
+
     pub fn ttl_seconds(&self) -> f64 {
         self.ttl_seconds
     }
@@ -260,6 +287,7 @@ impl PresenceTracker {
             .entries
             .entry(member_key.to_owned())
             .or_insert_with(|| TrackedEntry {
+                pat_pings: BTreeMap::new(),
                 last_seen_at: now,
                 last_prover_seen_at: None,
                 last_work_at: None,

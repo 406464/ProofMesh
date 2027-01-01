@@ -266,7 +266,7 @@ pub async fn me_tokens(State(state): State<AppState>, request: Request) -> Respo
                 Ok(a) => a,
                 Err(err) => return err.into_response(),
             };
-            if auth.via_pat {
+            if auth.pat_id.is_some() {
                 return ApiError::forbidden("personal access token cannot mint another token")
                     .into_response();
             }
@@ -348,7 +348,7 @@ pub async fn me_agents(State(state): State<AppState>, request: Request) -> Respo
                 .prover_snapshot(&auth, activity, now)
                 .await
             {
-                Ok(snap) => ok_json(&snap),
+                Ok(snap) => no_store_json(StatusCode::OK, &snap),
                 Err(err) => ApiError::from(err).into_response(),
             }
         }

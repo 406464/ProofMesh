@@ -37,7 +37,12 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
             ));
         }
         let handle = SystemSecretGenerator.token_urlsafe(32)?;
-        let grant = self.api.device_code().await.map_err(unavailable)?;
+        let grant = self
+            .api
+            .device_code()
+            .await
+            .inspect_err(|error| error.report("device_start"))
+            .map_err(unavailable)?;
         let handle_hash = sha256_hex(&handle);
         let record = PendingDeviceFlowRecord {
             device_code: grant.device_code,
@@ -77,6 +82,7 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
             match self.api.exchange_device(&entry.device_code).await {
                 Ok(exchange) => exchange,
                 Err(err) => {
+                    err.report("device_poll");
                     // Restore on transient GitHub API blips so a network error
                     // never destroys an in-flight device login.
                     let _ = self

@@ -47,6 +47,13 @@ pub struct PublicVerificationJobRecord {
     pub explicit_submission: bool,
     pub result_json: Option<String>,
     pub exception_type: Option<String>,
+    /// Timing and the live remote observation are projected by the job endpoint only.
+    #[serde(skip)]
+    pub created_at_ms: Option<u64>,
+    #[serde(skip)]
+    pub settled_at_ms: Option<u64>,
+    #[serde(skip)]
+    pub remote_state: Option<String>,
 }
 
 /// Request to commit a verified leaf proof under row-level CAS fencing.

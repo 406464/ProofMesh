@@ -2,6 +2,7 @@
 //! external unified `ProofMesh-Verifier` (`pm-verifier-server`).
 
 mod http;
+mod metrics;
 mod plans;
 mod receipts;
 mod runner;
@@ -30,6 +31,35 @@ const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
 /// Matches `pm-worker::service::plan::MAX_PLAN_BYTES` (2 MiB total JSON plan).
 pub const MAX_SAME_HOST_PLAN_BYTES: usize = 2 * 1024 * 1024;
 const SAME_HOST_PLAN_SIZE_ERROR_PREFIX: &str = "assembled same-host Lean plan is ";
+
+const REJECTED: &str = "external verifier rejected verification request";
+
+// Error bodies are not part of the signed protocol. Never return free text,
+// including messages, source excerpts, paths or unrecognized reason codes.
+pub(in crate::verifier) fn known_rejection(code: &str) -> Option<&str> {
+    matches!(
+        code,
+        "invalid_request"
+            | "invalid_signatures"
+            | "invalid_lean_source"
+            | "payload_too_large"
+            | "scope_mismatch"
+            | "plan_rejected"
+            | "lean_payload_required"
+    )
+    .then_some(code)
+}
+
+/// Only accept the exact public error format from post_enqueue. Other bridge
+/// implementations can return arbitrary BadRequest messages.
+pub(in crate::verifier) fn lean_rejection_code(message: &str) -> Option<&str> {
+    known_rejection(
+        message
+            .strip_prefix(REJECTED)?
+            .strip_prefix(" (")?
+            .strip_suffix(')')?,
+    )
+}
 
 pub(crate) fn is_same_host_plan_size_rejection(error: &DomainError) -> bool {
     matches!(
@@ -235,7 +265,44 @@ pub trait ExternalVerifierApi: Send + Sync {
         self.poll_trusted_status(request).await
     }
 
-    /// Check the final wire body or local plan before reserving a replan job.
+    /// Fetch one status with observational metrics kept separate from the verdict.
+    async fn observe_trusted_status(
+        &self,
+        request: &VerifierRequestEnvelope,
+        preserve_plan_on_missing: bool,
+    ) -> Result<(TrustedJobStatus, pm_domain::VerificationMetrics), DomainError> {
+        let status = if preserve_plan_on_missing {
+            self.probe_trusted_status(request).await?
+        } else {
+            self.poll_trusted_status(request).await?
+        };
+        let metrics = metrics::observations(&status, &Value::Null);
+        Ok((status, metrics))
+    }
+
+    /// Mirror pm-verifier-contract::lean::valid_signature_sizes before reservation.
+    /// Drafts, module targets and multi-declaration jobs retain the smaller cap.
+    fn preflight_lean_payload(&self, payload: &VerifierLeanPayload) -> Result<(), DomainError> {
+        let limit_bytes = if super::is_lean_l1_capability(&payload.request.capability)
+            && payload.target_module.is_none()
+            && payload.signatures.len() == 1
+        {
+            64 * 1024
+        } else {
+            16 * 1024
+        };
+        for signature in &payload.signatures {
+            let signature_bytes = signature.len();
+            if signature_bytes > limit_bytes {
+                return Err(DomainError::BadRequest(format!(
+                    "SIGNATURE_TOO_LARGE: signature_bytes={signature_bytes}, limit_bytes={limit_bytes} (UTF-8). Shorten the parent or child propositions, move data to helpers, or split the goal further."
+                )));
+            }
+        }
+        self.preflight_replan_payload(payload)
+    }
+
+    /// Transport-specific body/plan check, originally exposed for replan jobs.
     fn preflight_replan_payload(&self, payload: &VerifierLeanPayload) -> Result<(), DomainError> {
         check_lean_body_size(payload)
     }
@@ -336,7 +403,7 @@ pub(crate) fn extract_peak_rss_mb_from_map(map: &serde_json::Map<String, Value>)
             map.get("peak_rss_kb")
                 .and_then(Value::as_u64)
                 .filter(|&kb| kb > 0)
-                .map(|kb| ((kb as f64 / 1024.0) * 100.0).round() / 100.0)
+                .map(|kb| kb as f64 / 1024.0)
         })
 }
 

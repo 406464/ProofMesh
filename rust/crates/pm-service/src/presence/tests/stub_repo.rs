@@ -275,7 +275,7 @@ impl NodeWriteRepository for StubRepo {
             instance_session: req.instance_session.clone(),
             explicit_submission: req.explicit_submission,
             result_json: None,
-            exception_type: None,
+            ..Default::default()
         })
     }
     async fn verification_job_owners(

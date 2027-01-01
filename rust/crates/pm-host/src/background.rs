@@ -104,7 +104,22 @@ impl BackgroundTasks {
         self.handles.is_empty()
     }
 
-    /// Signals every background task to stop and awaits clean completion.
+    /// Start draining the writers when Axum stops accepting connections. An
+    /// outstanding HTTP body or a slow reader must not pin the standby behind
+    /// the old slot. Each writer still owns the lock until its last operation
+    /// finishes. Accepted requests may enqueue durable work for the next slot.
+    pub fn drain_on(
+        &self,
+        signal: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let stop = self.shutdown_tx.clone();
+        async move {
+            signal.await;
+            let _ = stop.send(true);
+        }
+    }
+
+    /// Also signal on server errors, then await all writers before exiting.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         for handle in self.handles {

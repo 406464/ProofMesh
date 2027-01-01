@@ -269,6 +269,7 @@ pub(super) async fn exercise(config: PgPoolConfig) {
     ));
     check_failure_pages(&pool, &repo).await;
     check_overview_fragment_bytes(&pool, &repo).await;
+    check_escaped_lemma_tags(&pool, &repo).await;
     pool.close().await;
 
     // Opening the connection shares the 100 ms acquire budget, which a loaded host can exceed.
@@ -293,4 +294,90 @@ pub(super) async fn exercise(config: PgPoolConfig) {
     ));
     drop(held);
     limited.close().await;
+}
+
+async fn check_escaped_lemma_tags(pool: &PgPoolHandle, repo: &PgRepositories) {
+    use pm_data::McpReadRepository;
+    use pm_domain::SearchVerifiedLemmasQuery;
+
+    let quoted_tags = serde_json::to_string(&vec!["a\"b", "plain"]).unwrap();
+    let slash_tags = serde_json::to_string(&vec!["a\\b"]).unwrap();
+    let unicode_toolkit = "[\"\\u0054ool-Kit\"]";
+    for (tid, tags) in [
+        ("T-tag-quote", quoted_tags.as_str()),
+        ("T-tag-slash", slash_tags.as_str()),
+        ("T-tag-unicode-tk", unicode_toolkit),
+    ] {
+        sqlx::query(
+            "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, tags, backend)
+             VALUES ($1, 'EscapedTagMod', 'True', '[]', $2, 'lean4')",
+        )
+        .bind(tid)
+        .bind(tags)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        let nid = format!("{tid}-root");
+        sqlx::query(
+            "INSERT INTO nodes(node_id, task_id, statement, imports, status, verified_body)
+             VALUES ($1, $2, 'lemma escaped_tag_target_alpha : True', '[]',
+                     'VERIFIED', 'by trivial')",
+        )
+        .bind(&nid)
+        .bind(tid)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+
+    for tokens in [
+        vec!["escaped_tag_target".into()],
+        vec!["escaped_tag".into(), "alpha".into()],
+    ] {
+        let by_quote = repo
+            .search_verified_lemmas(&SearchVerifiedLemmasQuery {
+                tokens: tokens.clone(),
+                tag: Some("A\"B".into()),
+                include_proof: true,
+                candidate_limit: 20,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(by_quote.len(), 1);
+        assert_eq!(by_quote[0].task_id, "T-tag-quote");
+        assert_eq!(by_quote[0].verified_body, "by trivial");
+
+        let by_slash = repo
+            .search_verified_lemmas(&SearchVerifiedLemmasQuery {
+                tokens: tokens.clone(),
+                tag: Some("a\\b".into()),
+                candidate_limit: 20,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(by_slash.len(), 1);
+        assert_eq!(by_slash[0].task_id, "T-tag-slash");
+
+        let ranked = repo
+            .search_verified_lemmas(&SearchVerifiedLemmasQuery {
+                tokens,
+                candidate_limit: 20,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].task_id, "T-tag-unicode-tk");
+    }
+
+    sqlx::query("DELETE FROM nodes WHERE task_id LIKE 'T-tag-%'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM tasks WHERE task_id LIKE 'T-tag-%'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
 }
