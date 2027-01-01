@@ -4,8 +4,9 @@ use super::{
 };
 use crate::live::tiers::{tier_rank, TierConfig};
 use crate::workbench::ImportEvidence;
-use pm_domain::{DispatchNodeRow, SkeletonHoleReceipt};
+use pm_domain::{DispatchNodeRow, SkeletonHoleReceipt, TaskFailureClassRecord};
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Retired `model_tiers.tier_distance`: the absolute rank distance between
@@ -180,6 +181,7 @@ pub(super) fn rank_dispatch<'a>(
             }
         }
         let assembled = preview.is_some().then(|| assemblable_set(nodes));
+        let mut failure_index = None;
         let mut unblocks: BTreeMap<&str, i64> = BTreeMap::new();
         for node in nodes {
             for dep in &node.depends_on {
@@ -272,12 +274,11 @@ pub(super) fn rank_dispatch<'a>(
                 ranked.push((parts, node, None));
                 continue;
             };
-            let node_failures: Vec<_> = bundle
-                .failures
-                .iter()
-                .filter(|failure| failure.node_id == node.node_id)
-                .cloned()
-                .collect();
+            // Avoid building the index when every node is filtered out.
+            let node_failures = failure_index
+                .get_or_insert_with(|| failures_by_node(&bundle.failures))
+                .get(node.node_id.as_str())
+                .map_or(&[][..], Cow::as_ref);
             let solvability = node_solvability(
                 &task_record,
                 &parts,
@@ -285,7 +286,7 @@ pub(super) fn rank_dispatch<'a>(
                 &merged,
                 coverage,
                 evidence,
-                &node_failures,
+                node_failures,
             );
             let deps_assemblable = node
                 .depends_on
@@ -306,4 +307,21 @@ pub(super) fn rank_dispatch<'a>(
 
     ranked.sort_by(|a, b| rank_less(&a.0, &b.0));
     ranked
+}
+
+/// FAILURE_HISTORY groups a task's records by node. Borrow each contiguous
+/// slice once instead of scanning and cloning all failures per candidate.
+/// In-memory callers may interleave nodes. Concatenate those runs in input
+/// order so equal latest IDs retain the same tie break as a linear filter.
+fn failures_by_node(
+    records: &[TaskFailureClassRecord],
+) -> HashMap<&str, Cow<'_, [TaskFailureClassRecord]>> {
+    let mut index: HashMap<_, Cow<'_, [TaskFailureClassRecord]>> = HashMap::new();
+    for run in records.chunk_by(|a, b| a.node_id == b.node_id) {
+        index
+            .entry(run[0].node_id.as_str())
+            .and_modify(|prior| prior.to_mut().extend_from_slice(run))
+            .or_insert(Cow::Borrowed(run));
+    }
+    index
 }

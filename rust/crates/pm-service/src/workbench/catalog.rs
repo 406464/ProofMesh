@@ -92,58 +92,28 @@ impl<R: TaskRepository> WorkbenchService<R> {
         now: f64,
         query: CatalogQuery,
     ) -> Result<Value, DomainError> {
-        let offset = query.offset();
-        let (items, total) = self.catalog_entries(auth, now, &query, offset, &[]).await?;
-        Ok(
-            json!({"items": items, "page": query.page, "limit": query.limit,
-            "total": total, "has_more": offset + i64::from(query.limit) < total}),
-        )
-    }
-
-    /// REST uses page numbers. MCP offsets need not be page-aligned.
-    pub(crate) async fn catalog_entries(
-        &self,
-        auth: &AuthContext,
-        now: f64,
-        query: &CatalogQuery,
-        offset: i64,
-        required_tags: &[String],
-    ) -> Result<(Vec<TaskCatalogueEntry>, i64), DomainError> {
         let filter = scope(auth, query.flags)?;
+        let offset = query.offset();
         let limit = i64::from(query.limit);
-        // Web's default "recent" preserves the original catalogue's unique task_id order.
-        let simple = !query.flags.ready_only
-            && required_tags.is_empty()
-            && query.q.is_empty()
-            && !query.attention
-            && !query.leased
-            && query.sort == CatalogSort::Recent
-            && !matches!(
-                query.status.as_deref(),
-                Some("NEEDS_REPLAN" | "PENDING_PROPOSALS")
-            );
-        if simple {
-            let (rows, total) = self
+        // Push all column/index-determined filters and sorts down to PostgreSQL.
+        // Only readiness and computed solvability-tag substring search need live evidence.
+        let sql_pushdown = !query.flags.ready_only && query.q.is_empty();
+        let (items, total, pill_counts) = if sql_pushdown {
+            let (rows, total, counts) = self
                 .repo
-                .task_catalogue_page(now, &filter, query.status.as_deref(), offset, limit)
+                .task_catalogue_filtered_page(now, &filter, &query)
                 .await
                 .map_err(DataError::into_domain)?;
-            Ok((self.entries(rows, false).collect(), total))
+            (self.entries(rows, false).collect::<Vec<_>>(), total, counts)
         } else {
-            // Readiness and tags depend on live import evidence. Never page before evaluating them.
-            let rows = self
+            let (rows, counts) = self
                 .repo
-                .task_catalogue(now, &filter)
+                .task_catalogue_for_search(now, &filter)
                 .await
                 .map_err(DataError::into_domain)?;
             let mut entries: Vec<_> = self
                 .entries(rows, query.flags.ready_only)
-                .filter(|entry| {
-                    matches(entry, query)
-                        && required_tags
-                            .iter()
-                            .all(|tag| entry.task.tags.contains(tag))
-                })
+                .filter(|entry| matches(entry, &query))
                 .collect();
             match query.sort {
                 CatalogSort::Recent => (),
@@ -154,14 +124,83 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 }
             }
             let total = entries.len() as i64;
-            Ok((
-                entries
-                    .into_iter()
-                    .skip(offset as usize)
-                    .take(limit as usize)
-                    .collect(),
-                total,
-            ))
+            let mut page_entries: Vec<_> = entries
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect();
+            let mut page_tasks: Vec<_> = page_entries.iter().map(|e| e.task.clone()).collect();
+            self.repo
+                .populate_recent_activity(&mut page_tasks)
+                .await
+                .map_err(DataError::into_domain)?;
+            for (entry, hydrated) in page_entries.iter_mut().zip(page_tasks) {
+                entry.task.recent_activity_at = hydrated.recent_activity_at;
+            }
+            (page_entries, total, counts)
+        };
+        let mut response = json!({
+            "items": items,
+            "page": query.page,
+            "limit": query.limit,
+            "total": total,
+            "has_more": offset + limit < total,
+        });
+        if let Some(c) = pill_counts {
+            response["status_counts"] = json!({
+                "ALL": c.all,
+                "ACTIVE": c.active,
+                "NEEDS_REPLAN": c.needs_replan,
+                "PENDING_PROPOSALS": c.pending_proposals,
+                "MERGED": c.merged,
+                "MERGE_FAILED": c.merge_failed,
+                "ARCHIVED": c.archived,
+            });
+            response["attention_count"] = json!(c.attention);
         }
+        Ok(response)
+    }
+
+    /// MCP offsets need not align to the REST catalogue's page boundaries.
+    pub(crate) async fn task_discovery_page(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        flags: TaskQuery,
+        offset: i64,
+        limit: i64,
+        required_tags: &[String],
+    ) -> Result<(Vec<TaskCatalogueEntry>, i64), DomainError> {
+        let filter = scope(auth, flags)?;
+        if !flags.ready_only && required_tags.is_empty() {
+            let (rows, total) = self
+                .repo
+                .task_catalogue_page(now, &filter, None, offset, limit)
+                .await
+                .map_err(DataError::into_domain)?;
+            return Ok((self.entries(rows, false).collect(), total));
+        }
+
+        // Evaluate live readiness and tags before paging. MCP summaries do not
+        // expose recent activity, so avoid hydrating it for the whole catalogue.
+        let (rows, _) = self
+            .repo
+            .task_catalogue_for_search(now, &filter)
+            .await
+            .map_err(DataError::into_domain)?;
+        let mut page = Vec::new();
+        let mut total = 0;
+        for entry in self.entries(rows, flags.ready_only) {
+            if required_tags
+                .iter()
+                .all(|tag| entry.task.tags.contains(tag))
+            {
+                if total >= offset && total < offset + limit {
+                    page.push(entry);
+                }
+                total += 1;
+            }
+        }
+        Ok((page, total))
     }
 }

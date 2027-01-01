@@ -170,6 +170,13 @@ impl NodeWriteRepository for PgRepositories {
         verification::get_verification_job(self, job_id, now).await
     }
 
+    async fn get_refutation_source(
+        &self,
+        job: &PublicVerificationJobRecord,
+    ) -> Result<Option<String>, DataError> {
+        verification::get_refutation_source(self, job).await
+    }
+
     async fn commit_verified_proof(
         &self,
         req: &CommitVerifiedProofRequest,

@@ -39,7 +39,7 @@ pub(super) async fn page<R: TaskRepository>(
     query.flags.ready_only = optional_bool(args, "ready_only")?.unwrap_or(false);
     query.flags.managed_only = optional_bool(args, "managed_only")?.unwrap_or(false);
     let (entries, total) = workbench
-        .catalog_entries(&session.auth, now, &query, offset, &tags)
+        .task_discovery_page(&session.auth, now, query.flags, offset, limit, &tags)
         .await?;
     let items: Vec<_> = entries
         .into_iter()

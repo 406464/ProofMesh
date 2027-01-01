@@ -138,6 +138,31 @@ impl Ctx {
     }
 }
 
+#[tokio::test]
+async fn only_notice_recipients_are_prompted_to_read_then_ack() {
+    let ctx = Ctx::new();
+    for (member, agent) in [(None, None), (Some("Ada"), None), (None, Some("Ada:1"))] {
+        let session = McpSession::from_auth(AuthContext {
+            member_id: member.map(str::to_owned),
+            agent_id: agent.map(str::to_owned),
+            ..Default::default()
+        });
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}});
+        let McpOutcome::Reply(response) = ctx.rpc(&session, request, 100.).await else {
+            panic!("missing initialize response")
+        };
+        let prompt = response["result"]["instructions"].as_str().unwrap();
+        let recipient = member.is_some() || agent.is_some();
+        for hint in [
+            "proofmesh/broadcasts",
+            r#"notices(action="list", unread=true)"#,
+            r#"notices(action="ack", notice_id=<id>)"#,
+        ] {
+            assert_eq!(prompt.contains(hint), recipient);
+        }
+    }
+}
+
 // Keep the original mcp::dispatch::presence::tests names in libtest.
 include!("leases.rs");
 include!("decomposition.rs");

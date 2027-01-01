@@ -44,10 +44,29 @@ async fn catalog_filters_before_paging_and_partitions_validators() {
         let rows = all.as_array().unwrap();
         assert_eq!(rows.len(), 9);
         assert!(rows.iter().all(|r| r["recent_activity_at"] == 42.0));
-        assert_eq!(h.read("/tasks?view=catalog").await["items"], all);
+        let first_catalog = h.read("/tasks?view=catalog").await;
+        assert_eq!(first_catalog["items"], all);
+        assert_eq!(
+            first_catalog["status_counts"],
+            json!({
+                "ALL": 9,
+                "ACTIVE": 8,
+                "NEEDS_REPLAN": 1,
+                "PENDING_PROPOSALS": 0,
+                "MERGED": 0,
+                "MERGE_FAILED": 0,
+                "ARCHIVED": 1,
+            })
+        );
+        assert_eq!(first_catalog["attention_count"], 1);
         let managed = "/tasks?view=catalog&managed_only=true&status=ACTIVE&limit=2";
         h.get("Ada", managed, 403).await;
         assert_eq!(h.get("Root", managed, 200).await["total"], 8);
+        let plan_page = h.get("Plan", managed, 200).await;
+        assert_eq!(plan_page["status_counts"]["ALL"], 7);
+        assert_eq!(plan_page["status_counts"]["ACTIVE"], 6);
+        assert_eq!(plan_page["status_counts"]["ARCHIVED"], 1);
+        assert_eq!(plan_page["attention_count"], 1);
         let legacy = h.get("Plan", "/tasks?managed_only=true", 200).await;
         assert_eq!(legacy.as_array().unwrap().len(), 7);
         let mut found = vec![];

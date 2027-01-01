@@ -104,14 +104,14 @@ impl McpProverRepository for PgRepositories {
         query: &NoticeFeedQuery,
         now: f64,
     ) -> Result<(Vec<SiteNoticeRecord>, SchedulePolicyRecord), DataError> {
-        let mut tx = if query.record_delivery
+        let needs_write = query.record_delivery
             && query.audience == "agent"
-            && query.member.as_deref().is_some_and(|id| !id.is_empty())
-        {
-            self.pool.begin_read_write().await?
-        } else {
-            self.pool.begin_read_only().await?
-        };
+            && query.member.as_deref().is_some_and(|id| !id.is_empty());
+        if !needs_write {
+            let pool = self.pool.read_pool().unwrap_or(self.pool.pool());
+            return cluster::notice_page_readonly(pool, now, query).await;
+        }
+        let mut tx = self.pool.begin_read_write().await?;
         let result = cluster::notice_page(&mut tx, now, query).await?;
         tx.commit().await?;
         Ok(result)

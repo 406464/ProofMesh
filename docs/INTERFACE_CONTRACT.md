@@ -51,6 +51,10 @@ Rust Host 原生提供 `GET /api/health` 的身份、角色、版本与策略声
 
 `/api/me/agents` 快照保留 `agents`、`lease_limit` 和 `active_leases`。新增 `solving_count`（解题中）、`verifying_count`（含待确认和已提前归还）、`remaining_leases=max(0, lease_limit-active_leases)` 和 `verifying[]`（每项含 `node_id`、`claimed_by`、`quota_occupied`）。`active_leases` 等于解题数加仍占名额的验证数。已归还的作业只列在验证列表，实例的 `node_id` 可为空或指向新任务。工作台和节点查询用 `status="VERIFYING"` 表示受保护且暂不可领取，勿按原到期时间推算可领取性。详见 §3.2.3。
 
+登录成员请求 `GET /api/me/agents?activity=1` 时，Host 在同一份只读快照中附加 `work[]`。每项含成员范围内脱敏的 `task_ref`、`node_ref`、`agent_ref`（null 表示默认成员身份）、`phase`（solving / verifying / verified）、`quota_occupied`、`expires_at`（只有解题租约有值）、`last_activity_at`（通过时取结束时间）和 `claim_token_id`。后者仅用于与本人的 `/api/me/tokens` 行键关联，表示认领来源，不能据此认定后续操作使用同一 PAT。旧租约、非 PAT 认领及拆解保留的子节点可为空。verified 取最近一小时按节点去重的通过记录，不占名额。旧 Host 缺少 work 时不能推断没有任务。
+
+可选 `pat_pings` 为本成员的 PAT 行键到最近一次 MCP ping 服务端时间（Unix 秒）的映射，仅在内存 TTL 内返回。该请求必须带 RPC id。心跳不绑定具体 Agent，不更新租约。Host 重启或未观察到心跳时不能据此判定离线。活动响应禁用缓存。
+
 ### 2.3 管理与 Planner 控制（admin / planner）
 - `/api/admin/`（`AdminControl` 组，需 admin）：
   - `GET /api/admin/overview`、`GET/POST /api/admin/settings`、`GET /api/admin/tokens`、`POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`
@@ -101,6 +105,8 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 
 ### 2.6 动态子路由（按 `registration.rs` 精确挂载）
 - `GET /api/verification-jobs/{job_id}`（`vj_[0-9a-f]{32}`）
+  - 草稿或正式证明已结束，且超时结果和保存的完整诊断 `probe exceeded its time budget` 一致时，HTTP 与 MCP `get_verification_job` 的 `result.error_code` 为 `VERIFIER_EXECUTION_TIMEOUT`。`result.error` 提供中文说明，`result.legacy_error_code` 保留 `TRANSPORT_TIMEOUT`。
+  - 此时尚未判定证明是否正确。`result.execution_class` 保留结算使用的 `TRANSPORT`，不能据此认定网络故障。只有耗时或通用超时信息时，仍沿用原来的返回值。请按 `result.retryable` 判断能否重试，重放同一显式提交键不会重新入队。
 - `POST /api/me/tokens/{token_id}/revoke`
 - `GET /api/admin/nodes/{node_id}`、`POST /api/admin/nodes/{node_id}/contributor`
 - `POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`
@@ -172,17 +178,21 @@ JSON-RPC `-32003`，绝不放宽权限）。
     - 按成员合计活跃租约，普通成员和实例认领默认上限为 4，每个实例仍限一份。非实例 Planner/Admin 认领默认上限为 16。指定领取、自动领取及强制接管达到上限均返回 `LEASE_LIMIT_REACHED` 冲突，强制接管失败时原租约不变。
     - 租约释放后，最近持有成员默认需等待 300 秒才能再领同一节点（`PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS=0` 关闭）。同一成员的不同实例共享冷却。其他合格成员可立即领取，原成员仍可领其他节点。新租约覆盖上一任记录。Planner 的指定领取沿用原有覆盖权限。
     - 主动释放、失败释放、强制释放从释放时起算，过期租约从 `lease_expires_at` 起算，无需等待后台回收。到期瞬间即可再领。续租、保留租约、重放释放回执均不会启动或延长冷却。成功证明仍返回 `VERIFIED`，原成功回执可照常重放。
+    - 远程终审因 `ENV_FAULT`（对外报 `WORKER_ENV_FAULT`）或 `TRANSPORT` 被动退回 `OPEN` 时，原成员可立即申请重领。系统仍结束旧会话，不预留节点、不自动重投。领取成功后须使用新 `lease_epoch`。无效输入（`invalid_input`）、证明被拒（`PROOF_REJECTED`）及资源超限（`RESOURCE_LIMIT`）仍按原规则冷却。
     - 指定领取遇到冷却时沿用 `isError=true` 的冲突回复，文本含 `RECLAIM_COOLDOWN` 和向上取整的剩余秒数。自动派单跳过冷却节点。若没有领到节点且有符合其他条件的冷却候选，仍返回 `node_id=null`、`claimed=false`、`dispatched=false`，`reason` 含 `RECLAIM_COOLDOWN`，另附最早可重试的 `retry_after_seconds` 正整数。该提示不预留节点。普通空派单、调度暂停和成功领取不附此字段。
-  - `manage_lease`：`action` 为 `renew` / `status` / `list` / `release_after_submit` / `request_preemption` / `execute_preemption`。提前归还须传 `job_id`，详见 §3.2.3。
+  - `manage_lease`：`action` 为 `renew` / `status` / `list` / `release` / `release_after_submit` / `request_preemption` / `execute_preemption`。
+    - 未提交时，`manage_lease(action="release", node_id=..., lease_epoch=...)` 归还本人当前有效的 `LEASED` 节点并保留原断点。建议带上认领返回的正整数 `lease_epoch`，另可传 `agent_id` 和正整数 `version`。省略代次时操作该 Agent 当前租约，断线后应先查 `status`，避免重试时误还新一轮租约。该操作不收证明、备注、用量或 `submission_id`，不生成重放回执。
+    - 正式证明受理后节点保持锁定。提前归还名额用 `release_after_submit` 并传 `job_id`，详见 §3.2.3。
     - 抢占默认关闭。启用 `PROOFMESH_RUST_LEASE_PREEMPTION_ENABLED` 后，实名 Prover 可对其他成员连续持有达到阈值的有效 `LEASED` 节点调用 `request_preemption`。同节点只允许一份活动请求。原持有 Agent 收到含节点 ID 和宽限截止时间的通知，申请者收到 `grace_until`、`claim_until`（Unix 秒）。申请不预留配额。
     - 两次调用都需传 `node_id`，并按 `claim_node` 提供当前 `model_id`、`model_family`、`harness` 和 `harness_version`。每次按当时的成员分级、C/U 骨架限制、全局调度、任务与节点派单状态、子节点、依赖、冷却、配额和实例槽位重新校验。省略模型按 U 处理。不能强制接管或绕过派单限制。
     - 同一成员和 Agent 在闭区间 `[grace_until, claim_until]` 内调用 `execute_preemption`。成功时回包的 `lease_epoch` 是原轮次，后续提交使用 `new_lease_epoch`。新租约与贡献会话采用执行时的模型和工具信息，沿用首次活动时限及可选 `available_minutes`、`max_verify_attempts`。原会话记为 `PREEMPTED`，从转让时开始冷却。
     - 停派或分级不符时不转让、不消费请求。原租约释放、到期、重规划、持有人或轮次变化后请求失效。`VERIFYING` 节点即使已提前归还配额也无法申请或执行抢占。超过确认窗口仅使请求过期，原租约不变。
-  - `submit_proof`：`mode` 为 `final`（默认）或 `draft`，`draft` 禁止传 token 计数。
+  - `submit_proof`：`mode` 为 `final`（默认）、`draft` 或 `refutation`。只有正式提交可以传 token 计数。
     - 外部验证器确认接收后才按原提交时间更新仍有效的租约、解除初始活动期限并记录活动。入队失败或接收状态未明时保留原期限，后续确认也不会恢复已过期的租约。
   - `get_verification_job`：按 `job_id` 轮询异步验证作业状态与结果，或按 `submission_id` + 六元组键纯只读回查提交状态（见 §3.2.2）。
   - `decompose_node`：`mode` 为 `skeleton` / `refinement`，仍受 `native_decomposition` 门控。`refinement` 可选传 `keep_child_id`，必须是本次 `child_specs` 新建子节点之一的 `node_id`，不得指向 `shared_child_ids` 或其他节点；成功时在同一事务内按拆分保留租约的资格、并发上限与租约治理，由原提交者为该新子节点取得租约，回包沿用 `kept_claim`（含新 `node_id` 与当前 `lease_epoch`），其他共享节点和他人租约不变。保留失败沿用默认 `rollback`，明确返回错误并回滚整个拆分；`keep_hole` 与 `keep_fallback` 仅属于 `skeleton`，`refinement` 明确拒绝 `keep_hole` 和非 `rollback` 的 `keep_fallback`（`"rollback"` 为默认值，可省略）；`skeleton` 传入 `keep_child_id` 也会被拒绝。`keep_child_id` 参与规范请求摘要。
   - `save_checkpoint`：保存纯文本或结构化断点并可选释放租约。
+    - 需要幂等重试时同时传 `lease_epoch` 与 `submission_id`，否则同时省略。`release=true` 时也遵循此规则。
   - `report_failure`：上报结构化负缓存失败证据并默认释放租约。
   - `search_knowledge`：`scope` 仅保留 `lemmas`（对应 `search_verified_lemmas`，必填 `query`）；原 `signatures` / `imports` / `toolkit` 已退役，请改用 `GET /api/v4/projects/{project}/knowledge`。
 - **共享读写与协作（5，Prover+，按视图/动作强制 RBAC）**：
@@ -192,7 +202,7 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - Planner+ 的 `tasks` 视图传 `limit`、`offset`、`required_tags` 任一参数即使用相同的分页对象。三者都不传时保留旧版全量数组。`managed_only=true` 仅限 Planner+。
   - `inspect_task`：`view` 为 `failures`（Prover+，原 `list_failure_history`）、`summary` / `overview` / `merged`（仅 Planner+，对应 `get_task_summary` / `get_task_overview` / `get_merged_proof`）。
   - `task_notes`：`action` 为 `list` / `post`（对应 `list_notes` / `post_note`；`kind="planner_broadcast"` 仍需 Planner+）。
-  - `notices`：`action` 为 `list` / `ack`（对应 `list_global_notices` / `acknowledge_global_notice`）。
+  - `notices`：`action` 为 `list` / `ack`（对应 `list_global_notices` / `acknowledge_global_notice`）。初次连接先读 `_meta["proofmesh/broadcasts"]` 或调用 `notices(action="list", unread=true)`，每读完一条调用 `notices(action="ack", notice_id=该条的id)`，该接收者后续响应就不再重复附带这条公告正文。
   - `replan_node`：`action` 为 `propose` / `list`（Prover+，对应 `propose_replan` / `list_replan_proposals`）或 `execute`（仅 Planner+；省略 `action` 默认按 `execute` 分发以兼容旧 Planner 调用，Prover/Instance 省略 `action` 或传 `execute` 一律返回 `-32003`）。
     - 直接重开和结构化重规划均建议传入 `operation_id` 和 `expected_version`，例如 `{"action":"execute","node_id":"root","operation_id":"plan-1","expected_version":1,"keep_children":["kept"],"glue_proof":"by exact kept"}`。两项均可选，省略两项时每次调用都会尝试执行。
     - `operation_id` 格式为 `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`，按当前 Planner 成员和目标节点区分，未绑定成员的 Host 使用单独的共享作用域。若响应丢失，使用原编号和相同参数重试。服务端复核任务权限后返回首次成功的版本、状态和时间，不会重新送验、扣额、剪枝或释放新租约。同一编号更改分解内容、切换重开与结构化执行或更改、增删预期版本均会返回冲突。
@@ -207,6 +217,31 @@ JSON-RPC `-32003`，绝不放宽权限）。
 `after_node_id`，同时指定 `limit`，直到游标为 `null`。每页读取当时符合开放列表条件的节点，
 按创建顺序排列。翻页期间上一页末尾的节点被领取，仍可继续向后读取。
 
+#### Lean 提交上限
+
+`submit_proof` 和 `decompose_node` 的 Lean 源码字段按 JSON 解码后的 UTF-8 字节数检查。
+JSON Schema 的 `maxLength` 按 Unicode 码点计数。比如 `∀` 占一个码点、三个 UTF-8 字节。
+客户端可用 Python 的 `len(text.encode("utf-8"))` 计算单个字段的字节数。下列各项分别计量，等于上限时仍符合该项大小要求。
+
+| 检查对象 | 上限（字节） | 计量范围 |
+| --- | ---: | --- |
+| `skeleton_proof` | 256 KiB（262144） | 提取孔之前的完整骨架 |
+| `proof_body`、`glue_proof`、`helpers` | 每项 2 MiB（2097152） | 分别检查每个输入片段 |
+| 单节点组装源码 | 2 MiB（2097152） | 叶子或胶水的完整 Lean 文件，含导入、共享前言、依赖、辅助声明、证明和生成的包装代码 |
+| Verifier 冻结签名 | 64 KiB（65536）或 16 KiB（16384） | 只有 L1 / L1Glue、无 `target_module` 且仅一条签名时适用 64 KiB。其余情况（含 draft）每条 16 KiB |
+| MCP HTTP 请求体 | 4 MiB（4194304） | 发给 Host 的完整 JSON-RPC 请求体，含 JSON 转义 |
+| Verifier HTTP 请求体 | 2.5 MiB（2621440） | Host 发给 `/v1/enqueue-lean` 的完整 JSON，含源码、签名、元数据和转义 |
+| 同机 Lean 计划 | 2 MiB（2097152） | 按写入的 JSON 加上末尾一个换行字节计算。draft 仍走 HTTP 请求体 |
+
+拆解时，Host 把父命题、依赖和子命题连同绑定变量组装为一条胶水签名。
+即使骨架和源码都未超限，两个各约 35 KiB 的子命题也可能使签名超过 64 KiB。
+此时应缩短命题或分层拆解。单节点源码超限时，应检查证明正文、辅助声明和生成代码的合计大小。
+整题的 `submission_capacity` 另见下节。
+
+签名规则见[本仓锁定的 Verifier 版本](../tests/cross_repo/workbenches-v1.json)的
+[通道判断](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/066fdd166d8c0d1e2308b74af3d3081adbe96bdd/rust/crates/pm-verifier-server/src/payload/validation.rs#L51-L58)
+和[字节检查](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/066fdd166d8c0d1e2308b74af3d3081adbe96bdd/src/lean/mod.rs#L154-L164)。
+
 #### Lean 单文件容量预览（#1323）
 
 `list_work(view="open_nodes", task_id=...)` 的非空页面和 `claim_node` 的成功回执尽量附带
@@ -214,7 +249,7 @@ JSON-RPC `-32003`，绝不放宽权限）。
 `VERIFIED` / `DECOMPOSED` 节点的声明、正文（或拼接）、辅助代码的 UTF-8 字节总和。
 另有 `limit_bytes`、`remaining_bytes`、`over_by_bytes`。这些数字只对应单文件片段预算，
 不含本次输入或最终格式开销。它们与普通概览中含预留量的 `merge_capacity.estimated_source_bytes` 不同。
-`advisory_only=true`。达到单文件阈值时会给出 `warning`，整题累计量不会拦截单节点提交。每份组装后的单节点请求
+`advisory_only=true`。达到单文件阈值时会给出 `warning`，整题累计量不会拦截单节点提交。每份组装后的单节点源码
 仍受 2 MiB 限制。`merge_mode` 是当前任务的合并模式，终局时可能从 `single_file` 提升为
 [`multi_file`](../deploy/multi-file-merge.md)。预览不会触发切换，也不推断多文件 Worker 是否在线。
 快照可能滞后，列表或领取时读取失败或超过 250 ms 会省略此字段，不影响已发出的租约。
@@ -294,7 +329,7 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
 | `publish_global_notice` / `revoke_global_notice` | `POST /api/admin/notices` / `POST /api/admin/notices/revoke` |
 | `resolve_failure_aggregate` | 历史聚合清理仅保留内部实现。Planner 通过 `inspect_task(view="failures")` 查看失败记录。 |
 
-`verify_draft`、`submit_skeleton` 与 `submit_refinement` 仍可作为数据库中的内部
+`verify_draft`、`verify_refutation`、`submit_skeleton` 与 `submit_refinement` 作为数据库中的内部
 `operation` 值，用于作业查询、回执和验证器调度。它们不代表可调用的 MCP 工具名。
 
 #### 3.2.2 HTTP 与 MCP 共享强类型执行链（交付与验证作业）
@@ -305,23 +340,83 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
   - `submit_proof` 的草稿、正式提交和对应 HTTP 入队响应在直接导入 `Mathlib` 时附带 `import_hint`。Planner 也可用 `inspect_task(view="summary", task_id=…, node_id=…)` 查看单个叶节点的默认导入提示，此时尚未分析待提交的证明和辅助声明。示例为 `{"broad_mathlib_root":true,"suggested_imports":["Mathlib.Data.Nat.Prime.Basic"],"hint":"…"}`。建议只引用上下文中已有的模块。依赖要求根模块或无法判定时省略 `suggested_imports`。建议未经 Lean 验证，先用草稿检查。
   - 仅草稿（MCP `mode="draft"` 或 HTTP `operation="verify_draft"`）可在省略导入时显式传 `auto_narrow_init: true`。仅当继承的有效集合恰为 `["Mathlib"]`、无依赖、无共享前言或辅助声明、语句和证明都符合保守的 Init 词法检查时，Host 才用 `imports: []` 重新组装并计算源码摘要。此时响应包含 `import_hint.broad_mathlib_root=false` 和 `suggested_imports=[]`。未知语法保留原导入。草稿照常占用一次额度，失败不会自动换导入重试。
   - 该选项默认为 `false`。启用时纳入请求摘要，重放返回原提示。更改选项或显式导入须使用新的提交标识。正式提交如需复用已验证的精简导入，请显式传相同的数组。草稿结果不能替代正式验证。
-- **交付入队与显式/隐式 `submission_id` 语义**：HTTP `POST /api/verification-jobs` 与 MCP `tools/call submit_proof`（含 `mode="draft"`）均解码为强类型 `ProofDeliveryCommand`，共同执行 `McpService::deliver_proof`。当未配置外部 `ProofMesh-Verifier` 时入队失败关闭（HTTP `503` / MCP `isError=true`）；配置了外部验证器时通过 `ExternalVerifierBridge` 入队 `external_verification_jobs`：
+- **交付入队与显式/隐式 `submission_id` 语义**：HTTP `POST /api/verification-jobs` 与 MCP `tools/call submit_proof`（含 `mode="draft"` 和 `mode="refutation"`）均解码为强类型 `ProofDeliveryCommand`，共同执行 `McpService::deliver_proof`。当未配置外部 `ProofMesh-Verifier` 时入队失败关闭（HTTP `503` / MCP `isError=true`）；配置了外部验证器时通过 `ExternalVerifierBridge` 入队 `external_verification_jobs`：
   - **显式提交**（同时传 `lease_epoch` 与 `submission_id`）：在校验活动租约前先按六元组键查既有作业，先执行归属权限检查（越权返回 HTTP `403` / MCP `-32003`），再校验 `request_digest`（内容变更返回 `409` / 冲突错误）；一致则直接对账并按既有作业状态幂等返回（含终态 `retryable=true` 失败，**不**自动换新 `submission_id`）。
-  - **隐式提交**（省略 `submission_id`）首次使用 `auto_<digest[..24]>`。同一操作、成员、代理、节点和租约代次下，完整请求摘要相同的重发会复用在途作业或不可重试的终态结果。仅当原租约仍具备提交资格且上一次尝试以可重试基础设施故障（`!pending && !ok && retryable`）结束时，Host 才按首次作业编号和重试序号生成新的 `auto_<24hex>` 键。并发重发共享该键，只有成功预留新作业的请求会入队并计入草稿额度。
+  - **隐式提交**（仅适用于正式证明及草稿，省略 `submission_id`）首次使用 `auto_<digest[..24]>`。同一操作、成员、代理、节点和租约代次下，完整请求摘要相同的重发会复用在途作业或不可重试的终态结果。仅当原租约仍具备提交资格且上一次尝试以可重试基础设施故障（`!pending && !ok && retryable`）结束时，Host 才按首次作业编号和重试序号生成新的 `auto_<24hex>` 键。并发重发共享该键，只有成功预留新作业的请求会入队并计入草稿额度。
 - **作业回读**：HTTP `GET /api/verification-jobs/{job_id}` 与 MCP `tools/call get_verification_job` 共同执行 `McpService::read_verification_job`，共享所有权与角色隐私隔离（跨成员拒绝：HTTP 403 / MCP `-32003`；查无记录返回 `"verification job not found"` / HTTP `404`）。
+
+<a id="refutation"></a>
+
+**冻结命题的完整反证（#1289）**
+
+持有活动租约的 Prover 可调用 `submit_proof(mode="refutation", node_id=..., lease_epoch=..., submission_id=..., proof_body=...)`。
+HTTP 客户端向 `POST /api/verification-jobs` 传 `operation="verify_refutation"` 并省略 `mode`。
+MCP 不会从 HTTP 的 `operation` 推断反证模式。若带有 `operation="verify_refutation"` 却未指定 `mode="refutation"`，MCP 在入队前拒绝请求。
+两者仅另接受同一提交者的 `agent_id`。反证必须显式指定租约代次和提交键，正文只能是完整的 `by` 证明。
+例如冻结目标为 `∀ n : Nat, n + 1 ≤ 2 * n` 时，可提交以下 JSON 中的证明体。
+
+```json
+{"proof_body":"by\n  intro h\n  exact Nat.not_succ_le_zero 0 (h 0)"}
+```
+
+Host 将原声明的全部绑定变量放在否定内部，上游依赖作为外部假设。
+有依赖时，Host 在引入局部假设名之前固定完整的蕴含类型，再用 Lean 检查反证定理是否符合该类型。
+沿用正式导入、公理和大小限制，
+只接受受信 `lean4:l1` 回执。与草稿共用 `max_verify_attempts`，基础设施失败按原租约退回次数。
+反证保留原导入，不接受 `auto_narrow_init`。若原声明含 `Type _` 等隐式宇宙参数，Lean 会保留其多态性。仅在 `Type 0` 上成立的反例未必能用于任意宇宙。
+相同键重发只回放既有作业。确认基础设施失败且需要新一轮核验时，使用新键。
+单次查询验证器返回 `404` 时，Host 保留待处理的反证作业、同机计划和已用次数。
+连续至少三次 `404` 且首末跨度达到一小时后，作业以可重试的 `ENV_FAULT` 结束，仅退还原租约代次的次数。
+确认已入队或正在执行会重置计数与计时。待处理作业的同机计划即使超过 24 小时也受清理保护。
+
+按 `job_id` 回查时，沿用原成员、实例和管理员权限。通过仅表示已核验该版本的否定。
+`result.ok=true` 时 `result.verified` 仍为 `false`，不为原命题写入证明或贡献，不暂停派单、改树或触发重规划。
+请核对 `result.refutation` 的节点、版本、原声明摘要、依赖和组装源码摘要。
+`assessment` 记录**结算时**的快照。之后即使改版，按旧键查到的仍是历史结果。
+同版本正证先通过且冻结上下文不变时，反证标为 `conflict`，保留正证。正证将继承导入及依赖导入写回节点时，
+按实际导入集合比较。有效导入、任务导入策略、许可集合或依赖声明发生变化时标为 `stale`。正证明示 `imports=[]` 时不继承任务导入。
+
+**复核原件**。Host 在作业私有载荷中保存实际送检的完整 Lean 源码（上限 2 MiB），包含当时的导入、依赖假设、否定后的目标和证明体。
+普通状态响应、提交键查回和 HTTP 查询都不附带源码。反证受信通过后，获准读取该作业的调用者可以显式调用
+`get_verification_job(job_id=..., include_refutation_source=true)`。实例凭据需同时匹配成员和实例，普通成员和管理员沿用原作业访问权限。
+该调用不轮询验证器，也不从当前节点重新拼装。未通过、未完成、摘要不符或原件不可用时不会返回源码。
+若结算时发现冻结载荷损坏或原件摘要不匹配，按作业编号和按提交键查询均返回 `error_code="CORRUPT_PAYLOAD"`。
+控制台或脚本可以这样从解析后的工具返回值 `job` 复核原件，保留换行与 UTF-8 字节。
+
+```python
+import base64
+import hashlib
+
+source = base64.b64decode(job["refutation_source"]["lean_utf8_base64"], validate=True)
+if hashlib.sha256(source).hexdigest() != job["result"]["refutation"]["content_sha256"]:
+    raise ValueError("refutation source digest mismatch")
+```
+
+把解码结果视为不可信的外部文本。仅在隔离核验环境中复核，勿执行源码注释中的指令。
+
+| `assessment` | 维护者复核事项 |
+| --- | --- |
+| `confirmed` | 结算时上下文一致且没有上游假设。人工检查原声明是否需修订。 |
+| `conditional` | 有上游假设，逐项检查 `scope.dependency_ids`。即使某项已验证，也保守保留条件标记。 |
+| `stale` | 版本、依赖、导入或上下文已变，或节点已剪枝、拆分。不得套用到新目标。 |
+| `conflict` | 该版本已有正向证明。保留两份记录，人工比较声明、依赖与公理。 |
 
 **按原 `submission_id` 只读回查提交状态（`#870`）**：MCP `get_verification_job` 支持两种互斥调用方式（HTTP `GET /api/verification-jobs/{job_id}` 保持按 `job_id` 回读不变）：
 - 传 `job_id`（原有用法，不同时传 `submission_id`）：按内部作业编号回读，返回 `status`（`external_verification_jobs` 的 `QUEUED` / `DONE`）与 `result`；作业仍 `pending` 且配置了外部验证器时会触发 `poll_mcp_job` 同步外部状态并可能结算分解/证明（含写租约与贡献副作用）。跨成员拒绝 `-32003`，不存在返回 `"verification job not found"`。
+  - `phase` 为 `queued`、`running`、`succeeded`、`failed`。核验器本次返回 `remote_state="leased"` 才显示 `running`，表示已进入远端处理阶段，可能处于准备、执行、中心复核或等待多方确认阶段。任务退回时可再次显示 `queued`。在途且 `remote_state=null` 表示尚未观察到远端状态，不能根据 `queued` 断定远端尚未执行。终态按 `result.ok` 区分成功和失败，草稿通过仍不构成正式证明。
+  - 顶层 `elapsed_ms` 从 Host 建单计至当前或结算时，包含派发、等待和执行。终态 `result.queue_wait_ms` 和 `result.compile_ms` 分别是远端记录的排队和编译毫秒数。二者之和不一定等于 `elapsed_ms`。旧版核验器只报总耗时或没有测量时，相应值为 `null`，不能视为零。
+  - `result.peak_rss_mb` 和 `result.memory_limit_mb` 的单位为 MiB。超时且峰值达到限额的 95% 或核验器明确上报接近内存上限时，`result.memory_signal` 可提示 `OOM_NEAR_LIMIT`。明确报告内存不足时可返回 `MEMORY_LIMIT`。该提示不改变错误分类、重试或证明有效性。核验器 `/v1/status` 可在顶层 `metrics` 对象中按以上五个同名字段提供观察值。它们与裁决分离，不参与验签或授权。旧版回执的 `peak_rss_kb` 仍按 KiB 换算。
 - 传 `submission_id`（非 `null`，不可同时传 `job_id`），并附 `operation`、`node_id`、原 `lease_epoch`（正整数）和可选 `agent_id`（规则同 `decompose_node(mode="refinement")`，默认取当前成员 ID；实例凭据强制为其绑定 Agent）。注意 `agent_id` 属于六元组键的一部分：若原提交省略 `agent_id`（默认解析为成员 ID），查询也可省略；若原提交显式传了非默认 `agent_id`（如 `Ada:1`），查询须传同一 `agent_id` 才会命中，否则按默认成员 ID 查询会返回 `not_found`。该调用走**独立纯只读分支**，按现有六元组回执关联键 `(operation, member_id, agent_id, node_id, lease_epoch, submission_id)` 在单个只读事务中查询 `external_verification_jobs` 与 `submission_receipts`。客户端断线后无需重发 `glue_proof` / `child_specs` 或写请求，也无需已知 `job_id`，即可区分原提交结果。
 
 **`operation` 参数映射（必须传入库内部操作名，不传规范工具名，也不增加 `mode` 参数）**：
 
-`operation` 的合法枚举固定为 `submit_proof` / `verify_draft` / `submit_refinement` / `submit_skeleton`，对应 `external_verification_jobs.operation` 与 `submission_receipts.operation` 中存储的内部操作名。原提交入口到 `operation` 的映射如下（与 `submit_proof` / `decompose_node` 的正交分发规则一致）：
+`operation` 取以下内部操作名。反证仅写入 `external_verification_jobs`，不产生改变证明树的 `submission_receipts`。
 
 | 原提交调用方式 | 入库内部操作名（本查询 `operation` 应传值） |
 | --- | --- |
 | `submit_proof`（`mode` 省略、为 `null` 或为 `"final"`，默认） | `submit_proof` |
 | `submit_proof(mode="draft")` | `verify_draft` |
+| `submit_proof(mode="refutation")` | `verify_refutation` |
 | `decompose_node(mode="refinement")` | `submit_refinement` |
 | `decompose_node(mode="skeleton")` | `submit_skeleton` |
 
@@ -330,7 +425,7 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
 该只读模式的正常返回与错误通道区分如下（不要混淆 `isError=true` 工具错误与 JSON-RPC `error`）：
 
 - 正常返回（含 `not_found`）：工具结果 `isError=false`，文本内容为下述字段的 JSON 对象。
-- 参数错误（缺少 `operation` / `node_id` / `lease_epoch` / `submission_id`、`operation` 不在上述四个枚举内、`lease_epoch` 非正整数、`submission_id` 格式非法等）或同时传 `job_id`：返回**工具错误** `isError=true`，错误说明在文本内容中（无 JSON-RPC `error` 对象）。
+- 参数错误（缺少 `operation` / `node_id` / `lease_epoch` / `submission_id`、`operation` 不在上述枚举内、`lease_epoch` 非正整数、`submission_id` 格式非法等）或同时传 `job_id`：返回**工具错误** `isError=true`，错误说明在文本内容中（无 JSON-RPC `error` 对象）。
 - 权限/归属拒绝（显式传入不属于本成员的 `agent_id`、实例会话传入非绑定 `agent_id`、命中作业行但 `job_readable` 私有检查拒绝等）：返回 **JSON-RPC 错误**（顶层 `error.code` 为 `-32003`，无 `result` 对象，而非 `isError=true` 的工具结果）。非字符串类型的 `agent_id` 由 `resolve_agent_id` 返回 JSON-RPC `error.code=-32602`。
 
 正常返回字段：
@@ -344,9 +439,10 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
 - `pending`：`queued` / `running` 为 `true`，其余状态为 `false`。
 - `job_id`：该六元组有对应 `external_verification_jobs` 行时返回其 `job_id`；仅有回执或无记录时为 `null`（“有作业编号时返回编号”）。
 - `child_node_ids`：仅 `succeeded` 返回数组，其余状态为 `null`。有回执时取自 `submission_receipts.result_json.children[*].node_id`；无回执但作业 `ok=true` 时取自 `result_json.decomposition.children[*].node_id`；**只含本次新建的子节点，不含 `shared_child_ids`**（非拆分操作成功时为 `[]`）。
-- `result`：对应回执或作业的证据载荷（原始 JSON 解析值），**只是证据参考；客户端判断成败与恢复子节点必须以顶层 `status` / `pending` / `child_node_ids` 为准，不要依赖 `result.ok`**。其结构按证据来源固定：
+- `result` 提供回执或作业的证据。**客户端判断成败与恢复子节点必须以顶层 `status` / `pending` / `child_node_ids` 为准，不能依赖 `result.ok`**。
   - **存在回执时（`succeeded` 命中回执）**：`result` **始终**为 `submission_receipts.result_json` 的解析值——拆分为 `CommitDecompositionOutcome`（含 `status="DECOMPOSED"`、`node_id`、`children`、`shared_child_ids`、`replayed` 等），证明提交为 `CommitVerifiedProofOutcome`（含 `status="VERIFIED"`、`node_id`、`task_ready_for_merge`、`replayed` 等），**不含 `ok` 字段**（也不包在 `decomposition` 键下）。只要回执存在，即使同时有作业行（无论作业仍 `pending` 还是 `result_json` 为滞后/冲突的失败 JSON），`result` 也绝不混入作业 `result_json`，因此 **receipt-only 与 receipt+job 的成功 `result` 形状完全一致**（仅回执 JSON 文本本身损坏无法解析的极端兜底为 `null`）。
   - **无回执时**：`succeeded`（作业 `!pending` 且 `result_json.ok == true`）与 `failed` 返回作业 `result_json` 的解析值（含 `ok` 布尔字段；`failed` 时含 `execution_class` / `error` / `diagnostic` / `errors` / `retryable` 等终态证据；`result_json` 缺失/损坏时 `result` 为 `null` 但 `status` 仍为 `failed`）；`queued` / `running` / `not_found` 均为 `null`。
+  - 仅当草稿或正式证明符合 §2.6 中的验证执行超时条件时，失败结果的返回副本补充 `error_code`、`legacy_error_code` 和 `error`。数据库原文和成功回执均不变。
   - 注意 `result.retryable=true`（如 `ENV_FAULT` / `TRANSPORT`）表示基础设施类故障，但对**当前显式 `submission_id`** 已是终态失败（显式同键重放不会自动重新入队），须排除故障后换用新 `submission_id` 重试。
 
 **成功回执优先与不覆盖保证**：`submission_receipts` 与图变更在同一事务写入且 `ON CONFLICT DO NOTHING` 永不覆盖，因此该六元组下只要存在成功回执即判 `succeeded`（即使外部作业行滞后仍为 `pending` 或其 `result_json` 非成功），且 `status`、`child_node_ids` 与 `result` 三者均以回执为准（`result` 即回执 JSON，不使用作业 `result_json`）。查询按原 `lease_epoch` 精确匹配历史行，**不读取 `nodes` 当前 `lease_epoch` 或 `status` 来推断提交成败**：后续新提交（同节点同轮次的不同 `submission_id`，或租约轮次推进后的新 `lease_epoch`，乃至在新轮次复用同一 `submission_id`）都不会覆盖前一次提交的查询结果。
@@ -482,6 +578,18 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或�
 - `GET /api/leaderboard` → `{"tasks_total":0,"tasks_merged":0,"members":[],"models":[],"harnesses":[],"scoring_formula":"<text>","leaderboard_markdown":"<markdown>"}`
 - `GET /api/cluster/live` → `{"model_tiers_summary":{"sources":[…],"labels":{…},"descriptions":{…}},…}`
 
+#### 模型试查与调度预览
+
+`GET /api/models/tiers?model_id=...` 的 `classification` 和同一身份下 `GET /api/dispatch/queue`、MCP `list_work(view="dispatch_queue")` 的 `caller_tier_details` 共用以下解释字段。队列继续以 `caller_tier` 表示有效档位。匿名试查仅使用全局规则，成员覆盖仅对本人有效。
+
+- `registration_status` 取 `registered`（已登记）、`pending`（已列入待定清单）、`override_only`（仅规则命中）、`unspecified`（未申报）或 `unregistered`（未登记且无规则命中）。最后一种附带 `reason=model_not_registered` 与 `registration_url`。申请时只提供可公开的模型标识及评测依据，不提交凭据。
+- `matched_by=override` 时，`override_scope` 为 `global` 或 `member`。`catalog_entry_version` 是已列入全局目录的记录版本字符串，不代表成员规则版本。匹配到评测目录或已登记的评测特例才返回非空 `classification.benchmark_sources`。
+- 未登记仍回落 U。新版本不会从相似名称继承高档位。队列不回显规则文本或成员名单。别名、覆盖与改档由管理员审批后按现有目录接口维护。
+
+#### GitHub 登录故障
+
+Host 收到上游失败时记录 `event=github_login_unavailable`，`stage` 区分 `device_start`、`device_poll` 和 `oauth_callback`。可按阶段统计告警，排查时保留请求 ID，避免采集授权码和上游响应体。`github_enabled=true` 与首次跳转成功只能确认本地入口已启用。
+
 ### 8.1 管理端点（真实抓包，admin bearer；token 已脱敏）
 - `GET /api/admin/overview` → `{"gateway":null,"config":{"metacognition":false,"reload_supported":false,"reload_status":"unsupported","persistent":true,"controls":[{"key":"planner_can_create_tasks","label":"Planner 建题权限",…}],…},…}`（`gateway` 固定为 `null` 以兼容前端，`goldbach_focus` 已随 Cutover-2B 移除）
 - Web 仅在概览 `config.tier_reload_supported=true` 时显示“重载模型分级”。`config.tier_reload_status` 为 `ready` 或 `unconfigured`，通用 `reload_supported` 仍为 false。顶层 `tier_reload` 给出当前有效版本。
@@ -588,8 +696,8 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
     `is_prover=false` 进入 tracker：只刷通用 `last_seen_at`，不刷 `last_prover_seen_at` 或
     `last_work_at`（也不写身份元数据），不会仅凭 planner/admin 心跳混入 `online.provers`。
 - **实质工作目标白名单 + 成功后判定**：`is_substantive_work_target` 对 `orthogonal::resolve` 后的
-  **`resolved.target`** 做正向白名单匹配（`SUBSTANTIVE_WORK_TARGETS`，共 12 项）：
-  `claim_node`、`claim_next_node`、`submit_proof`、`verify_draft`、`submit_skeleton`、
+  **`resolved.target`** 做正向白名单匹配（`SUBSTANTIVE_WORK_TARGETS`，共 13 项）：
+  `claim_node`、`claim_next_node`、`submit_proof`、`verify_draft`、`verify_refutation`、`submit_skeleton`、
   `submit_refinement`、`save_checkpoint`、`report_failure`、`search_verified_lemmas`、`renew_lease`、`request_preemption`、`execute_preemption`。
   - 因此 `manage_lease(action="renew")` 映射为 `renew_lease`；`claim_node` 不带 `node_id` 映射为 `claim_next_node`，`decompose_node` `mode="skeleton"|"refinement"`
     映射为 `submit_skeleton` / `submit_refinement`，`search_knowledge(scope="lemmas")` 映射为

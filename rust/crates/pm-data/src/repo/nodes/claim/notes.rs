@@ -99,16 +99,21 @@ pub(crate) async fn list_notes(
     repo: &PgRepositories,
     query: &ListNotesQuery,
 ) -> Result<Vec<TaskNoteRecord>, DataError> {
-    let mut tx = repo.pool.begin_read_only().await?;
-    let rows = sqlx::query(SELECT_TASK_NOTES)
+    let pool = repo.pool.read_pool().unwrap_or_else(|| repo.pool.pool());
+    let sql = match (query.node_id.is_some(), query.kind.is_some()) {
+        (false, false) => SELECT_TASK_NOTES_ALL,
+        (true, false) => SELECT_TASK_NOTES_BY_NODE,
+        (false, true) => SELECT_TASK_NOTES_BY_KIND,
+        (true, true) => SELECT_TASK_NOTES_BY_NODE_AND_KIND,
+    };
+    let rows = sqlx::query(sql)
         .bind(&query.task_id)
         .bind(&query.node_id)
         .bind(&query.kind)
         .bind(query.after_note_id)
         .bind(query.limit.clamp(1, 200))
-        .fetch_all(&mut *tx)
+        .fetch_all(pool)
         .await?;
-    tx.commit().await?;
     rows.iter()
         .map(|r| {
             Ok(TaskNoteRecord {
@@ -188,12 +193,44 @@ INSERT INTO task_notes(
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 RETURNING note_id";
 
-const SELECT_TASK_NOTES: &str = "
+const SELECT_TASK_NOTES_ALL: &str = "
 SELECT note_id, task_id, node_id, author_member, author_role, kind, authority, content, created_at
 FROM task_notes
 WHERE task_id = $1
-  AND ($2::text IS NULL OR node_id = $2)
-  AND ($3::text IS NULL OR kind = $3)
+  AND $2::text IS NULL
+  AND $3::text IS NULL
+  AND note_id > $4
+ORDER BY note_id ASC
+LIMIT $5";
+
+const SELECT_TASK_NOTES_BY_NODE: &str = "
+SELECT note_id, task_id, node_id, author_member, author_role, kind, authority, content, created_at
+FROM task_notes
+WHERE task_id = $1
+  AND node_id IS NOT NULL
+  AND node_id = $2
+  AND $3::text IS NULL
+  AND note_id > $4
+ORDER BY note_id ASC
+LIMIT $5";
+
+const SELECT_TASK_NOTES_BY_KIND: &str = "
+SELECT note_id, task_id, node_id, author_member, author_role, kind, authority, content, created_at
+FROM task_notes
+WHERE task_id = $1
+  AND $2::text IS NULL
+  AND kind = $3
+  AND note_id > $4
+ORDER BY note_id ASC
+LIMIT $5";
+
+const SELECT_TASK_NOTES_BY_NODE_AND_KIND: &str = "
+SELECT note_id, task_id, node_id, author_member, author_role, kind, authority, content, created_at
+FROM task_notes
+WHERE task_id = $1
+  AND node_id IS NOT NULL
+  AND node_id = $2
+  AND kind = $3
   AND note_id > $4
 ORDER BY note_id ASC
 LIMIT $5";

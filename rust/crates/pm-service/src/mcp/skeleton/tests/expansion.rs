@@ -67,3 +67,56 @@ fn reserved_proofmesh_segments_are_rejected() {
         );
     }
 }
+
+#[test]
+fn malformed_skeleton_holes_report_header_line_name_and_reason() {
+    for (statement, reason) in [
+        ("∀ n : Nat, have m := n + 0; m = n", "top-level `have`"),
+        ("True; True", "top-level `;`"),
+        ("\n  True", "indented past"),
+        ("(True]", "mismatched closing delimiter"),
+        ("(True", "unclosed delimiter"),
+    ] {
+        for prefix in ["by\n", "by\n  have ok : True := sorry\n"] {
+            let proof = format!("{prefix}  have h1 : {statement} := by sorry\n  exact h1");
+            let error = expand_skeleton(&proof, "normal", &[], "micro")
+                .unwrap_err()
+                .to_string();
+            let line = prefix.lines().count() + 1;
+            assert!(
+                error.contains(&format!("h1 (line {line})")) && error.contains(reason),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parenthesized_hole_and_ordinary_have_do_not_mask_stray_placeholders() {
+    let proof = "by\n  have ordinary : ∀ n : Nat, have m := n; m = n := by intro n; rfl\n  have h1 : (∀ n : Nat, have m := n + 0; m = n) := by sorry\n  exact h1";
+    let expanded = expand_skeleton(proof, "normal", &[], "micro").unwrap();
+    assert_eq!(expanded.children.len(), 1);
+    assert_eq!(expanded.children[0].hole_name.as_deref(), Some("h1"));
+    assert!(expanded.glue.contains("by exact micro_1"));
+    for extra in ["sorry", "-- := by sorry", "/- sorry -/", "exact sorry"] {
+        let error = expand_skeleton(&format!("{proof}\n  {extra}"), "normal", &[], "micro")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unexpected sorry outside a skeleton hole"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn oversized_unicode_skeleton_reports_actual_utf8_bytes() {
+    let proof = "α".repeat(131073);
+    let error = expand_skeleton(&proof, "normal", &[], "micro")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("262146") && error.contains("262144"),
+        "{error}"
+    );
+}

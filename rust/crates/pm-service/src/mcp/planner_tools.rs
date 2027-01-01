@@ -418,9 +418,20 @@ where
                 crate::planner::task_credits(&self.repo, task_id).await
             }
             "get_leaderboard" => {
-                let points_board = match &session.points {
-                    Some(points) => points.leaderboard().await,
-                    None => None,
+                let historical_only = match optional_string(args, "scope")?.as_deref() {
+                    None | Some("") | Some("season") => false,
+                    Some("historical" | "legacy" | "all_time") => true,
+                    Some(_) => {
+                        return Err(DomainError::BadRequest("invalid_leaderboard_scope".into()))
+                    }
+                };
+                let points_board = if historical_only {
+                    None
+                } else {
+                    match &session.points {
+                        Some(points) => points.leaderboard().await,
+                        None => None,
+                    }
                 };
                 let native =
                     crate::live::leaderboard_with_context(&self.repo, &self.leaderboard, now).await;

@@ -77,7 +77,7 @@ fn session_rollup_matches_raw_sessions_across_boards_and_edge_cases() {
             SessionBucketRollup {
                 member_key: "Bo".into(),
                 model_id: "Model".into(),
-                harness: "codex".into(),
+                harness: " CODEX-CLI ".into(),
                 sessions: 2,
                 active_seconds: 3600.,
                 verify_calls: 4,

@@ -5,7 +5,7 @@ use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CommitVerifiedProofRequest,
     CreateExternalVerificationJobRequest, DecompositionVerificationContext,
     DeliveryVerificationCandidate, ExternalVerificationJobRecord, ImplicitSubmission,
-    LeafVerificationContext, ReplanPreflightRequest, ReserveExternalJobOutcome,
+    LeafVerificationContext, RefutationScope, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use serde_json::Value;
 
@@ -150,7 +150,8 @@ impl ExternalVerifierRepository for PgRepositories {
     async fn pending_proof_job_ids(&self) -> Result<Vec<String>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let ids = sqlx::query_scalar(
-            "SELECT job_id FROM external_verification_jobs WHERE pending AND operation = 'submit_proof'",
+            "SELECT job_id FROM external_verification_jobs
+             WHERE pending AND operation IN ('submit_proof', 'verify_refutation')",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -209,6 +210,16 @@ impl ExternalVerifierRepository for PgRepositories {
         settle::expire_missing_replan_job(self, job, cutoff, result_json, now).await
     }
 
+    async fn complete_refutation_job(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        scope: &RefutationScope,
+        result: Value,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        settle::complete_refutation_job(self, job, scope, result, now).await
+    }
+
     async fn complete_external_job(
         &self,
         job_id: &str,
@@ -242,6 +253,28 @@ impl ExternalVerifierRepository for PgRepositories {
             job_id,
             submission_id,
             verifier_worker_id,
+            &pm_domain::VerificationMetrics::default(),
+            now,
+        )
+        .await
+    }
+
+    async fn commit_verified_proof_with_metrics(
+        &self,
+        commit_req: &CommitVerifiedProofRequest,
+        job_id: &str,
+        submission_id: &str,
+        verifier_worker_id: Option<&str>,
+        metrics: &pm_domain::VerificationMetrics,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        settle::commit_verified_proof_and_complete_job(
+            self,
+            commit_req,
+            job_id,
+            submission_id,
+            verifier_worker_id,
+            metrics,
             now,
         )
         .await
@@ -261,6 +294,28 @@ impl ExternalVerifierRepository for PgRepositories {
             job_id,
             expected_request_json,
             verifier_worker_id,
+            &pm_domain::VerificationMetrics::default(),
+            now,
+        )
+        .await
+    }
+
+    async fn commit_decomposition_with_metrics(
+        &self,
+        commit_req: &CommitDecompositionRequest,
+        job_id: &str,
+        expected_request_json: &str,
+        verifier_worker_id: Option<&str>,
+        metrics: &pm_domain::VerificationMetrics,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        settle::commit_decomposition_and_complete_job(
+            self,
+            commit_req,
+            job_id,
+            expected_request_json,
+            verifier_worker_id,
+            metrics,
             now,
         )
         .await

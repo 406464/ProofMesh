@@ -76,6 +76,15 @@ async fn prover_task_discovery_is_paged_and_does_not_grant_planner_access() {
     assert_eq!(second["items"].as_array().unwrap().len(), 5);
     assert_eq!(second["has_more"], false);
     assert!(second["next_offset"].is_null());
+    // MCP supports arbitrary offsets, not only multiples of the page size.
+    let shifted = parse(call(&prover, json!({"view":"tasks","offset":1,"limit":2})).await);
+    assert_eq!(
+        shifted["items"],
+        json!([first["items"][1], first["items"][2]])
+    );
+    assert_eq!(shifted["total"], 25);
+    assert_eq!(shifted["next_offset"], 3);
+    assert_eq!(shifted["has_more"], true);
     let beyond = parse(call(&prover, json!({"view":"tasks","offset":100,"limit":100})).await);
     assert_eq!(beyond["total"], 25);
     assert_eq!(beyond["items"], json!([]));

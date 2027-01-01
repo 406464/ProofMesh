@@ -6,7 +6,7 @@ mod postgres;
 use super::*;
 use async_trait::async_trait;
 pub(super) use dispatch::SKELETON_HOLES;
-pub(super) use notices::{notice_page, policy};
+pub(super) use notices::{notice_page, notice_page_readonly, policy};
 
 #[async_trait]
 pub trait ClusterRepository: Send + Sync {
@@ -79,6 +79,7 @@ pub trait ClusterRepository: Send + Sync {
     ) -> Result<ClusterLiveRaw, DataError>;
     /// Compact variant of [`Self::live_projection_with_details`] that may return
     /// a pre-aggregated `session_rollup` instead of cloning every raw session row.
+    /// With task details disabled, a rollup may replace individual tasks.
     async fn live_projection_compact(
         &self,
         now: f64,
