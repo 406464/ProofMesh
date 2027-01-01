@@ -79,6 +79,7 @@ pub trait ClusterRepository: Send + Sync {
     ) -> Result<ClusterLiveRaw, DataError>;
     /// Compact variant of [`Self::live_projection_with_details`] that may return
     /// a pre-aggregated `session_rollup` instead of cloning every raw session row.
+    /// With task details disabled, a rollup may replace individual tasks.
     async fn live_projection_compact(
         &self,
         now: f64,

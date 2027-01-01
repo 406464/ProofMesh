@@ -26,6 +26,10 @@ use super::*;
 use pm_domain::MemberPresenceRecord;
 
 impl<R, S> LiveService<R, S> {
+    pub fn pat_pings(&self, member: &str, now: f64) -> std::collections::BTreeMap<String, f64> {
+        self.presence.pat_pings(member, now)
+    }
+
     pub fn with_presence_tracker(mut self, tracker: Arc<crate::presence::PresenceTracker>) -> Self {
         self.presence = tracker;
         self

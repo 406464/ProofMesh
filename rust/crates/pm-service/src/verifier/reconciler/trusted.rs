@@ -53,13 +53,23 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .complete_permanent_mcp_fault(job, "corrupt stored verifier request", now)
                 .await;
         };
+        let is_refutation = job.operation == "verify_refutation";
+        if is_refutation && !leaf::matches_refutation_job(&job, &request) {
+            return self
+                .complete_permanent_mcp_fault(job, "invalid refutation request binding", now)
+                .await;
+        }
         // A missing status is not a negative receipt. In particular, do not
         // delete a staged same-host plan while a worker can still pick it up.
-        let status = if job.operation == "submit_proof" {
-            self.api.probe_trusted_status(&request).await
-        } else {
-            self.api.poll_trusted_status(&request).await
-        };
+        let mut metrics = pm_domain::VerificationMetrics::default();
+        let status = self
+            .api
+            .observe_trusted_status(&request, job.operation == "submit_proof" || is_refutation)
+            .await
+            .map(|(status, observed)| {
+                metrics = observed;
+                status
+            });
         if job.operation == "submit_proof"
             && (matches!(&status, Ok(TrustedJobStatus::DraftCompleted { .. }))
                 || matches!(&status, Ok(TrustedJobStatus::Completed { outcome, trusted, verified, .. })
@@ -67,6 +77,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     || (outcome == "failed" && !trusted)))
         {
             return self.reconcile_unconfirmed_proof(job, now).await;
+        }
+        if is_refutation && matches!(&status, Ok(TrustedJobStatus::DraftCompleted { .. })) {
+            return self
+                .complete_permanent_mcp_fault(job, "unsigned refutation result", now)
+                .await;
         }
         // Recover a lost enqueue acknowledgement before settling the result.
         if status.is_ok() && job.verifier_request_id.starts_with("pending-") {
@@ -81,9 +96,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .map_err(DataError::into_domain)?;
         }
         match status {
-            Ok(TrustedJobStatus::Pending { .. }) => {
+            Ok(TrustedJobStatus::Pending { state }) => {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
-                Ok(job.to_public())
+                let mut public = job.to_public();
+                public.remote_state = Some(state);
+                Ok(public)
             }
             Ok(TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. })
             | Err(DomainError::NotFound(_))
@@ -95,15 +112,20 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     &request,
                     false,
                     None,
+                    &metrics,
                     now + reconcile_started.elapsed().as_secs_f64(),
                 )
                 .await
             }
             Ok(TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. }) => {
-                self.complete_permanent_mcp_fault(
-                    job,
+                let fault = super::fault::environment_fault(
+                    &job,
                     "external verifier exhausted retry attempts",
-                    now,
+                );
+                self.complete_mcp_fault(
+                    job,
+                    &metrics.attach_json(fault),
+                    now + reconcile_started.elapsed().as_secs_f64(),
                 )
                 .await
             }
@@ -125,13 +147,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         true,
                     ),
                 };
-                let (diagnostic, lean_error_digest, errors, verifiable_fact) =
-                    build_diagnostic_fields(
-                        ok,
-                        compiler_checked,
-                        "verify_draft",
-                        detail.as_deref(),
-                    );
+                let (fields, verifiable_fact) = build_diagnostic_fields(
+                    ok,
+                    compiler_checked,
+                    "verify_draft",
+                    detail.as_deref(),
+                );
                 let mut payload = json!({
                     "ok": ok,
                     "verified": false,
@@ -142,9 +163,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "compiler_checked": compiler_checked,
                     "execution_class": execution_class,
                     "retryable": retryable,
-                    "errors": errors,
-                    "diagnostic": diagnostic,
-                    "lean_error_digest": lean_error_digest,
+                    "errors": fields.errors,
+                    "warning_count": fields.warning_count,
+                    "diagnostic": fields.diagnostic,
+                    "lean_error_digest": fields.digest,
                     "verifiable_fact": verifiable_fact,
                 });
                 if let Some(wid) = worker_id {
@@ -153,6 +175,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 if let Some(rss) = peak_rss_mb {
                     payload["peak_rss_mb"] = json!(rss);
                 }
+                metrics.attach(&mut payload);
                 let refund_verify_attempt =
                     job.operation == "verify_draft" && !compiler_checked && retryable;
                 let updated = self
@@ -162,7 +185,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         &job.verifier_request_json,
                         &payload.to_string(),
                         refund_verify_attempt,
-                        now,
+                        now + reconcile_started.elapsed().as_secs_f64(),
                     )
                     .await
                     .map_err(DataError::into_domain)?
@@ -177,6 +200,17 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 receipt_json,
             }) => {
                 let verifier_worker_id = receipt_json.get("worker_id").and_then(Value::as_str);
+                if is_refutation && outcome == "passed" {
+                    if !verified || !trusted || failure_class.is_some() {
+                        return self
+                            .complete_permanent_mcp_fault(job, "untrusted refutation result", now)
+                            .await;
+                    }
+                    let now = now + reconcile_started.elapsed().as_secs_f64();
+                    return self
+                        .record_refutation(job, &request, &receipt_json, &metrics, now)
+                        .await;
+                }
                 if job.operation == "submit_proof"
                     && trusted
                     && outcome == "passed"
@@ -253,11 +287,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     };
                     let settled = self
                         .repo
-                        .commit_verified_proof_and_complete_job(
+                        .commit_verified_proof_with_metrics(
                             &commit_req,
                             &job.job_id,
                             &job.submission_id,
                             verifier_worker_id,
+                            &metrics,
                             now,
                         )
                         .await
@@ -273,7 +308,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         && outcome == "passed"
                         && is_lean_l1_capability(&request.capability);
                     return self
-                        .settle_inline_plan(&job, &request, passed, verifier_worker_id, now)
+                        .settle_inline_plan(
+                            &job,
+                            &request,
+                            passed,
+                            verifier_worker_id,
+                            &metrics,
+                            now,
+                        )
                         .await;
                 }
                 if is_decomposition_operation(&job.operation)
@@ -304,11 +346,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     commit_req.now = now;
                     let settled = self
                         .repo
-                        .commit_decomposition_and_complete_job(
+                        .commit_decomposition_with_metrics(
                             &commit_req,
                             &job.job_id,
                             &job.verifier_request_json,
                             verifier_worker_id,
+                            &metrics,
                             now,
                         )
                         .await
@@ -329,11 +372,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     ),
                 };
                 let detail = receipt_json.get("detail").and_then(Value::as_str);
-                let (diagnostic, lean_error_digest, errors, verifiable_fact) =
+                let (fields, verifiable_fact) =
                     build_diagnostic_fields(ok, compiler_checked, &job.operation, detail);
                 let mut result_val = json!({
                     "ok": ok,
-                    "verified": !is_draft && verified,
+                    "verified": !is_draft && !is_refutation && verified,
                     "trusted": !is_draft && trusted,
                     "draft_only": is_draft,
                     "outcome": outcome,
@@ -341,9 +384,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "compiler_checked": compiler_checked,
                     "execution_class": execution_class,
                     "retryable": retryable,
-                    "errors": errors,
-                    "diagnostic": diagnostic,
-                    "lean_error_digest": lean_error_digest,
+                    "errors": fields.errors,
+                    "warning_count": fields.warning_count,
+                    "diagnostic": fields.diagnostic,
+                    "lean_error_digest": fields.digest,
                     "verifiable_fact": verifiable_fact,
                 });
                 if is_decomposition_operation(&job.operation) && trusted && outcome == "failed" {
@@ -357,8 +401,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 if let Some(rss) = extract_peak_rss_mb(&receipt_json) {
                     result_val["peak_rss_mb"] = json!(rss);
                 }
+                metrics.attach(&mut result_val);
                 let result_json = result_val.to_string();
-                let refund_verify_attempt = is_draft && !compiler_checked && retryable;
+                let refund_verify_attempt = pm_domain::charges_verification_attempt(&job.operation)
+                    && !compiler_checked
+                    && retryable;
                 let updated = self
                     .repo
                     .complete_external_job(
@@ -373,7 +420,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .unwrap_or(job);
                 Ok(updated.to_public())
             }
-            Err(err) if job.operation == "submit_proof" => {
+            Err(err)
+                if job.operation == "submit_proof"
+                    || (is_refutation && matches!(&err, DomainError::NotFound(_))) =>
+            {
                 tracing::warn!(job_id = %job.job_id, error = %err, "proof status unconfirmed");
                 self.reconcile_unconfirmed_proof(
                     job,

@@ -34,12 +34,19 @@ use std::collections::BTreeSet;
 pub use glue::assemble_glue_obligation;
 pub(in crate::verifier) use glue::semantic_probe_enabled;
 pub use leaf::assemble_leaf_obligation;
+pub(super) use leaf::assemble_refutation_obligation;
 pub use merge::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
 pub use v4_glue::assemble_v4_glue_delivery;
 pub(super) use v4_leaf::assemble_frozen_leaf;
 pub use v4_leaf::assemble_v4_lean_delivery;
 
 pub(crate) use pm_domain::MAX_TASK_SOURCE_BYTES as MAX_MERGED_SOURCE_BYTES;
+
+/// Check the exact UTF-8 bytes sent to the verifier, including imports and dependencies.
+pub(crate) fn matches_frozen_source(source: &str, digest: &str) -> bool {
+    source.len() <= MAX_MERGED_SOURCE_BYTES
+        && hex::encode(Sha256::digest(source.as_bytes())) == digest
+}
 
 /// Assembled Lean 4 source file, frozen theorem signature, effective imports,
 /// server-authorized allowed imports, and SHA-256 digest bound to
@@ -281,6 +288,39 @@ pub(super) fn normalize_statement(raw: &str, label: &str) -> Result<String, Doma
     Ok(trimmed.to_owned())
 }
 
+// Keep the authoritative statement lookup identical for v4 leaf and glue deliveries.
+// In particular, a present but empty frozen_statement does not fall back to statement.
+fn authoritative_v4_statement(work_spec: &Value) -> Option<&str> {
+    work_spec
+        .get("frozen_statement")
+        .or_else(|| work_spec.get("statement"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+// The optional delivery echo is checked against the normalized authoritative statement.
+fn check_v4_statement(
+    authoritative_raw: &str,
+    fields: &serde_json::Map<String, Value>,
+) -> Result<String, DomainError> {
+    let authoritative_stmt = normalize_statement(authoritative_raw, "work spec statement")?;
+    if let Some(claimed_raw) = fields
+        .get("frozen_statement")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let claimed = normalize_statement(claimed_raw, "delivery frozen_statement")?;
+        if claimed != authoritative_stmt {
+            return Err(DomainError::BadRequest(
+                "delivery frozen_statement does not match work spec".into(),
+            ));
+        }
+    }
+    Ok(authoritative_stmt)
+}
+
 /// Downgrades global `@[simp]` to `@[local simp]` inside isolated sub-lemma
 /// blocks, matching `proofmesh/guard.py::normalize_sublemma_hygiene`.
 pub fn normalize_sublemma_hygiene(code: &str) -> String {
@@ -384,15 +424,7 @@ pub(super) fn leaf_imports(
         allowed_imports.insert("Mathlib".into());
     }
 
-    let base_imports: Vec<String> = match submitted_imports {
-        Some(list) => list.to_vec(),
-        None if !ctx.node_imports.is_empty() => ctx.node_imports.clone(),
-        None => ctx.task_imports.clone(),
-    };
-    let mut raw_effective = base_imports;
-    for dep in &ctx.deps {
-        raw_effective.extend(dep.imports.iter().cloned());
-    }
+    let raw_effective = ctx.leaf_import_candidates(submitted_imports);
     let effective_imports: BTreeSet<String> =
         validate_module_names(&raw_effective)?.into_iter().collect();
     validate_imports_against_allowlist(&effective_imports, &allowed_imports)?;

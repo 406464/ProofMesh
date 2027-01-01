@@ -143,9 +143,13 @@ pub(in crate::verifier) fn semantic_probe_enabled(imports: &BTreeSet<String>) ->
             == Some(std::ffi::OsStr::new("1"))
 }
 
-// The allowlist alone does not make declarations available.
+// Full Mathlib provides the probe's meta declarations. Explicit Lean imports
+// fail the worker's ordinary token guard before it expands the probe footer.
 fn supports_probe(imports: &BTreeSet<String>) -> bool {
-    imports.contains("Lean") || imports.contains("Mathlib")
+    imports.contains("Mathlib")
+        && !imports
+            .iter()
+            .any(|module| module.split('.').any(|part| part == "Lean"))
 }
 
 fn require_semantic_probe(
@@ -199,12 +203,27 @@ mod tests {
         assert_eq!(glued.signature, original.signature);
         assert_eq!(glued.effective_imports, original.effective_imports);
         assert_eq!(glued.allowed_imports, original.allowed_imports);
-        for module in ["Init", "Mathlib.Data.Nat.Basic"] {
+        assert!(supports_probe(&BTreeSet::from([
+            "Mathlib".into(),
+            "Project.Leaning".into(),
+        ])));
+        for modules in [
+            vec!["Init"],
+            vec!["Mathlib.Data.Nat.Basic"],
+            vec!["Lean"],
+            vec!["Mathlib", "Lean"],
+            vec!["Mathlib", "Lean.Meta"],
+        ] {
             let mut unsupported = original.clone();
-            unsupported.effective_imports = BTreeSet::from([module.into()]);
-            unsupported.source = format!("import {module}\nsection\nend\n");
+            unsupported.effective_imports = modules.iter().map(|m| m.to_string()).collect();
+            unsupported.allowed_imports = unsupported.effective_imports.clone();
+            unsupported.source = format!("import {}\nsection\nend\n", modules.join("\nimport "));
             unsupported.content_sha256 = hex::encode(Sha256::digest(unsupported.source.as_bytes()));
             let saved = unsupported.clone();
+            assert!(
+                !supports_probe(&unsupported.effective_imports),
+                "{modules:?}"
+            );
             assert!(!semantic_probe_enabled(&unsupported.effective_imports));
             require_semantic_probe(&mut unsupported, 0, 1).unwrap();
             assert_eq!(unsupported.source, saved.source);

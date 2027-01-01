@@ -84,7 +84,7 @@ pub(super) async fn get_verification_job(
     let row = sqlx::query(
         "SELECT job_id, operation, status, pending, node_id, node_version, lease_epoch,
                 submission_id, authenticated_member, instance_session, explicit_submission,
-                result_json
+                result_json, created_at, updated_at
          FROM external_verification_jobs
          WHERE job_id = $1",
     )
@@ -107,9 +107,36 @@ pub(super) async fn get_verification_job(
             explicit_submission: row.try_get("explicit_submission")?,
             result_json: row.try_get("result_json")?,
             exception_type: None,
+            created_at_ms: Some((row.try_get::<f64, _>("created_at")? * 1000.) as u64),
+            settled_at_ms: (!row.try_get::<bool, _>("pending")?)
+                .then_some((row.try_get::<f64, _>("updated_at")? * 1000.) as u64),
+            remote_state: None,
         })
     })
     .transpose()
+}
+
+/// Recheck the authorized owner, instance and terminal result in the source query.
+/// Ordinary status reads must never fetch the private payload.
+pub(super) async fn get_refutation_source(
+    repo: &PgRepositories,
+    job: &PublicVerificationJobRecord,
+) -> Result<Option<String>, DataError> {
+    let mut tx = repo.pool.begin_read_only().await?;
+    let source = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT payload_json::json ->> 'lean_source' FROM external_verification_jobs
+         WHERE job_id = $1 AND operation = 'verify_refutation' AND status = 'DONE' AND NOT pending
+           AND authenticated_member IS NOT DISTINCT FROM $2
+           AND instance_session IS NOT DISTINCT FROM $3 AND result_json = $4",
+    )
+    .bind(&job.job_id)
+    .bind(&job.authenticated_member)
+    .bind(&job.instance_session)
+    .bind(&job.result_json)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(source.flatten())
 }
 
 /// Read-only submission status snapshot for `#870` (`get_verification_job` by

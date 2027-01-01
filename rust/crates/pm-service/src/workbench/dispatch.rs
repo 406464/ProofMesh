@@ -29,17 +29,22 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         tier_snapshot: &TierSnapshot,
     ) -> Result<Value, DomainError> {
         auth.authorize(ReadRoute::DispatchQueue)?;
-        let (tier, bundles) = self
-            .dispatch_inputs(auth, now, query, backend, true, tier_snapshot)
+        let (tier, details) = tier_snapshot
+            .config
+            .caller_tier(auth.member_id.as_deref(), &query.model_id);
+        let bundles = self
+            .dispatch_inputs(now, query, backend, true, &tier)
             .await?;
-        Ok(crate::dispatch::build_dispatch_queue(
+        let mut preview = crate::dispatch::build_dispatch_queue(
             &bundles,
             &tier,
             query,
             self.evidence.as_ref(),
             &tier_snapshot.config,
             backend,
-        ))
+        );
+        preview["caller_tier_details"] = details;
+        Ok(preview)
     }
 
     pub(crate) async fn dispatch_candidates(
@@ -52,8 +57,11 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
     ) -> Result<Vec<pm_domain::ClaimCandidate>, DomainError> {
         // MCP authorizes the claim itself. Prover instance sessions cannot read the
         // dashboard, so keep this path internal and never return its preview.
-        let (tier, bundles) = self
-            .dispatch_inputs(auth, now, query, backend, false, tier_snapshot)
+        let tier = tier_snapshot
+            .config
+            .tier_for(&query.model_id, auth.member_id.as_deref());
+        let bundles = self
+            .dispatch_inputs(now, query, backend, false, &tier)
             .await?;
         Ok(crate::dispatch::claim_candidates(
             &bundles,
@@ -66,22 +74,18 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
 
     async fn dispatch_inputs(
         &self,
-        auth: &AuthContext,
         now: f64,
         query: &crate::dispatch::DispatchQuery,
         backend: &str,
         include_preview: bool,
-        tier_snapshot: &TierSnapshot,
-    ) -> Result<(String, Vec<crate::dispatch::DispatchTaskBundle>), DomainError> {
+        caller_tier: &str,
+    ) -> Result<Vec<crate::dispatch::DispatchTaskBundle>, DomainError> {
         let schedule = self
             .repo
             .schedule_policy(now)
             .await
             .map_err(DataError::into_domain)?;
-        let caller_tier = tier_snapshot
-            .config
-            .tier_for(&query.model_id, auth.member_id.as_deref());
-        let skeleton_caller = matches!(caller_tier.as_str(), "C" | "U");
+        let skeleton_caller = matches!(caller_tier, "C" | "U");
         let tasks = self
             .repo
             .dispatch_tasks_for(backend, query.task_ids.as_deref())
@@ -127,6 +131,6 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
                 task,
             });
         }
-        Ok((caller_tier, bundles))
+        Ok(bundles)
     }
 }

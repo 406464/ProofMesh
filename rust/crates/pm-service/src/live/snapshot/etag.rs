@@ -4,7 +4,14 @@ use std::collections::BTreeMap;
 
 /// Hash the Python JSON representation (sorted keys, UTF-8, comma/colon spaces).
 pub fn snapshot_etag(snapshot: &Value, public: bool) -> String {
-    let mut state = snapshot.clone();
+    // Only these sections contain volatile values. Borrow the rest, especially
+    // the multi-MiB tasks_summary, instead of cloning it into two more trees.
+    let mut state = json!({});
+    for key in ["runtime", "online", "leaderboards"] {
+        if let Some(value) = snapshot.get(key) {
+            state[key] = value.clone();
+        }
+    }
     if let Some(runtime) = state.get_mut("runtime").and_then(Value::as_object_mut) {
         runtime.remove("server_time");
         runtime.remove("uptime_seconds");
@@ -50,25 +57,35 @@ pub fn snapshot_etag(snapshot: &Value, public: bool) -> String {
     {
         strip_volatile_worker_fields(workers);
     }
-    let mut encoded = String::new();
-    python_json(&json!([public, state]), &mut encoded);
+    let mut encoded = String::from(if public { "[true, " } else { "[false, " });
+    if let Some(fields) = snapshot.as_object() {
+        python_object(
+            fields.iter().map(|(k, v)| (k, state.get(k).unwrap_or(v))),
+            &mut encoded,
+        );
+    } else {
+        python_json(snapshot, &mut encoded);
+    }
+    encoded.push(']');
     format!("W/\"{}\"", hex::encode(Sha256::digest(encoded.as_bytes())))
+}
+
+fn python_object<'a>(fields: impl Iterator<Item = (&'a String, &'a Value)>, out: &mut String) {
+    out.push('{');
+    for (i, (k, value)) in fields.collect::<BTreeMap<_, _>>().into_iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(&serde_json::to_string(k).expect("JSON key"));
+        out.push_str(": ");
+        python_json(value, out);
+    }
+    out.push('}');
 }
 
 pub(in crate::live) fn python_json(v: &Value, out: &mut String) {
     match v {
-        Value::Object(o) => {
-            out.push('{');
-            for (i, (k, value)) in o.iter().collect::<BTreeMap<_, _>>().into_iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ")
-                }
-                out.push_str(&json!(k).to_string());
-                out.push_str(": ");
-                python_json(value, out);
-            }
-            out.push('}');
-        }
+        Value::Object(o) => python_object(o.iter(), out),
         Value::Array(a) => {
             out.push('[');
             for (i, value) in a.iter().enumerate() {

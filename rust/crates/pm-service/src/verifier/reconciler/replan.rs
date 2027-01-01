@@ -9,7 +9,7 @@ use crate::verifier::{
     is_lean_l1_capability, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
 use pm_data::{DataError, ExternalVerifierRepository};
-use pm_domain::{DomainError, ReplanPreflightRequest};
+use pm_domain::{DomainError, ReplanPreflightRequest, VerificationMetrics};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -48,7 +48,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         target_version: i32,
         payload: &mut VerifierLeanPayload,
         profile: ImportProfile,
-    ) -> Result<TrustedJobStatus, DomainError> {
+    ) -> Result<(TrustedJobStatus, VerificationMetrics), DomainError> {
         // Both IDs are empty here. The payload binds the assembled source,
         // frozen signature, allowed imports, target version and verifier lane.
         let key = serde_json::to_vec(&(
@@ -66,9 +66,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let id = format!("pmreplan-{base}-{attempt}");
             payload.request.request_id = id.clone();
             payload.request.delivery_id = id;
-            self.api.preflight_replan_payload(payload)?;
-            match self.api.probe_trusted_status(&payload.request).await {
-                Ok(status) if retryable_terminal(&status) => continue,
+            self.api.preflight_lean_payload(payload)?;
+            match self
+                .api
+                .observe_trusted_status(&payload.request, true)
+                .await
+            {
+                Ok((status, _)) if retryable_terminal(&status) => continue,
                 Ok(status) => return Ok(status),
                 Err(DomainError::NotFound(_)) => {
                     // The probe may have raced a leaf completion. Admit only
@@ -79,7 +83,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         .map_err(DataError::into_domain)?;
                     self.import_metrics.record(ImportPath::Replan, profile);
                     self.api.enqueue_trusted_lean(payload).await?;
-                    return match self.api.poll_trusted_status(&payload.request).await {
+                    return match self
+                        .api
+                        .observe_trusted_status(&payload.request, false)
+                        .await
+                    {
                         Err(DomainError::NotFound(_)) => Err(DomainError::ServiceUnavailable(
                             "verifier lost the approval request; retry the same proposal".into(),
                         )),
@@ -250,15 +258,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             )));
         }
 
-        // One standalone L1/L1Glue declaration. Mirror the Verifier's
-        // valid_signature_sizes and LeanPayload import bounds.
-        const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
-        if assembled.signature.len() > MAX_SIGNATURE_BYTES {
-            return Err(DomainError::BadRequest(format!(
-                "standalone replan signature is {} bytes, exceeds {MAX_SIGNATURE_BYTES} bytes",
-                assembled.signature.len()
-            )));
-        }
         if assembled.allowed_imports.len() > 256 {
             return Err(DomainError::BadRequest(format!(
                 "replan allowed_imports has {} modules, exceeds 256",
@@ -310,7 +309,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 )
                 .await;
         }
-        let status = {
+        let (status, metrics) = {
             let proposal_id = input
                 .proposal_id
                 .as_deref()
@@ -361,11 +360,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 receipt_json,
             } => {
                 if outcome == "infra_fault" {
-                    return Ok(ReplanGlueVerifyOutcome::Rejected(jobs::infra_fault(
+                    let mut fault = jobs::infra_fault(
                         &verifier_req.request_id,
                         failure_class.as_deref(),
                         &receipt_json,
-                    )));
+                    );
+                    metrics.attach(&mut fault);
+                    return Ok(ReplanGlueVerifyOutcome::Rejected(fault));
                 }
                 if !trusted {
                     return Err(DomainError::ServiceUnavailable(format!(
@@ -373,17 +374,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         verifier_req.request_id
                     )));
                 }
-                let detail = receipt_json
-                    .get("detail")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let errors = if detail.is_empty() {
-                    json!(["glue verification failed"])
-                } else {
-                    json!([detail])
-                };
-                Ok(ReplanGlueVerifyOutcome::Rejected(json!({
+                let fields = super::diagnostics::Diagnostics::from_detail(
+                    false,
+                    receipt_json.get("detail").and_then(|v| v.as_str()),
+                );
+                let mut result = json!({
                     "ok": false,
                     "verified": false,
                     "trusted": true,
@@ -394,10 +389,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "error_code": super::trusted::reflector_code(&receipt_json).unwrap_or("COMPILE_ERROR"),
                     "retryable": false,
                     "error": "glue verification failed",
-                    "errors": errors,
-                    "diagnostic": detail,
+                    "errors": fields.errors,
+                    "warning_count": fields.warning_count,
+                    "diagnostic": fields.diagnostic,
+                    "lean_error_digest": fields.digest,
                     "verifiable_fact": "Lean rejected the replan glue proof",
-                })))
+                });
+                metrics.attach(&mut result);
+                Ok(ReplanGlueVerifyOutcome::Rejected(result))
             }
             TrustedJobStatus::Completed {
                 verified: true,

@@ -1,4 +1,4 @@
-use super::{rank, TierConfig, TierRules};
+use super::{rank, TierConfig, TierMatch, TierRules};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -28,17 +28,72 @@ impl TierConfig {
         let mut payload = self.catalog(&rules);
         if let Some(model) = model {
             let name = self.canonical(model, &rules);
-            let (tier, matched) = self.classification(&name, &rules);
-            let routing = self.directory.names.get(&name).is_some_and(|i| {
-                matches!(
-                    self.directory.models[*i].source.as_str(),
-                    "routing_default" | "routing_override"
-                )
-            });
-            let sources = if routing { &[][..] } else { SOURCES };
-            payload["classification"] = json!({"model_id":model,"canonical_model":name,"tier":tier,"rank":rank(tier),"matched_by":matched,"label":lookup(LABELS,tier),"benchmark_sources":sources});
+            let decision = self.classification(&name, &rules);
+            let tier = decision.tier;
+            let mut detail = self.explain(&name, member, &decision);
+            // Routing decisions and operator overrides are not benchmark grades.
+            let sources = if matches!(decision.matched_by, "catalog" | "pattern") {
+                SOURCES
+            } else {
+                &[][..]
+            };
+            detail["model_id"] = json!(model);
+            detail["canonical_model"] = json!(name);
+            detail["tier"] = json!(tier);
+            detail["rank"] = json!(rank(tier));
+            detail["label"] = json!(lookup(LABELS, tier));
+            detail["benchmark_sources"] = json!(sources);
+            payload["classification"] = detail;
         }
         payload
+    }
+
+    /// Resolve once against the same generation used to filter candidates.
+    /// The preview needs the reason, never the submitted model name or rule text.
+    pub(crate) fn caller_tier(&self, member: Option<&str>, model: &str) -> (String, Value) {
+        let rules = self.rules(member);
+        let name = self.canonical(model, &rules);
+        let decision = self.classification(&name, &rules);
+        (
+            decision.tier.to_owned(),
+            self.explain(&name, member, &decision),
+        )
+    }
+
+    fn explain(&self, name: &str, member: Option<&str>, decision: &TierMatch<'_>) -> Value {
+        let row = self
+            .directory
+            .names
+            .get(name)
+            .map(|i| &self.directory.models[*i])
+            .filter(|row| row.source != "reserved");
+        let registration = match row {
+            Some(row) if row.source == "unknown" => "pending",
+            Some(_) => "registered",
+            None if decision.matched_by == "override" => "override_only",
+            None if matches!(name, "unknown" | "other" | "") => "unspecified",
+            None => "unregistered",
+        };
+        let mut detail = json!({
+            "matched_by": decision.matched_by,
+            "registration_status": registration,
+        });
+        if decision.matched_by == "override" {
+            let personal = member
+                .and_then(|id| self.member_tier_overrides.get(id))
+                .is_some_and(|rules| rules.iter().any(|(k, _)| Some(k.as_str()) == decision.rule));
+            detail["override_scope"] = json!(if personal { "member" } else { "global" });
+        }
+        if let Some(row) = row {
+            // This is the version of the global entry, not of personal rules.
+            detail["catalog_entry_version"] = json!(row.version);
+        }
+        if registration == "unregistered" {
+            detail["reason"] = json!("model_not_registered");
+            detail["registration_url"] =
+                json!("https://github.com/ProofMesh-org/ProofMesh/issues/new");
+        }
+        detail
     }
 
     fn catalog(&self, rules: &TierRules) -> Value {
@@ -62,7 +117,7 @@ impl TierConfig {
         {
             let canonical = self.canonical(name, rules);
             if seen.insert(canonical.clone()) {
-                let tier = self.classification(&canonical, rules).0;
+                let tier = self.classification(&canonical, rules).tier;
                 if let Some(models) = tiers.get_mut(tier).and_then(|t| t["models"].as_array_mut()) {
                     models.push(json!(canonical))
                 }

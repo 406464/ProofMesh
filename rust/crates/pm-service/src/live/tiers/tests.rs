@@ -112,3 +112,40 @@ fn retained_member_keys_survive_suffix_normalization() {
         json!(["qwen4-max"])
     );
 }
+
+#[test]
+fn registration_and_rule_provenance_do_not_change_admission_or_expose_patterns() {
+    let mut seed = test_snapshot();
+    seed.tier_overrides = vec![("lab-*".into(), "A".into())];
+    seed.member_tier_overrides.insert("Ada".into(), vec![("lab-x".into(), "B".into())]);
+    let config = TierConfig::new(seed);
+    for (member, model, tier, status, scope) in [
+        (None, "lab-x", "A", "override_only", Some("global")),
+        (Some("Ada"), "lab-x", "B", "override_only", Some("member")),
+        (Some("Bob"), "lab-x", "A", "override_only", Some("global")),
+        (None, "deepseek-flash", "C", "registered", None),
+        (None, "deepseek-flash-9999", "U", "unregistered", None),
+        (None, "unknown", "U", "unspecified", None),
+        (None, "other", "U", "unspecified", None),
+    ] {
+        let query = config.query(member, Some(model));
+        let c = &query["classification"];
+        let (caller, detail) = config.caller_tier(member, model);
+        assert_eq!(config.tier_for(model, member), tier);
+        assert_eq!(caller, tier);
+        assert_eq!(c["tier"], tier);
+        assert_eq!(c["registration_status"], status);
+        assert_eq!(c["override_scope"].as_str(), scope);
+        if scope.is_some() {
+            assert_eq!(c["benchmark_sources"], json!([]));
+        }
+        assert_eq!(c["reason"] == "model_not_registered", status == "unregistered");
+        assert_eq!(c.get("catalog_entry_version").is_some(), status == "registered");
+        for (key, value) in detail.as_object().unwrap() {
+            assert_eq!(&c[key], value);
+        }
+        assert!(detail.get("model_id").is_none());
+        assert!(!query.to_string().contains("lab-*"));
+        assert!(!detail.to_string().contains("Ada"));
+    }
+}

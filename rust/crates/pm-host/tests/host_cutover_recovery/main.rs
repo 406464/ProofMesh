@@ -59,7 +59,6 @@ fn non_utf8_background_lock_must_not_start_unlocked() {
 #[tokio::test]
 async fn graceful_rolling_cutover_preserves_mcp_leases_checkpoints_and_live_snapshot() {
     run_fixture(|dsn, pool, schema, verifier_url| async move {
-        let started = Instant::now();
         let mut host_a = Host::start(&dsn, &schema, &verifier_url).await;
         let health = host_a
             .call(MEMBER, Method::GET, "/api/health", None, StatusCode::OK)
@@ -83,6 +82,7 @@ async fn graceful_rolling_cutover_preserves_mcp_leases_checkpoints_and_live_snap
             "candidate readiness exceeded 5s: {:?}",
             cutover_ready.elapsed()
         );
+        let started = Instant::now();
         host_a.stop_gracefully();
 
         let renewed = renew(&host_b, &node_id, lease_epoch).await;
@@ -118,7 +118,11 @@ async fn graceful_rolling_cutover_preserves_mcp_leases_checkpoints_and_live_snap
         assert_eq!(checkpoint_text, CHECKPOINT);
         assert_eq!(epoch, 1);
         assert_eq!(node_count, 1);
-        assert_eq!(durable_counts(&pool, &node_id).await.0, 1);
+        assert_eq!(durable_counts(&pool, &node_id).await, (1, 1, 1, 1));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cutover through durable replay exceeded 5s"
+        );
         eprintln!(
             "graceful_rolling_cutover_ms={}",
             started.elapsed().as_millis()
@@ -140,11 +144,6 @@ async fn abrupt_sigkill_failover_recovers_within_five_seconds_with_idempotent_re
         let failover_started = Instant::now();
         host_a.kill_abruptly();
         let host_b = Host::start(&dsn, &schema, &verifier_url).await;
-        let recovered = failover_started.elapsed();
-        assert!(
-            recovered < Duration::from_secs(5),
-            "SIGKILL failover exceeded 5s: {recovered:?}"
-        );
         renew(&host_b, &node_id, lease_epoch).await;
         assert_live_claim(&host_b).await;
         let proof = submit_proof(&host_b, &node_id, lease_epoch).await;
@@ -158,6 +157,11 @@ async fn abrupt_sigkill_failover_recovers_within_five_seconds_with_idempotent_re
         let (nodes, sessions, jobs, receipts) = durable_counts(&pool, &node_id).await;
         assert_eq!((nodes, sessions, jobs), (1, 1, 1));
         assert_eq!(receipts, 1);
+        let recovered = failover_started.elapsed();
+        assert!(
+            recovered < Duration::from_secs(5),
+            "SIGKILL failover through durable replay exceeded 5s: {recovered:?}"
+        );
         eprintln!("abrupt_sigkill_failover_ms={}", recovered.as_millis());
     })
     .await;

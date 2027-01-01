@@ -55,6 +55,7 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
     job_id: &str,
     submission_id: &str,
     verifier_worker_id: Option<&str>,
+    metrics: &pm_domain::VerificationMetrics,
     now: f64,
 ) -> Result<ExternalVerificationJobRecord, DataError> {
     let started = std::time::Instant::now();
@@ -107,6 +108,7 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
         Ok((outcome, settled_at)) => {
             let result_json =
                 format_verified_proof_job_result(Ok(&outcome), submission_id, verifier_worker_id);
+            let result_json = metrics.attach_json(result_json);
             if let Some(settled) =
                 update_pending_job(&mut sp, job_id, None, &result_json, settled_at).await?
             {
@@ -137,6 +139,7 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
                     .await?;
             let result_json =
                 format_verified_proof_job_result(Err(&msg), submission_id, verifier_worker_id);
+            let result_json = metrics.attach_json(result_json);
             if let Some(settled) =
                 update_pending_job(&mut tx, job_id, None, &result_json, checked_at).await?
             {
@@ -165,6 +168,7 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
     job_id: &str,
     expected_request_json: &str,
     verifier_worker_id: Option<&str>,
+    metrics: &pm_domain::VerificationMetrics,
     now: f64,
 ) -> Result<ExternalVerificationJobRecord, DataError> {
     let started = std::time::Instant::now();
@@ -183,6 +187,7 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
     match commit_res {
         Ok((outcome, settled_at)) => {
             let result_json = format_decomposition_job_result(Ok(&outcome), verifier_worker_id);
+            let result_json = metrics.attach_json(result_json);
             if let Some(settled) = update_pending_job(
                 &mut sp,
                 job_id,
@@ -232,6 +237,7 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
                 crate::lease_clock::lease_now(&mut tx, now + started.elapsed().as_secs_f64())
                     .await?;
             let result_json = format_decomposition_job_result(Err(&msg), verifier_worker_id);
+            let result_json = metrics.attach_json(result_json);
             if let Some(settled) = update_pending_job(
                 &mut tx,
                 job_id,

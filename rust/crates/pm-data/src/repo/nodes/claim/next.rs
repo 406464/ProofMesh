@@ -169,6 +169,7 @@ pub(in crate::repo::nodes) async fn claim_next_node(
             .bind(&req.harness)
             .bind(&req.harness_version)
             .bind(checked_at)
+            .bind(&req.claim_token_id)
             .execute(&mut *tx)
             .await?;
 

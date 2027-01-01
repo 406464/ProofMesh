@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 
 fn usage() -> &'static str {
     "Usage:\n\
-     \tpm-lake-merge export-cache-slice --project-dir <dir> --approval <json> --approval-sha256 <hex> --slice base|frozen-ancestors|allowlist --out-dir <new dir> (--cache-dir <dir> | --lean-bin <path> --lean-path <path>) [--module-prefix <csv>] [--modules <csv>] [--min-fanout <n>] [--max-depth <n>] [--shard-bytes <n>]\n\
+     \tpm-lake-merge export-cache-slice --project-dir <dir> --approval <json> --approval-sha256 <hex> --slice base|frozen-ancestors|allowlist --out-dir <new dir> (--cache-dir <dir> | --lean-bin <path> --lean-path <path>) [--module-prefix <csv>] [--modules <csv>] [--allowlist-file <file>] [--min-fanout <n>] [--max-depth <n>] [--shard-bytes <n>]\n\
      \tpm-lake-merge export (--input <ndjson> | --host-url <url> --task-id <id> [--merge-version <n>] [--token-file <path>]) --out-dir <dir> [--toolchain <tc>] [--mathlib-rev <rev>]\n\
      \tpm-lake-merge verify --project-dir <dir> [--build-dir <dir>] [--cache-dir <dir|none>] [--cache-max-mb <mb>] --lean-bin <path> (--lean-path <path> | --lake-bin <path> --lake-dir <dir>) [--sandbox bwrap|direct-unsafe] [--bwrap-bin <path>] [--jobs <n>] [--lean-threads <n>] [--memory-mb <mb>] [--min-free-memory-mb <mb>] [--module-timeout-secs <s>] [--worker-id <id>] [--toolchain <tc>] [--baseline-manifest-sha256 <hex>] [--outcome-out <path>]\n\
      \tpm-lake-merge sign --outcome <path> --out <path> [--receipt-key-file <path>]\n\

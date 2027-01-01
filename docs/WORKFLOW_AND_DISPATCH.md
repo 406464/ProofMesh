@@ -130,4 +130,7 @@ proofmesh-client leaderboard --url "$BASE"
 ```
 
 - 控制台和 `GET /api/tasks/{task_id}/credits` 展示成员的验证叶子（按难度计分）、已采纳拆分、协助交接及促成重规划的报告，并提供可复制的鸣谢 Markdown。
+- Host 全期贡献榜的 `verify_calls` 按编译器已作出判定的远程作业计数。草稿、终审和拆分的通过或拒绝均各计一次，重复轮询、无编译判定的基础设施故障和不依赖成员租约的重规划不计。迟到的结果仍记给提交时的会话。
+- `compile_seconds` 只累计这些作业上报的非负整数 `compile_ms`，不含排队时间。该观测值可能未经签名，每次超过 24 小时或缺失时只计次数，既往作业不追溯补算。两项统计不改变成员积分，也不覆盖积分服务的赛季数据。
+- 工具榜与成员工具列表按名称忽略大小写合并，去除首尾空格。`codex-cli` 等写法归到 `codex`，`antigravity` 归到 `Antigravity`。合并在生成榜单时完成，原始会话保留上报值。
 - 多窗口（如 `alice:codex`、`alice:cursor`）按冒号前成员名合并统计。**计分规则（主维护口径，对应 `pm-service/src/live/contribution.rs`）**：榜单总分仅计有效证明与拆分成果分（`total_score = impact_score`），`effort_score` 固定为 `0`；服务端活跃时间与自报增量 Token（`tokens_used` / `input_tokens` / `output_tokens`）仅作统计展示，不计入总分。

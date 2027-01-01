@@ -6,6 +6,9 @@
 
 mod commit;
 mod completion;
+mod refutation;
+
+pub(super) use refutation::complete_refutation_job;
 
 pub(super) use commit::{
     commit_decomposition_and_complete_job, commit_verified_proof_and_complete_job,
@@ -72,15 +75,22 @@ async fn end_failed_proof(
     if job.operation != "submit_proof" {
         return Ok(());
     }
-    let rejected = job
+    let result = job
         .result_json
         .as_deref()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .is_some_and(|v| v["execution_class"] == "PROOF_REJECTED");
+        .unwrap_or_default();
+    let class = result["execution_class"].as_str();
+    let rejected = class == Some("PROOF_REJECTED");
+    // The bridge also maps invalid_input to ENV_FAULT. Neither bad input
+    // nor RESOURCE_LIMIT (e.g. Lean OOM) warrants an immediate retry.
+    let waive_cooldown = matches!(class, Some("ENV_FAULT" | "TRANSPORT"))
+        && result["failure_class"] != "invalid_input"
+        && result["error_code"] != "INVALID_INPUT";
     sqlx::query(
         "WITH reopened AS (
             UPDATE nodes SET status = 'OPEN', settlement_mode = NULL, verifying_job_id = NULL, lease_started_at = NULL,
-                claimed_by = NULL, lease_expires_at = NULL, lease_released_at = $1,
+                claimed_by = NULL, lease_expires_at = NULL, lease_released_at = $9,
                 initial_activity_deadline_at = NULL, session_deadline_at = NULL,
                 max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
             WHERE node_id = $2 AND verifying_job_id = $3 AND version = $4
@@ -101,6 +111,7 @@ async fn end_failed_proof(
     .bind(&job.agent_id)
     .bind(if rejected { "FAILED" } else { "RELEASED" })
     .bind(&job.member_id)
+    .bind((!waive_cooldown).then_some(now))
     .execute(&mut **tx)
     .await?;
     crate::repo::first_proof_settle::rollback(tx, &job.node_id, now).await?;

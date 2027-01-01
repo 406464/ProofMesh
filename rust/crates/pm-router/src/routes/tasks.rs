@@ -147,7 +147,7 @@ fn catalog_response(
         auth.roles,
         auth.primary_role,
         auth.agent_id,
-        auth.via_pat,
+        auth.pat_id.is_some(),
         auth.trusted_verifier,
         auth.instance_enabled
     ]);

@@ -226,8 +226,8 @@ RETURNING node_id, task_id, version, lease_epoch, status, claimed_by,
 pub(super) const INSERT_CONTRIBUTION_SESSION: &str = "
 INSERT INTO contribution_sessions(
     task_id, node_id, node_version, lease_epoch, agent_id, member_key,
-    model_id, model_family, harness, harness_version, started_at, last_activity_at, outcome
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, 'ACTIVE')";
+    model_id, model_family, harness, harness_version, started_at, last_activity_at, outcome, claim_token_id
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, 'ACTIVE', $12)";
 
 pub(super) const TOUCH_SESSION_ACTIVITY: &str = "
 UPDATE contribution_sessions

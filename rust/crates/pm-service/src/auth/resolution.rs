@@ -240,7 +240,9 @@ impl<R: AuthRepository> AuthService<R> {
             }
             let mut ctx = identity(Some(m.member_id), &m.roles)?;
             ctx.trusted_verifier |= ctx.roles.contains("admin");
-            ctx.via_pat = secret.starts_with(pm_domain::PAT_PREFIX);
+            ctx.pat_id = secret
+                .starts_with(pm_domain::PAT_PREFIX)
+                .then_some(m.token_id);
             return Ok(ctx);
         }
         Err(unauthorized())

@@ -71,7 +71,7 @@ async fn pat_dynamic_role_intersection_and_revocation_expire_demotion_invalidate
         "PAT roles trimmed to member's current roles"
     );
     assert!(!ctx.trusted_verifier);
-    assert!(ctx.via_pat);
+    assert_eq!(ctx.pat_id.as_deref(), Some("tok-1"));
     assert!(auth
         .authenticate_mcp(Credentials::Bearer(tok1), now)
         .await

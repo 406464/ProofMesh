@@ -195,7 +195,31 @@ def check_release_lean(image, pin):
         raise RuntimeError(f"expected {expected}, got project {pin} and binary {lean}")
 
 
-def exercise_independent_verifier(verifier_server, image, stack, *, dsn, auto_close_test):
+def participant_lean_cases(check_reflector):
+    signature = "theorem demo_root : 2 + 2 <= 8"
+    for proof, expected in (("by exact Nat.le_refl 99", "failed"), ("by decide", "passed")):
+        yield f"{signature} := {proof}\n", signature, [], expected, None
+    if not check_reflector:
+        return
+
+    # Use the same signed, full worker path as ordinary participant checks.
+    # A direct call to the Lean probe would miss the worker's token guard.
+    def glue(header, ty, body, count, expected, detail=None):
+        sig = f"theorem goal : {ty}"
+        source = (f"import {header}\nsection\nnamespace ProofMesh.Node_demo_root\n"
+                  f"{sig} := {body}\nend ProofMesh.Node_demo_root\nend\n")
+        if count:
+            source += f"pmReflectorV1 {count} 0\n"
+        return source, sig, [header], expected, detail
+
+    yield glue("Lean", "True → True", "fun a => a", 0, "failed", '"Lean" is not allowed')
+    yield glue("Mathlib", "True → True", "fun a => a", 1, "failed", "REFLECTOR_EQUIVALENT_TO_PARENT")
+    a = "(∀ x y : Nat, x * y = y * x)"
+    b = "(∀ x y z : Nat, x * (y * z) = x * y * z)"
+    yield glue("Mathlib", f"{a} → {b} → {a} ∧ {b}", "fun h k => ⟨h, k⟩", 2, "passed")
+
+
+def exercise_independent_verifier(verifier_server, image, stack, *, dsn, auto_close_test, check_reflector=False):
     version = docker(
         "run", "--rm", "--network=none", "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true", image, "--version",
@@ -375,11 +399,9 @@ def exercise_independent_verifier(verifier_server, image, stack, *, dsn, auto_cl
 
     last_rid = None
     last_result = None
-    for idx, (proof, expected_outcome, expected_failure) in enumerate([
-        ("by exact Nat.le_refl 99", "failed", "proof_rejected"),
-        ("by decide", "passed", None),
-    ]):
-        source = f"theorem demo_root : 2 + 2 <= 8 := {proof}\n"
+    for idx, case in enumerate(participant_lean_cases(check_reflector)):
+        source, signature, imports, expected_outcome, expected_detail = case
+        expected_failure = "proof_rejected" if expected_outcome == "failed" else None
         rid = f"participant-e2e-{idx}-{secrets.token_hex(6)}"
         job = dict(
             schema_version=1,
@@ -398,8 +420,8 @@ def exercise_independent_verifier(verifier_server, image, stack, *, dsn, auto_cl
         payload = dict(
             request=job,
             source=source,
-            signatures=["theorem demo_root : 2 + 2 <= 8"],
-            allowed_imports=[],
+            signatures=[signature],
+            allowed_imports=imports,
             target_module=None,
         )
         assert vpost("enqueue-lean", payload, submit)["status"] == "enqueued"
@@ -420,6 +442,12 @@ def exercise_independent_verifier(verifier_server, image, stack, *, dsn, auto_cl
         assert hmac.compare_digest(mac.hex(), signed["mac"])
         receipt = json.loads(signed["payload"])
         assert all(receipt[k] == v for k, v in job.items())
+        if expected_detail:
+            detail = receipt.get("detail") or ""
+            if expected_detail.startswith("REFLECTOR_"):
+                assert detail == expected_detail, (rid, detail)
+            else:
+                assert expected_detail in detail, (rid, detail)
         if (
             receipt.get("trusted") is not True
             or receipt.get("outcome") != expected_outcome
@@ -516,6 +544,8 @@ def exercise_pat_auth(origin, db):
 def run(args, stack):
     if args.auto_close_test is not None and not args.verifier_server:
         raise ValueError("--auto-close-test requires --verifier-server")
+    if args.check_reflector and not args.verifier_server:
+        raise ValueError("--check-reflector requires --verifier-server")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         bind = f"127.0.0.1:{sock.getsockname()[1]}"
@@ -613,6 +643,7 @@ def run(args, stack):
         assert image, "missing participant image tag"
         exercise_independent_verifier(
             args.verifier_server, image, stack, dsn=dsn, auto_close_test=args.auto_close_test,
+            check_reflector=args.check_reflector,
         )
 
 
@@ -624,5 +655,7 @@ if __name__ == "__main__":
     parser.add_argument("--verifier-server", type=Path)
     parser.add_argument("--auto-close-test", type=Path, help="require the pg_refinement_keep_child test binary")
     parser.add_argument("--image")
+    parser.add_argument("--check-reflector", action="store_true",
+                        help="exercise paired Mathlib and rejected Lean imports on a reflector-capable worker")
     with ExitStack() as resources:
         run(parser.parse_args(), resources)

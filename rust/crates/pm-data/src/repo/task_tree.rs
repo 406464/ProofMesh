@@ -245,11 +245,16 @@ WITH page AS MATERIALIZED (
 
 macro_rules! text_match {
     () => {
-        concat!("($5::text = '' OR strpos(lower(concat_ws(' ', n.node_id,
-        ", crate::repo::rows::visible_node_status!("n", "n.lease_expires_at <= $2"), ",
-        n.statement, CASE WHEN n.status='LEASED' AND (n.lease_expires_at > $2 OR n.lease_expires_at IS NULL)
+        concat!(
+            "($5::text = '' OR strpos(lower(concat_ws(' ', n.node_id, ",
+            crate::repo::rows::visible_node_status!("n", "n.lease_expires_at <= $2"),
+            text_match!(fields)
+        )
+    };
+    (fields) => {
+        ", n.statement, CASE WHEN n.status='LEASED' AND (n.lease_expires_at > $2 OR n.lease_expires_at IS NULL)
                           THEN n.claimed_by END,
-        n.contributor, n.planner_guidance, n.pause_reason, n.pause_category)), lower($5)) > 0)")
+        n.contributor, n.planner_guidance, n.pause_reason, n.pause_category)), lower($5)) > 0)"
     };
 }
 

@@ -12,10 +12,15 @@ Keep `PROOFMESH_GLUE_REFLECTOR_V1` unset during a rolling upgrade.
 2. Apply the normal Host migrations, including the read-only
    `member_reflector_rejections` view. Drain outstanding inline plans.
 3. Enable `PROOFMESH_GLUE_REFLECTOR_V1=1` only on an isolated Host with
-   paired workers. Only glue already importing full `Mathlib` or `Lean`
-   receives the probe marker. Other headers, including `Init` and narrow
-   Mathlib imports, retain the ordinary verification and draft auto-close paths.
-   The Host does not broaden import permissions. Keep this pilot
+   paired workers. The pilot requires an existing full `import Mathlib` in
+   the effective imports. A module with an explicit `Lean` path component
+   (including `Lean.Meta`) disqualifies the entire header even alongside
+   `Mathlib`. The worker's normal token guard rejects such imports before
+   probe expansion. Expect an ordinary `COMPILE_ERROR` with no semantic
+   rejection recorded. Direct Lean probe tests skip this worker guard.
+   Headers with only `Init` or narrow Mathlib imports receive no marker.
+   Unmarked glue keeps the ordinary verification and draft auto-close
+   paths. The Host does not broaden import permissions. Keep this pilot
    isolated until the production import mix and end-to-end p99 are verified.
 4. To back out, stop accepting new decompositions, drain signed requests,
    unset the Host flag and restart the Host before downgrading any worker.
@@ -68,6 +73,20 @@ Verifier checkout set `PM_REFLECTOR_LEAN` to an absolute path to Lean 4.36.0.
 cat tools/reflector/SemanticProbe.lean tools/reflector/Regression.lean | "$PM_REFLECTOR_LEAN" -DautoImplicit=false --stdin
 cargo test -p pm-executor --lib reflector -- --include-ignored
 ```
+
+For the full worker check, use a disposable Linux Docker environment and
+the matching reflector-capable server and participant image. The ordinary
+participant smoke keeps its existing cases unless explicitly requested.
+
+```sh
+python scripts/e2e_participant.py --host "$PM_HOST_BIN" \
+  --verifier-server "$PM_VERIFIER_BIN" --image "$PARTICIPANT_IMAGE" --check-reflector
+```
+
+The extra signed receipt checks cover an unmarked, guard-rejected `Lean`
+import, a marked `Mathlib` child equivalent to its parent, and a valid
+two-child `Mathlib` split. Use the paired worker image even if the default
+release image predates the protocol.
 
 For latency comparisons include source elaboration, the probe and all
 verification checks. Timing only the already compiled MetaM function

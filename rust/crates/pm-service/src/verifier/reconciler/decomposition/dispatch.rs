@@ -227,6 +227,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             allow_sorry: false,
             submitter_member_id: Some(input.commit_req.member_key.clone()),
         };
+        self.api.preflight_lean_payload(&lean_payload)?;
 
         // 6. Reserve DB row before sending outbound request to trusted verifier.
         let mut reserved = self
@@ -302,20 +303,30 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 original: input.commit_req,
                 auto_close: ids,
             };
-            // Inlining adds helpers and bindings. Keep the already reserved
-            // original plan if the optional rewrite exceeds the 2 MiB single-node limit.
-            if let Ok((rewritten, candidate)) = plan.assemble(&ctx) {
-                let request = &mut lean_payload.request;
+            // Only replace the reserved original if the rewritten payload also fits.
+            let inline = plan.assemble(&ctx).and_then(|(_, candidate)| {
+                let mut request = lean_payload.request.clone();
                 request.request_id = format!("pminline-{}", &job_id[3..]);
-                if rewritten.children.is_empty() && rewritten.shared_child_ids.is_empty() {
-                    request.bench_id = crate::verifier::LEAN4_BENCH_ID.into();
-                }
                 request.content_sha256 = candidate.content_sha256;
-                profile = ImportProfile::classify(&candidate.effective_imports);
-                lean_payload.source = candidate.source;
-                lean_payload.signatures = vec![candidate.signature];
-                lean_payload.allowed_imports = candidate.allowed_imports;
-                req_json = json!(request).to_string();
+                let payload = VerifierLeanPayload {
+                    request,
+                    source: candidate.source,
+                    signatures: vec![candidate.signature],
+                    allowed_imports: candidate.allowed_imports,
+                    target_module: None,
+                    allow_sorry: false,
+                    submitter_member_id: lean_payload.submitter_member_id.clone(),
+                };
+                self.api.preflight_lean_payload(&payload)?;
+                Ok((
+                    payload,
+                    ImportProfile::classify(&candidate.effective_imports),
+                ))
+            });
+            if let Ok((payload, inline_profile)) = inline {
+                lean_payload = payload;
+                profile = inline_profile;
+                req_json = json!(lean_payload.request).to_string();
                 reserved.record = self
                     .repo
                     .replace_decomposition_plan(
@@ -344,6 +355,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         &lean_payload.request,
                         false,
                         None,
+                        &pm_domain::VerificationMetrics::default(),
                         now + dispatch_started.elapsed().as_secs_f64(),
                     )
                     .await?;

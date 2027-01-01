@@ -70,7 +70,7 @@ fn strict_import_allowlist_and_unified_proof_body_frame_guards() {
 }
 
 #[test]
-fn rejects_root_leaf_goal_helper_and_oversized_single_node() {
+fn rejects_root_leaf_goal_helper() {
     let ctx = LeafVerificationContext {
         node_id: "root".into(),
         task_id: "t-root".into(),
@@ -124,11 +124,38 @@ fn rejects_root_leaf_goal_helper_and_oversized_single_node() {
             "expected pmResult collision rejection for `{bad_pm_result}`, got: {err}"
         );
     }
+}
 
-    let near_limit_body = format!("by\n  -- {}\n  trivial", "a".repeat(2 * 1024 * 1024 - 1024));
-    let helpers_push_over = format!("-- {}", "b".repeat(2048));
-    let over =
-        assemble_leaf_obligation(&ctx, &near_limit_body, &helpers_push_over, None).unwrap_err();
-    assert!(matches!(over, DomainError::BadRequest(_)));
-    assert!(over.to_string().contains("2 MiB"), "got: {over}");
+#[test]
+fn single_node_assembled_source_reports_utf8_byte_limit() {
+    let ctx = LeafVerificationContext {
+        node_id: "root".into(),
+        statement: "theorem demo_root : True".into(),
+        ..Default::default()
+    };
+    let helpers = "lemma aux : True := trivial";
+    let mut body = "by exact aux -- ∀".to_owned();
+    let base = assemble_leaf_obligation(&ctx, &body, helpers, None).unwrap();
+    let limit = MAX_MERGED_SOURCE_BYTES;
+    body.push_str(&"x".repeat(limit - base.source.len()));
+    let exact = assemble_leaf_obligation(&ctx, &body, helpers, None).unwrap();
+    assert_eq!(exact.source.len(), limit);
+
+    body.push('x');
+    assert!(body.len() + helpers.len() < limit);
+    let err = assemble_leaf_obligation(&ctx, &body, helpers, None).unwrap_err();
+    assert!(matches!(err, DomainError::BadRequest(_)));
+    let message = err.to_string();
+    assert!(
+        message.contains("single-node assembled source limit"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("{} UTF-8 bytes", limit + 1)),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("2 MiB ({limit} bytes)")),
+        "{message}"
+    );
 }

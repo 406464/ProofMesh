@@ -1,6 +1,6 @@
 # Rust 架构标准与最小模块样板
 
-本文以 `dev` 的 `3fa7b82` 为基线，适用于控制面新增和修改的用例。先按现有三层落地，再对照[门禁实现](../rust/tools/pm-tools/src/bin/check-rust-layers/boundaries.rs)和[现存例外](../rust/architecture.toml)检查改动。涉及跨仓职责时参阅[系统架构](SYSTEM_ARCHITECTURE.md)。
+本文适用于控制面新增和修改的用例。先按现有三层落地，再对照[门禁实现](../rust/tools/pm-tools/src/bin/check-rust-layers/boundaries.rs)和[现存例外](../rust/architecture.toml)检查改动。涉及跨仓职责时参阅[系统架构](SYSTEM_ARCHITECTURE.md)。
 
 ## 现行边界
 
@@ -18,6 +18,21 @@
 - 模块按职责拆分，集成测试放各 crate 的 `tests/`。原千行上限、mock 路径及源码关键词扫描门禁已随 `#1386` 撤除；研究课题边界继续由工作区成员名与 `crates/*/Cargo.toml` 生产依赖检查守护。
 - 研究台算法和专属存储留在独立仓库。研究台通过[项目 HTTP 契约](PROJECT_WORKBENCHES.md)读写工作和交付，不直连平台数据库。平台记录作者声明、复核与来源。人工接受不产生验证通过结论。
 - HTTP 与 MCP 表达同一操作时共用服务、领域类型和授权逻辑。新增工具先对照 [MCP 目录](../rust/crates/pm-service/src/mcp/catalog.rs)说明复用限制。新增请求与回执优先采用强类型，兼容旧接口时用契约测试锁定 JSON 字段。
+
+### 从请求定位代码与测试
+
+以提案审核为例，HTTP 与 MCP 各自负责请求格式和入口权限，随后调用同一个 `PlannerWriteService`。修改规则时先分清要改变的是传输格式、业务判断，还是持久化结果。
+
+| 改动位置 | 入口与职责 | 验证位置 |
+| --- | --- | --- |
+| HTTP 路由 | [registration.rs](../rust/crates/pm-router/src/registration.rs) 挂载处理器。[planner.rs](../rust/crates/pm-router/src/routes/planner.rs) 在路由层共享 JSON 对象解析。普通 Planner 写入上限为 16 MiB，[提案审核](../rust/crates/pm-router/src/routes/proposals.rs) 单独传入 1 MiB。两者均先检查来源和身份，审核还要求具名成员。 | [task_http.rs](../rust/crates/pm-router/src/tests/task_http.rs) 覆盖鉴权顺序、字节边界、错误响应及待决审核。 |
+| MCP 入口 | [HTTP 适配](../rust/crates/pm-router/src/routes/mcp.rs) 接收 JSON-RPC。[dispatch.rs](../rust/crates/pm-service/src/mcp/dispatch.rs) 执行分派及人工审批策略，[planner_tools.rs](../rust/crates/pm-service/src/mcp/planner_tools.rs) 转换审核参数。修改工具描述时同步 [tool_schema.rs](../rust/crates/pm-service/src/mcp/tool_schema.rs)。 | 工具描述用 `tool_schema.rs` 内的测试，跨请求重放用 [durable_proposals.rs](../rust/crates/pm-service/tests/pg_replan_lifecycle/durable_proposals.rs)。 |
+| 领域规则 | [pm-domain 的 PlannerActor](../rust/crates/pm-domain/src/planner.rs) 判断审核人是否具名、是否与提案人独立。输入和错误类型保持纯数据，不持有连接。 | 纯校验用 [planner/tests.rs](../rust/crates/pm-domain/src/planner/tests.rs)。 |
+| 服务编排 | [pm-service 的 proposals.rs](../rust/crates/pm-service/src/planner/proposals.rs) 校验提案、处理驳回证据并协调批准流程。依赖仓储接口，生产代码不得绑定具体 PG 仓储、池或配置类型。 | [pg_replan_lifecycle](../rust/crates/pm-service/tests/pg_replan_lifecycle/) 覆盖提案生命周期和并发限制。 |
+| 数据访问 | [pm-data 的 planner.rs](../rust/crates/pm-data/src/repo/planner.rs) 定义仓储边界。[proposal_review.rs](../rust/crates/pm-data/src/repo/planner/proposal_review.rs) 在驳回事务中锁定并复查提案，写入审核结果。 | 涉及 SQL、锁或回滚时在 [pm-data/tests](../rust/crates/pm-data/tests/) 补 PG16 用例。 |
+| Host 装配 | [runtime.rs](../rust/crates/pm-host/src/wiring/runtime.rs) 安装服务。[adapters.rs](../rust/crates/pm-host/src/wiring/adapters.rs) 实现路由的 [PlannerControlService](../rust/crates/pm-router/src/service/control.rs)，把 HTTP 路径中的任务 ID 交给服务核验。 | 装配和真实入口用 [pm-host/src/tests](../rust/crates/pm-host/src/tests/) 或 [pm-host/tests](../rust/crates/pm-host/tests/)。 |
+
+[pm-bench](../rust/crates/pm-bench/) 只从 HTTP 观察行为。工作区另有两个工具包，[pm-schema-bundle](../rust/tools/pm-schema-bundle/) 为 [pm-data/build.rs](../rust/crates/pm-data/build.rs) 加载 SQL，[pm-tools](../rust/tools/pm-tools/) 提供分层检查和离线工具。具体依赖限制以 [boundaries.rs](../rust/tools/pm-tools/src/bin/check-rust-layers/boundaries.rs) 为准，新增工作区成员还要核对 [architecture.rs](../rust/tools/pm-tools/src/bin/check-rust-layers/architecture.rs)。
 
 ### 配置、错误和观测
 

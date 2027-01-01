@@ -229,6 +229,113 @@ async fn replan_execute_rechecks_ownership_target_and_child_context_before_commi
 }
 
 #[tokio::test]
+async fn replan_inline_fault_keeps_worker_evidence_and_a_retry_can_still_succeed() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let api = seed(&pool).await;
+    let (service, _) = host(&pool, &api);
+    let proposer = session("prover", "Contributor");
+    let args = json!({
+        "action": "propose", "node_id": "branch",
+        "child_specs": [{"node_id": "piece", "statement": "True"}],
+        "glue_proof": "by exact piece", "rationale": "split a stalled branch"
+    });
+    for (class, code, detail) in [
+        (
+            "environment",
+            "WORKER_ENV_FAULT",
+            "workspace lock unavailable",
+        ),
+        (
+            "timeout",
+            "TRANSPORT_TIMEOUT",
+            "probe exceeded its time budget",
+        ),
+    ] {
+        api.set_status(TrustedJobStatus::Completed {
+            outcome: "infra_fault".into(),
+            trusted: false,
+            verified: false,
+            failure_class: Some(class.into()),
+            receipt_json: json!({"attempt":2,"detail": detail,"queue_wait_ms": 73,
+                "compile_ms": 150, "peak_rss_mb": 7800, "memory_limit_mb": 8192,
+                "private":"sensitive"}),
+        });
+        let reply = call_tool(&service, &proposer, "replan_node", args.clone(), 100.).await;
+        assert_eq!(reply["result"]["isError"], true);
+        let inline = decode_tool_json(&reply);
+        assert_eq!(inline["error_code"], code);
+        assert_eq!(inline["reason"], detail);
+        assert_eq!(inline["stage"], "worker");
+        assert_eq!(inline["attempt"], 2);
+        assert_eq!(inline["queue_wait_ms"], 73);
+        assert_eq!(inline["compile_ms"], 150);
+        if class == "timeout" {
+            assert_eq!(inline["memory_signal"], "OOM_NEAR_LIMIT");
+        } else {
+            assert!(inline["memory_signal"].is_null());
+        }
+        assert!(inline["request_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("pmreplan-"));
+        assert!(inline["job_id"].as_str().unwrap().starts_with("vj_"));
+        assert!(!reply.to_string().contains("sensitive"));
+        let poll = decode_tool_json(
+            &call_tool(
+                &service,
+                &proposer,
+                "get_verification_job",
+                json!({"job_id":inline["job_id"]}),
+                101.,
+            )
+            .await,
+        );
+        assert_eq!(poll["phase"], "failed");
+        for key in [
+            "error_code",
+            "stage",
+            "reason",
+            "request_id",
+            "retryable",
+            "queue_wait_ms",
+            "compile_ms",
+            "memory_signal",
+        ] {
+            assert_eq!(poll["result"][key], inline[key], "{key}");
+        }
+        for key in ["ok", "trusted", "verified", "compiler_checked"] {
+            assert_eq!(inline[key], false);
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM replan_proposals")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+    api.set_status(TrustedJobStatus::Completed {
+        outcome: "passed".into(),
+        trusted: true,
+        verified: true,
+        failure_class: None,
+        receipt_json: json!({}),
+    });
+    for now in [102., 103.] {
+        let reply = call_tool(&service, &proposer, "replan_node", args.clone(), now).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM replan_proposals")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(api.enqueue_count(), 3);
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
 async fn replan_faults_reach_job_readers_without_creating_proposals() {
     let Some((pool, cleanup)) = fixture().await else {
         return;
