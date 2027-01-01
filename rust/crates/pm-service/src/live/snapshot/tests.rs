@@ -347,3 +347,30 @@ fn public_live_hides_queue_metrics_by_member_and_worker_while_private_keeps_them
     assert_eq!(priv_qm["by_worker"]["secret-worker-xyz"]["DONE"], 7);
     assert_eq!(priv_qm["by_member"]["secret-member-abc"]["DONE"], 7);
 }
+
+#[test]
+fn task_summaries_stay_in_the_validator_without_copying_the_whole_snapshot() {
+    use sha2::{Digest, Sha256};
+
+    let mut original = json!({
+        "runtime": {"server_time": 32, "version": "test"},
+        "tasks_summary": [{"task_id":"t1","status":"ACTIVE"}, {"task_id":"定理","status":"MERGED"}],
+        "online": {"verifiers":{"queued":{"count":1,"max_wait_ms":17}}},
+        "leaderboards":{"members":[]},
+        "alerts": [{"message":"\"test\"\n"}]
+    });
+    let mut stable = original.clone();
+    stable["runtime"] = json!({"version":"test"});
+    stable["online"]["verifiers"]["queued"] = json!({"count":1});
+    for public in [true, false] {
+        let mut encoded = String::new();
+        python_json(&json!([public, stable]), &mut encoded);
+        assert_eq!(
+            snapshot_etag(&original, public),
+            format!("W/\"{}\"", hex::encode(Sha256::digest(encoded.as_bytes())))
+        );
+    }
+    let etag = snapshot_etag(&original, true);
+    original["tasks_summary"][1]["status"] = json!("MERGE_FAILED");
+    assert_ne!(snapshot_etag(&original, true), etag);
+}

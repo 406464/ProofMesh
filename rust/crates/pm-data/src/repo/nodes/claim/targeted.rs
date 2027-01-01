@@ -332,6 +332,7 @@ pub(in crate::repo::nodes) async fn start_lease(
         .bind(&req.harness)
         .bind(&req.harness_version)
         .bind(target.checked_at)
+        .bind(&req.claim_token_id)
         .execute(&mut *tx)
         .await?;
 

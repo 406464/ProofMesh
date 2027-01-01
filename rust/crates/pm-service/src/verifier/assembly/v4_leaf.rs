@@ -1,4 +1,7 @@
-use super::{assemble_leaf_obligation, normalize_statement, spec_string_array, AssembledLeanLeaf};
+use super::{
+    assemble_leaf_obligation, authoritative_v4_statement, check_v4_statement, spec_string_array,
+    AssembledLeanLeaf,
+};
 use crate::mcp::skeleton::validate_module_names;
 use pm_domain::{DomainError, LeafVerificationContext};
 use serde_json::Value;
@@ -29,13 +32,7 @@ pub(in crate::verifier) fn assemble_frozen_leaf(
     work_spec: &Value,
     content: &str,
 ) -> Result<Option<AssembledLeanLeaf>, DomainError> {
-    let Some(authoritative_raw) = work_spec
-        .get("frozen_statement")
-        .or_else(|| work_spec.get("statement"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(authoritative_raw) = authoritative_v4_statement(work_spec) else {
         return Ok(None);
     };
     let Value::Object(map) = serde_json::from_str::<Value>(content).map_err(|_| {
@@ -45,23 +42,7 @@ pub(in crate::verifier) fn assemble_frozen_leaf(
         return Ok(None);
     };
 
-    let authoritative_stmt = normalize_statement(authoritative_raw, "work spec statement")?;
-
-    // If the delivery echoes `frozen_statement`, require exact match against
-    // the authoritative work spec (reject forged statements fail-closed).
-    if let Some(claimed_raw) = map
-        .get("frozen_statement")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let claimed = normalize_statement(claimed_raw, "delivery frozen_statement")?;
-        if claimed != authoritative_stmt {
-            return Err(DomainError::BadRequest(
-                "delivery frozen_statement does not match work spec".into(),
-            ));
-        }
-    }
+    let authoritative_stmt = check_v4_statement(authoritative_raw, &map)?;
 
     let Some(proof_body) = map
         .get("proof_body")

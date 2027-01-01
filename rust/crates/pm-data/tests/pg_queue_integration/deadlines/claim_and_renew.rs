@@ -62,6 +62,7 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
             &ClaimNodeRequest {
                 node_id: "n-direct".into(),
                 agent_id: "Ada:1".into(),
+                claim_token_id: None,
                 member_key: "Ada".into(),
                 model_id: "test-model".into(),
                 model_family: "test".into(),
@@ -163,6 +164,7 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
             difficulty: None,
             max_failures: None,
             max_lease_epoch: None,
+            claim_token_id: None,
             task_ids: Some(vec!["t-lease".into()]),
             exclude_task_ids: Vec::new(),
             required_tags: Vec::new(),
@@ -243,6 +245,7 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
             difficulty: None,
             max_failures: None,
             max_lease_epoch: None,
+            claim_token_id: None,
             task_ids: None,
             exclude_task_ids: vec!["t-filter".into()],
             required_tags: vec!["alpha".into()],
@@ -284,6 +287,7 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
             &ClaimNodeRequest {
                 node_id: "n-presets".into(),
                 agent_id: "Ada:3".into(),
+                claim_token_id: None,
                 member_key: "Ada".into(),
                 model_id: "test-model".into(),
                 model_family: "test".into(),

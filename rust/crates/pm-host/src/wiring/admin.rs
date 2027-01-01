@@ -230,7 +230,72 @@ where
     if !auth.is_host_admin() {
         return Err(DomainError::Forbidden("admin role required".into()));
     }
-    let planner_perm = deps.operator_settings.planner_permission().await?;
+    let tiers = registry.live.tier_snapshot();
+    let tier_reload = tier_metadata(&tiers);
+    let model_count = tiers.models().len();
+    let live_key = AdminLiveKey {
+        tier_digest: tiers.digest.clone(),
+        online_window_bits: online_window_seconds.to_bits(),
+        host_started_bits: host_started_at.map(f64::to_bits),
+    };
+    let live_registry = Arc::clone(registry);
+    let canonical_admin = AuthContext {
+        member_id: None,
+        roles: BTreeSet::from(["admin".to_string()]),
+        primary_role: Some("admin".to_string()),
+        ..Default::default()
+    };
+
+    // Coalesce and short-cache `AdminOverview.live` across concurrent admin polls
+    // while fetching `config`, `broadcasts`, `github`, and `maintenance`
+    // concurrently on every request.
+    let planner_fut = deps.operator_settings.planner_permission();
+    let live_fut = async {
+        let live_started = std::time::Instant::now();
+        let (live, live_hit) = deps
+            .admin_live_cache
+            .get_or_load(live_key, async move {
+                live_registry
+                    .live
+                    .admin_live_summary(
+                        &canonical_admin,
+                        now,
+                        host_started_at,
+                        online_window_seconds,
+                    )
+                    .await
+            })
+            .await?;
+        let live_ttl_secs = deps.admin_live_cache.ttl.as_secs_f64();
+        let live_mode = if live_ttl_secs > 0.0 {
+            "admin_live_cache"
+        } else {
+            "admin_live_singleflight"
+        };
+        emit_live_cache_checkpoint(live_started, live_hit, live_ttl_secs, live_mode);
+        Ok::<_, DomainError>(live)
+    };
+    let broadcasts_fut = registry.live.broadcasts_overview(now);
+    let maintenance_fut = registry.live.maintenance_state();
+    let load_github = deps.summary.github_login && deps.summary.github_app_configured;
+    let github_fut = async {
+        if !load_github {
+            return Ok::<_, DomainError>(Value::Null);
+        }
+        match deps.github.manage_github(json!({}), now).await {
+            Ok(report) => Ok(report),
+            Err(DomainError::NotFound(_)) => Ok(Value::Null),
+            Err(err) => Err(err),
+        }
+    };
+    let (planner_perm, live, broadcasts, maintenance, github) = tokio::try_join!(
+        planner_fut,
+        live_fut,
+        broadcasts_fut,
+        maintenance_fut,
+        github_fut,
+    )?;
+
     let controls = json!([{
         "key": "planner_can_create_tasks",
         "label": "Planner 建题权限",
@@ -246,7 +311,6 @@ where
         "choices": Value::Null,
         "disabled_choices": [],
     }]);
-    let tiers = registry.live.tier_snapshot();
     let config = json!({
         "metacognition": deps.summary.metacognition,
         "reload_supported": false,
@@ -255,60 +319,8 @@ where
         "tier_reload_status": if deps.summary.tier_override_file_configured { "ready" } else { "unconfigured" },
         "persistent": true,
         "controls": controls,
-        "deployment": deps.summary.deployment_rows(tiers.models().len()),
+        "deployment": deps.summary.deployment_rows(model_count),
     });
-
-    let tier_reload = tier_metadata(&tiers);
-
-    // Coalesce and short-cache `AdminOverview.live` across concurrent admin polls
-    // while keeping `config`, `tier_reload`, `broadcasts`, `github`, and
-    // `maintenance` strictly fresh on every request.
-    let live_started = std::time::Instant::now();
-    let live_key = AdminLiveKey {
-        tier_digest: tiers.digest.clone(),
-        online_window_bits: online_window_seconds.to_bits(),
-        host_started_bits: host_started_at.map(f64::to_bits),
-    };
-    let live_registry = Arc::clone(registry);
-    let canonical_admin = AuthContext {
-        member_id: None,
-        roles: BTreeSet::from(["admin".to_string()]),
-        primary_role: Some("admin".to_string()),
-        ..Default::default()
-    };
-    let (live, live_hit) = deps
-        .admin_live_cache
-        .get_or_load(live_key, async move {
-            live_registry
-                .live
-                .admin_live_summary(
-                    &canonical_admin,
-                    now,
-                    host_started_at,
-                    online_window_seconds,
-                )
-                .await
-        })
-        .await?;
-    let live_ttl_secs = deps.admin_live_cache.ttl.as_secs_f64();
-    let live_mode = if live_ttl_secs > 0.0 {
-        "admin_live_cache"
-    } else {
-        "admin_live_singleflight"
-    };
-    emit_live_cache_checkpoint(live_started, live_hit, live_ttl_secs, live_mode);
-    let broadcasts = registry.live.broadcasts_overview(now).await?;
-    let maintenance = registry.live.maintenance_state().await?;
-
-    let github = if deps.summary.github_login && deps.summary.github_app_configured {
-        match deps.github.manage_github(json!({}), now).await {
-            Ok(report) => report,
-            Err(DomainError::NotFound(_)) => Value::Null,
-            Err(err) => return Err(err),
-        }
-    } else {
-        Value::Null
-    };
 
     let mut payload = json!({
         "config": config,

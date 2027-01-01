@@ -1,5 +1,5 @@
 use super::dispatch::{CACHE_FAMILIES, CLAIM_NODES, DISPATCH_NODES, DISPATCH_TASKS};
-use super::live::{member_presence, snapshot};
+use super::live::{member_presence, snapshot, LiveTasks};
 use super::notices::{BROADCAST_OVERVIEW_LEASES, BROADCAST_OVERVIEW_NOTICES};
 use super::*;
 use sqlx::Row;
@@ -44,7 +44,15 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = snapshot(&mut tx, now, online_window_seconds, None, false).await?;
+        let value = snapshot(
+            &mut tx,
+            now,
+            online_window_seconds,
+            None,
+            false,
+            LiveTasks::Rows,
+        )
+        .await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -153,15 +161,6 @@ impl ClusterRepository for PgRepositories {
         } else {
             CLAIM_NODES
         };
-        // begin_read_only uses REPEATABLE READ: both statements see the
-        // same node versions. Filtered claims also recheck on the primary.
-        let mut reports = super::dispatch::histories(
-            sqlx::query(CACHE_FAMILIES)
-                .bind(task_ids)
-                .bind(now)
-                .fetch_all(&mut *tx)
-                .await?,
-        )?;
         for row in sqlx::query(nodes)
             .bind(now)
             .bind(task_ids)
@@ -169,51 +168,106 @@ impl ClusterRepository for PgRepositories {
             .await?
         {
             let task_id: String = row.try_get("task_id")?;
-            let mut node = rows::dispatch_node(&row, include_preview)?;
-            if let Some(history) = reports.remove(&node.node_id) {
-                node.local_stuck_streak = history.streak();
-                if !history.families.is_empty() {
-                    batch
-                        .cache_families
-                        .entry(task_id.clone())
-                        .or_default()
-                        .extend(
-                            history
-                                .families
-                                .into_iter()
-                                .map(|family| (node.node_id.clone(), family)),
-                        );
+            batch
+                .nodes
+                .entry(task_id)
+                .or_default()
+                .push(rows::dispatch_node(&row, include_preview)?);
+        }
+        let open_task_ids: Vec<&str> = batch
+            .nodes
+            .iter()
+            .filter(|(_, rows)| rows.iter().any(|n| n.status == "OPEN"))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if !open_task_ids.is_empty() {
+            // The transaction is REPEATABLE READ. Load one batch of reports
+            // for tasks with effective OPEN nodes, including expired leases.
+            let mut reports = super::dispatch::histories(
+                sqlx::query(CACHE_FAMILIES)
+                    .bind(&open_task_ids)
+                    .bind(now)
+                    .fetch_all(&mut *tx)
+                    .await?,
+            )?;
+            for (task_id, nodes) in &mut batch.nodes {
+                for node in nodes.iter_mut().filter(|n| n.status == "OPEN") {
+                    let Some(history) = reports.remove(&node.node_id) else {
+                        continue;
+                    };
+                    node.local_stuck_streak = history.streak();
+                    if !history.families.is_empty() {
+                        batch
+                            .cache_families
+                            .entry(task_id.clone())
+                            .or_default()
+                            .extend(
+                                history
+                                    .families
+                                    .into_iter()
+                                    .map(|family| (node.node_id.clone(), family)),
+                            );
+                    }
                 }
             }
-            batch.nodes.entry(task_id).or_default().push(node);
         }
         if include_preview {
-            for row in sqlx::query(tasks::FAILURE_HISTORY)
-                .bind(task_ids)
-                .bind(now)
-                .fetch_all(&mut *tx)
-                .await?
-            {
-                let task_id: String = row.try_get("task_id")?;
-                batch
-                    .failures
-                    .entry(task_id)
-                    .or_default()
-                    .push(TaskFailureClassRecord::decode(&row)?);
+            let failure_task_ids: Vec<&str> = batch
+                .nodes
+                .iter()
+                .filter(|(_, rows)| {
+                    rows.iter()
+                        .any(|n| matches!(n.status.as_str(), "OPEN" | "EXPIRED"))
+                })
+                .map(|(id, _)| id.as_str())
+                .collect();
+            if !failure_task_ids.is_empty() {
+                for row in sqlx::query(tasks::FAILURE_HISTORY)
+                    .bind(&failure_task_ids)
+                    .bind(now)
+                    .fetch_all(&mut *tx)
+                    .await?
+                {
+                    let task_id: String = row.try_get("task_id")?;
+                    batch
+                        .failures
+                        .entry(task_id)
+                        .or_default()
+                        .push(TaskFailureClassRecord::decode(&row)?);
+                }
             }
         }
         if include_holes {
-            for row in sqlx::query(SKELETON_HOLES)
-                .bind(task_ids)
-                .fetch_all(&mut *tx)
-                .await?
-            {
-                let task_id: String = row.try_get("task_id")?;
-                batch
-                    .holes
-                    .entry(task_id)
-                    .or_default()
-                    .push(SkeletonHoleReceipt::decode(&row)?);
+            // Only tasks with an unpaused OPEN version-1 node that have ever been
+            // decomposed can contain an eligible higher-tier skeleton hole.
+            let hole_task_ids: Vec<&str> = batch
+                .nodes
+                .iter()
+                .filter(|(_, rows)| {
+                    let has_open_v1 = rows
+                        .iter()
+                        .any(|n| n.status == "OPEN" && !n.dispatch_paused && n.version == 1);
+                    let ever_split = rows.len() > 1
+                        || rows
+                            .iter()
+                            .any(|n| n.version > 1 || n.parent_node_id.is_some());
+                    has_open_v1 && ever_split
+                })
+                .map(|(id, _)| id.as_str())
+                .collect();
+            if !hole_task_ids.is_empty() {
+                for row in sqlx::query(SKELETON_HOLES)
+                    .bind(&hole_task_ids)
+                    .fetch_all(&mut *tx)
+                    .await?
+                {
+                    let task_id: String = row.try_get("task_id")?;
+                    batch
+                        .holes
+                        .entry(task_id)
+                        .or_default()
+                        .push(SkeletonHoleReceipt::decode(&row)?);
+                }
             }
         }
         tx.commit().await?;

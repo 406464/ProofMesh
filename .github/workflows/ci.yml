@@ -51,6 +51,10 @@ jobs:
         with:
           toolchain: stable
       - run: cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --lib deleted_helpers
+      - name: Exercise offline cache export using the built CLI
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p pm-tools --bin pm-lake-merge
+          python -m pytest -q tests/test_olean_export.py tests/test_olean_module_mode.py
       - name: Verify deployment templates and Caddy routes
         run: |
           set -euo pipefail

@@ -58,6 +58,66 @@ fn scores_reuse_exact_compact_inputs_and_reject_same_version_edits() {
     assert!(!Arc::ptr_eq(&corrected, &read(&input)));
 }
 
+#[test]
+fn score_cache_covers_corpora_above_32k_nodes_and_projects_all_board_views() {
+    let cache = ScoreCache::default();
+    let tiers = ModelTierResolver::default().snapshot();
+    let stmt = "theorem demo_lemma : True := by trivial -- ".to_owned() + &"x".repeat(220);
+    let nodes: Vec<ContributionNode> = (0..40_000)
+        .map(|i| ContributionNode {
+            node_id: format!("n-{i}"),
+            contributor: Some(["Ada", "Bob"][i % 2].into()),
+            model_id: "gpt-6.3-astra".into(),
+            harness: Some("codex".into()),
+            status: "VERIFIED".into(),
+            difficulty: "normal".into(),
+            statement: stmt.clone(),
+            proof_lines: Some(3),
+            ..Default::default()
+        })
+        .collect();
+    assert!(nodes.len() > 32_768);
+    assert!(nodes.iter().map(|n| n.statement.len()).sum::<usize>() > 8 * 1024 * 1024);
+    let input = ContributionInputs {
+        nodes,
+        session_rollup: Some(Arc::new(SessionRollup::default())),
+        ..Default::default()
+    };
+    let online = BTreeSet::from(["Ada".to_owned()]);
+    let omit_actual = cache
+        .report(input.clone(), &online, Arc::clone(&tiers), Boards::Omit)
+        .unwrap();
+    let omit_expected = aggregate(&input, &online, &tiers.config, Boards::Omit).unwrap();
+    assert_eq!(omit_actual.outcomes, omit_expected.outcomes);
+    let partial_ptr = cache.0.lock().unwrap().clone().unwrap();
+    assert!(partial_ptr.full_boards.is_none());
+    assert_ne!(partial_ptr.nodes_digest, [0; 32]);
+
+    let public_actual = cache
+        .report(input.clone(), &online, Arc::clone(&tiers), Boards::Public)
+        .unwrap();
+    let public_expected = aggregate(&input, &online, &tiers.config, Boards::Public).unwrap();
+    assert_eq!(public_actual.leaderboards, public_expected.leaderboards);
+    let after_public_ptr = cache.0.lock().unwrap().clone().unwrap();
+    assert!(Arc::ptr_eq(&partial_ptr, &after_public_ptr));
+
+    for view in [Boards::Full, Boards::Public, Boards::Omit] {
+        let expected = aggregate(&input, &online, &tiers.config, view).unwrap();
+        let actual = cache
+            .report(input.clone(), &online, Arc::clone(&tiers), view)
+            .unwrap();
+        assert_eq!(actual.tokens, expected.tokens);
+        assert_eq!(actual.outcomes, expected.outcomes);
+        assert_eq!(actual.leaderboards, expected.leaderboards);
+    }
+    let cached_ptr = cache.0.lock().unwrap().clone().unwrap();
+    assert!(cached_ptr.full_boards.is_some());
+    assert!(!Arc::ptr_eq(&partial_ptr, &cached_ptr));
+    let _ = cache.boards(input.clone(), Arc::clone(&tiers)).unwrap();
+    let after_ptr = cache.0.lock().unwrap().clone().unwrap();
+    assert!(Arc::ptr_eq(&cached_ptr, &after_ptr));
+}
+
 struct SecretLeaderboardRepo {
     secret: String,
 }

@@ -176,19 +176,26 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             }
         };
 
-        let (assembled, hint) = assemble_with_hint(&ctx, &input, auto_narrow_init)?;
-        let import_hint = hint.map(|h| json!(h));
-        let job_id = random_job_id()?;
-        let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
-        let mut stored_payload: Value =
-            serde_json::from_str(&input.payload_json).unwrap_or_else(|_| json!({}));
-        if let Some(obj) = stored_payload.as_object_mut() {
-            obj.entry("imports")
-                .or_insert_with(|| json!(effective_imports));
-            if let Some(hint) = &import_hint {
-                obj.insert("import_hint".into(), hint.clone());
+        let is_refutation = input.operation == "verify_refutation";
+        let (assembled, stored_payload, import_hint) = if is_refutation {
+            // Refutations must reproduce the Host's exact import policy.
+            let (assembled, payload) = Self::prepare_refutation(&ctx, &input, auto_narrow_init)?;
+            (assembled, payload, None)
+        } else {
+            let (assembled, hint) = assemble_with_hint(&ctx, &input, auto_narrow_init)?;
+            let import_hint = hint.map(|h| json!(h));
+            let mut payload: Value =
+                serde_json::from_str(&input.payload_json).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.entry("imports")
+                    .or_insert_with(|| json!(assembled.effective_imports));
+                if let Some(hint) = &import_hint {
+                    obj.insert("import_hint".into(), hint.clone());
+                }
             }
-        }
+            (assembled, payload, import_hint)
+        };
+        let job_id = random_job_id()?;
 
         let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
             return Err(DomainError::ServiceUnavailable(format!(
@@ -196,7 +203,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 input.operation
             )));
         };
-        if !is_lean_l1_capability(trusted_cap) {
+        if !is_lean_l1_capability(trusted_cap) || (is_refutation && trusted_cap != "lean4:l1") {
             return Err(DomainError::ServiceUnavailable(format!(
                 "configured external verifier capability {trusted_cap:?} does not accept Lean L1 proofs"
             )));
@@ -235,8 +242,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             allow_sorry: is_draft,
             submitter_member_id: Some(input.member_id.clone()),
         };
+        self.api.preflight_lean_payload(&lean_payload)?;
 
-        // Reserve the job and draft budget, without renewing the lease, before
+        // Reserve the job and non-final check budget, without renewing the lease, before
         // sending any request to external verifier services.
         let reserved = self
             .repo

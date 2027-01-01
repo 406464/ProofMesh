@@ -69,6 +69,26 @@ rust/target/debug/verifier-shadow receipt scope.json "$DELIVERY_ID"
 4. 对拍一致后，从单个项目的一个档位开始。配置示例见 [Host 环境样例](../deploy/pm-host.env.example)，完整变量定义与约束见 [Host 配置参考](HOST_CONFIG_REFERENCE.md#33-外部-verifier-与多档派发)。Host 需要 PG16、`projects` 路由和后台任务。每个档位以 `PM_VERIFY_<档位>_` 为前缀独立配置，URL 使用 HTTPS 或回环 HTTP，密钥、队列地址及 Worker ID 不得跨档复用，Host 不持有 Worker 令牌。
 5. 设置 `PM_VERIFY_DELIVERY_LANES=AXIOMS` 并滚动重启 Host。开关会覆盖该项目内所有匹配的待派发交付，启用前先核查积压。核对派发记录、`/api/verifiers` 的在线 Worker 和对应的签名状态，再按需扩为 `AXIOMS,L2,BUILD_L1,BUILD_L2,CERTIFICATE`。保留既有全局 L1 时无需在列表中写 L1。项目限定的 L1 与全局 L1 互斥。
 
+## MCP 编译诊断
+
+查询新生成的草稿、证明或拆分胶水失败回执时，先读 `result.lean_error_digest`（合并空白后最多 300 个字符），再看 `result.diagnostic`（最多 4,096 个字符）。Host 先按 Lean 诊断头提取含续行的错误块，再截取内容。重规划胶水编译失败也使用同一规则。
+
+- `errors` 只收录能识别出错误级别的块，按原顺序共享 4,096 字符预算。`warning_count` 统计 Host 收到的警告块，Worker 截断前的原始总数可能更高。
+- 只有警告或无法识别级别时，`errors` 可能为空，仍可查看 `diagnostic`。用 `ok`、`execution_class` 和 `retryable` 判断是否成功及能否重试。
+- 历史回执保留原字段。若旧 Worker 在生成回执前已经截掉错误，Host 无法恢复缺失内容。
+
+### 重规划失败时如何查单
+
+提交重规划后，如本次调用已收到 Worker 基础设施故障或队列耗尽结果，MCP 仍返回
+`isError=true`，文本内容为带 `job_id`、`request_id`、`stage` 和 `error_code` 的 JSON。
+异步作业可按 `job_id` 调用 `get_verification_job`，在 `result` 中读取同一组信息。
+只有匹配已知诊断的完整消息才会附带 `reason`。优先参考 `next_action`，重复失败时可将
+`request_id`、`attempt`（若有）和提交时间交给维护者查询。没有可信编译结论时不会写入提案。
+
+Lean 入队收到 HTTP 400 或 422 时，Host 仅展示白名单内的原因码，例如 `invalid_signatures`。
+413 对应 `payload_too_large`。远端仅返回 `invalid_request` 时无法反推出具体超限字段。
+重规划明确拒单仍返回参数错误，可按其中的 `job_id` 查询派单阶段的记录。
+
 ## 故障与回滚
 
 - 停机时保留待处理交付，其他队列独立对账。可继续提交和人工复核。超时或入队响应丢失时，先按原请求查状态，按原 ID 重试。过期租约的完成请求应被拒绝，`infra_fault` 由独立队列按尝试上限重排。

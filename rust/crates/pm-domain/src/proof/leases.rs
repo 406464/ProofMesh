@@ -31,6 +31,8 @@ pub struct ClaimNodeRequest {
     pub node_id: String,
     pub agent_id: String,
     pub member_key: String,
+    #[serde(skip)]
+    pub claim_token_id: Option<String>,
     pub model_id: String,
     pub model_family: String,
     pub harness: String,
@@ -91,6 +93,8 @@ pub struct ClaimNextNodeRequest {
     pub candidates: Vec<ClaimCandidate>,
     pub agent_id: String,
     pub member_key: String,
+    #[serde(skip)]
+    pub claim_token_id: Option<String>,
     pub model_id: String,
     pub model_family: String,
     pub harness: String,

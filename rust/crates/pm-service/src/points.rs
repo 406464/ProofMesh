@@ -338,11 +338,14 @@ impl PointsRuntime {
     }
 }
 
+const INCENTIVE_POLICY_CACHE_TTL: Duration = Duration::from_secs(15);
+
 pub struct PointsServiceClient {
     http: reqwest::Client,
     base_url: reqwest::Url,
     token: String,
     retry_after: Mutex<Option<Instant>>,
+    policy_cache: Mutex<Option<(Instant, Value)>>,
 }
 
 impl PointsServiceClient {
@@ -371,6 +374,7 @@ impl PointsServiceClient {
             base_url,
             token,
             retry_after: Mutex::new(None),
+            policy_cache: Mutex::new(None),
         })
     }
 
@@ -441,6 +445,16 @@ impl PointsServiceClient {
     }
 
     pub async fn incentive_policy(&self) -> Option<Value> {
+        if !self.available() {
+            return None;
+        }
+        if let Ok(guard) = self.policy_cache.lock() {
+            if let Some((cached_at, ref policy)) = *guard {
+                if cached_at.elapsed() < INCENTIVE_POLICY_CACHE_TTL {
+                    return Some(policy.clone());
+                }
+            }
+        }
         let policy = self
             .send(
                 self.http
@@ -458,11 +472,15 @@ impl PointsServiceClient {
                 }))
             })
             .collect::<Vec<_>>();
-        Some(serde_json::json!({
+        let sanitized = serde_json::json!({
             "headline": policy["headline"].as_str()?,
             "lock_window_hours": policy["lock_window_hours"].as_u64()?,
             "highlights": highlights,
-        }))
+        });
+        if let Ok(mut guard) = self.policy_cache.lock() {
+            *guard = Some((Instant::now(), sanitized.clone()));
+        }
+        Some(sanitized)
     }
 
     pub async fn quota(&self, member: &str) -> Option<Value> {
@@ -475,41 +493,182 @@ impl PointsServiceClient {
     }
 }
 
-/// Enrich scored rows with host-side participation and activity metadata.
+/// Enrich Season (`proofmesh-points`) rows with live `online` presence and
+/// cluster-level totals while advertising on-demand `scope=historical`
+/// availability (`historical_available` + `historical_members_total`) without
+/// bloating regular S1 polls or overwriting S1 activity fields with all-time
+/// totals.
 pub fn combine_leaderboards(mut points: Value, native: &Value) -> Value {
-    for key in ["tasks_total", "tasks_merged", "models", "harnesses"] {
+    for key in [
+        "tasks_total",
+        "tasks_merged",
+        "models",
+        "harnesses",
+        "totals",
+    ] {
         if let Some(value) = native.get(key) {
             points[key] = value.clone();
         }
     }
+    let historical_count = native["members"].as_array().map_or(0, Vec::len);
     if let (Some(members), Some(native_members)) = (
         points["members"].as_array_mut(),
         native["members"].as_array(),
     ) {
         for member in members {
             let matching = native_members.iter().find(|row| {
-                member["member"]
-                    .as_str()
-                    .is_some_and(|name| row["member"] == name)
+                let left = member["member"].as_str().map(str::trim);
+                let right = row["member"].as_str().map(str::trim);
+                matches!((left, right), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
             });
             if let (Some(scored), Some(metadata)) =
                 (member.as_object_mut(), matching.and_then(Value::as_object))
             {
-                for (key, value) in metadata {
-                    if !key.contains("score") && key != "share_pct" {
-                        scored.entry(key.clone()).or_insert_with(|| value.clone());
-                    }
+                if let Some(online) = metadata.get("online") {
+                    scored.insert("online".to_string(), online.clone());
                 }
             }
         }
     }
+    points["historical_available"] = serde_json::json!(true);
+    points["historical_members_total"] = serde_json::json!(historical_count);
     points
+}
+
+/// Build a compact single-member historical rank & score summary from `native`
+/// for `GET /api/leaderboard?scope=historical&member=<login>` so personal
+/// account pages never need to download the full all-time member list.
+pub fn extract_historical_member(native: &Value, target_member: &str) -> Value {
+    let needle = target_member.trim();
+    let members = native["members"].as_array();
+    let total = members.map_or(0, Vec::len);
+    let summary = members.and_then(|rows| {
+        rows.iter().enumerate().find_map(|(idx, row)| {
+            let name = row["member"].as_str()?.trim();
+            if !name.eq_ignore_ascii_case(needle) {
+                return None;
+            }
+            Some(serde_json::json!({
+                "rank": idx + 1,
+                "member": row["member"],
+                "total_score": row["total_score"],
+                "share_pct": row["share_pct"],
+                "verified_leaves": row["verified_leaves"],
+                "accepted_decompositions": row["accepted_decompositions"],
+                "assisted_handoffs": row["assisted_handoffs"],
+            }))
+        })
+    });
+    serde_json::json!({
+        "scoring_source": "legacy",
+        "tasks_total": native.get("tasks_total").cloned().unwrap_or_else(|| serde_json::json!(0)),
+        "tasks_merged": native.get("tasks_merged").cloned().unwrap_or_else(|| serde_json::json!(0)),
+        "historical_members_total": total,
+        "member_summary": summary,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn combine_leaderboards_keeps_payload_compact_and_preserves_season_activity_boundary() {
+        let points = serde_json::json!({
+            "tasks_total": 0,
+            "tasks_merged": 0,
+            "members": [{
+                "member": "Ada",
+                "total_score": 15.36,
+                "impact_score": 15.36,
+                "effort_score": 0.0,
+                "solve_score": 15.36,
+                "compute_score": 0.0,
+                "verified_leaves": 2,
+                "accepted_decompositions": 1,
+                "share_pct": 100.0,
+                "online": false,
+                "models": [],
+                "harnesses": [],
+                "verified_lines": 0,
+                "verify_calls": 0,
+                "compile_seconds": 0.0,
+                "self_reported_input_tokens": 0,
+                "self_reported_output_tokens": 0,
+                "assisted_handoffs": 0,
+                "useful_replan_triggers": 0,
+                "sessions": 0,
+                "active_minutes": 0.0,
+                "active_seconds": 0.0,
+                "research_events": 0,
+                "research_self_reported_tokens": 0,
+                "self_reported_tokens": 0
+            }],
+            "models": [],
+            "harnesses": [],
+            "scoring_formula": "Dynamic Pool & Incentive Engine",
+            "leaderboard_markdown": "### ProofMesh leaderboard\n\n    Ada | 15.36 pts",
+            "scoring_source": "proofmesh-points",
+            "reward_highlights": []
+        });
+        let native = serde_json::json!({
+            "tasks_total": 120,
+            "tasks_merged": 45,
+            "members": [
+                {
+                    "member": "Grace",
+                    "total_score": 420.0,
+                    "share_pct": 80.0,
+                    "verified_leaves": 60,
+                    "accepted_decompositions": 12,
+                    "assisted_handoffs": 8,
+                    "online": true,
+                    "active_minutes": 512.5,
+                    "self_reported_tokens": 60000
+                },
+                {
+                    "member": "ada",
+                    "total_score": 105.0,
+                    "share_pct": 20.0,
+                    "verified_leaves": 18,
+                    "accepted_decompositions": 4,
+                    "assisted_handoffs": 5,
+                    "online": true,
+                    "active_minutes": 145.25,
+                    "self_reported_tokens": 15000
+                }
+            ],
+            "models": [{"model_id": "gpt-6.3-astra", "verified_leaves": 60}],
+            "harnesses": [{"harness": "codex", "verified_leaves": 60}],
+            "scoring_formula": "legacy formula",
+            "leaderboard_markdown": "### ProofMesh leaderboard\n\n    Grace | 420.00 pts"
+        });
+
+        let combined = combine_leaderboards(points, &native);
+        assert_eq!(combined["tasks_total"], 120);
+        assert_eq!(combined["tasks_merged"], 45);
+        assert_eq!(combined["historical_available"], true);
+        assert_eq!(combined["historical_members_total"], 2);
+        assert!(combined.get("historical_leaderboard").is_none());
+
+        let ada = &combined["members"][0];
+        assert_eq!(ada["total_score"], 15.36);
+        assert_eq!(ada["online"], true);
+        // All-time activity totals must NOT overwrite S1 season zeroes:
+        assert_eq!(ada["active_minutes"], 0.0);
+        assert_eq!(ada["assisted_handoffs"], 0);
+        assert_eq!(ada["self_reported_tokens"], 0);
+
+        let single = extract_historical_member(&native, " ADA ");
+        assert_eq!(single["historical_members_total"], 2);
+        assert_eq!(single["member_summary"]["rank"], 2);
+        assert_eq!(single["member_summary"]["total_score"], 105.0);
+        assert_eq!(single["member_summary"]["verified_leaves"], 18);
+
+        let missing = extract_historical_member(&native, "nobody");
+        assert!(missing["member_summary"].is_null());
+    }
 
     #[tokio::test]
     async fn points_client_authenticates_and_opens_circuit_after_failure() {
@@ -539,6 +698,42 @@ mod tests {
         assert!(client.leaderboard().await.is_none());
         assert!(!client.available());
         assert!(client.leaderboard().await.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn points_client_caches_incentive_policy_within_ttl() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client =
+            PointsServiceClient::new(&format!("http://{addr}"), "test-token".into()).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let body = br#"{"headline":"S1","lock_window_hours":3,"highlights":[{"badge":"B","title":"T","summary":"S","internal":1}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let first = client.incentive_policy().await.expect("first policy");
+        let second = client
+            .incentive_policy()
+            .await
+            .expect("cached second policy");
+        assert_eq!(first, second);
+        assert_eq!(first["headline"], "S1");
+        assert!(first["highlights"][0].get("internal").is_none());
         server.await.unwrap();
     }
 }

@@ -4,26 +4,38 @@ use serde_json::{json, Value};
 use sqlx::{PgConnection, Row};
 
 pub(super) async fn inspect(db: &mut PgConnection, p: &str) -> DbResult<Value> {
-    let row = sqlx::query("SELECT owner_id,title,visibility FROM pm_projects WHERE project_id=$1")
-        .bind(p)
-        .fetch_one(&mut *db)
-        .await?;
-    let benches: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('bench_id',b.bench_id,'enabled',b.enabled,
-            'revision',b.revision,'manifest_version',b.manifest_version,'manifest',m.manifest)
-         FROM pm_project_benches b JOIN pm_bench_manifests m
-           ON (m.project_id,m.bench_id,m.version)=(b.project_id,b.bench_id,b.manifest_version)
-         WHERE b.project_id=$1 ORDER BY b.bench_id",
+    let row = sqlx::query(
+        "SELECT p.owner_id, p.title, p.visibility,
+            COALESCE(
+                (SELECT jsonb_agg(
+                    jsonb_build_object(
+                        'bench_id', b.bench_id,
+                        'enabled', b.enabled,
+                        'revision', b.revision,
+                        'manifest_version', b.manifest_version,
+                        'manifest', m.manifest
+                    )
+                    ORDER BY b.bench_id
+                )
+                 FROM pm_project_benches b
+                 JOIN pm_bench_manifests m
+                   ON (m.project_id, m.bench_id, m.version)
+                    = (b.project_id, b.bench_id, b.manifest_version)
+                 WHERE b.project_id = p.project_id),
+                '[]'::jsonb
+            ) AS benches
+         FROM pm_projects p
+         WHERE p.project_id = $1",
     )
     .bind(p)
-    .fetch_all(db)
+    .fetch_one(db)
     .await?;
     Ok(json!({
         "project_id": p,
         "title": row.try_get::<String, _>("title")?,
         "owner_id": row.try_get::<String, _>("owner_id")?,
         "visibility": row.try_get::<String, _>("visibility")?,
-        "benches": benches,
+        "benches": row.try_get::<Value, _>("benches")?,
     }))
 }
 

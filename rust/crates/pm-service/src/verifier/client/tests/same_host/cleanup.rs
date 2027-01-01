@@ -49,7 +49,10 @@ async fn sweep_stale_same_host_plans_cleans_404_terminal_and_tmp_while_keeping_p
     };
     let old_path =
         write_same_host_lean_plan_sync(&plan_cfg, &make_payload(old_proof.clone())).unwrap();
-    fs::File::open(&old_path)
+    // Windows requires write access to update the modification time.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&old_path)
         .unwrap()
         .set_modified(std::time::SystemTime::now() - Duration::from_secs(86401))
         .unwrap();

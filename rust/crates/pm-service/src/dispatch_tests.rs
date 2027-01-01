@@ -308,6 +308,68 @@ fn queue_carries_the_retired_envelope_and_ranks_by_seq() {
 }
 
 #[test]
+fn preview_failure_history_matches_linear_filter_without_changing_claim_order() {
+    let mut data = bundle(
+        "T",
+        vec![
+            node("a", "OPEN", 1),
+            node("b", "OPEN", 2),
+            node("c", "OPEN", 3),
+        ],
+    );
+    let query = query("10", "false");
+    let evidence = FakeEvidence {
+        environment_ready: true,
+    };
+    let tiers = TierConfig::default();
+    let candidates = |task: &DispatchTaskBundle| {
+        claim_candidates(std::slice::from_ref(task), "B", &query, &evidence, &tiers)
+    };
+    let before = candidates(&data);
+    let failure = |id: &str, class: &str, count, latest_id| pm_domain::TaskFailureClassRecord {
+        node_id: id.into(),
+        failure_class: class.into(),
+        count,
+        latest_id,
+    };
+    data.failures = vec![
+        failure("b", "MISSING_HYPOTHESIS", 3, 8),
+        failure("a", "MISSING_MATHLIB_LEMMA", 1, 5),
+        failure("a", "MISSING_HYPOTHESIS", 2, 6),
+        failure("b", "MISSING_MATHLIB_LEMMA", 4, 8),
+        failure("b", "MISSING_HYPOTHESIS", 1, 7),
+    ];
+    let payload = build_dispatch_queue(
+        std::slice::from_ref(&data),
+        "B",
+        &query,
+        &evidence,
+        &tiers,
+        "lean",
+    );
+    assert_eq!(candidates(&data), before);
+    let queue = payload["queue"].as_array().unwrap();
+    assert_eq!(queue.len(), 3);
+    for (row, node) in queue.iter().zip(&data.nodes) {
+        assert_eq!(row["node_id"], node.node_id);
+        let expected: Vec<_> = data
+            .failures
+            .iter()
+            .filter(|f| f.node_id == node.node_id)
+            .cloned()
+            .collect();
+        assert_eq!(
+            row["solvability"]["failure_history"],
+            serde_json::json!(crate::workbench::failure_summary(&expected))
+        );
+    }
+    let b = &queue[1]["solvability"]["failure_history"];
+    assert_eq!(b["latest_failure_class"], "MISSING_MATHLIB_LEMMA");
+    assert_eq!(b["total"], 8);
+    assert_eq!(b["same_cause_failure_count"], 4);
+}
+
+#[test]
 fn unavailable_nodes_capture_environment_gaps() {
     let bundles = [bundle("T-1", vec![node("n", "OPEN", 1)])];
     let evidence = FakeEvidence {

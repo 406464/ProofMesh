@@ -491,6 +491,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(&parent.harness)
                 .bind(&parent.harness_version)
                 .bind(now)
+                .bind(None::<&str>)
                 .execute(&mut **tx)
                 .await?;
             kept_claim = Some(lease);

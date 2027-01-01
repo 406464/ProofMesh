@@ -552,6 +552,26 @@ async fn streak_includes_expired_leases_and_counterexamples_without_altering_fam
         assert_eq!(rows[0].local_stuck_streak, 1);
         assert_eq!(rows[1].local_stuck_streak, 0);
     }
+    // With no effective OPEN candidate, skip the family read. The preview
+    // still needs history for an OPEN node past its session deadline.
+    sqlx::query("UPDATE nodes SET session_deadline_at=100 WHERE node_id='fresh'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE nodes SET lease_expires_at=101 WHERE node_id='expired'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    for preview in [false, true] {
+        let batch = repo
+            .dispatch_read_batch(&["t".into()], NOW, preview, false)
+            .await
+            .unwrap();
+        assert_eq!(batch.nodes["t"][0].status, "LEASED");
+        assert_eq!(batch.nodes["t"][1].status, "EXPIRED");
+        assert!(batch.cache_families.is_empty());
+        assert_eq!(batch.failures.contains_key("t"), preview);
+    }
     pool.close().await;
     cleanup.finish().await;
 }

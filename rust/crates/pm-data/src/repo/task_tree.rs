@@ -66,33 +66,37 @@ pub struct TreeCursor {
 // disqualify a parent. Count a shared node only once and use current-version
 // failures only, with a bounded lookup in cache_lookup.
 const OVERVIEW: &str = "
-WITH scoped AS MATERIALIZED (
-    SELECT node_id, parent_node_id, version, dispatch_paused,
-        CASE WHEN status = 'LEASED' AND lease_expires_at <= $2 THEN 'OPEN' ELSE status END AS status
-    FROM nodes WHERE task_id = $1
+WITH expired_leases AS MATERIALIZED (
+    SELECT node_id FROM nodes WHERE status = 'LEASED' AND lease_expires_at <= $2
+), scoped AS MATERIALIZED (
+    SELECT n.node_id, n.parent_node_id, n.version, n.dispatch_paused,
+        CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
+    FROM nodes n
+    LEFT JOIN expired_leases e ON e.node_id = n.node_id
+    WHERE n.task_id = $1 AND n.status <> 'PRUNED'
 ), parents AS (
-    SELECT parent_node_id FROM scoped WHERE parent_node_id IS NOT NULL AND status <> 'PRUNED'
+    SELECT parent_node_id FROM scoped WHERE parent_node_id IS NOT NULL
     UNION
     SELECT e.parent_id FROM node_edges e JOIN scoped c ON c.node_id = e.child_id
-    WHERE e.task_id = $1 AND c.status <> 'PRUNED'
+    WHERE e.task_id = $1
 ), totals AS (
-    SELECT count(*) FILTER (WHERE n.status <> 'PRUNED') AS all_count,
-        count(*) FILTER (WHERE n.status = 'PRUNED') AS pruned_nodes_count,
+    SELECT count(*) AS all_count,
+        (SELECT count(*) FROM nodes WHERE task_id = $1 AND status = 'PRUNED') AS pruned_nodes_count,
         count(*) FILTER (WHERE n.status='OPEN') AS open_count,
         count(*) FILTER (WHERE n.status='LEASED') AS leased_nodes,
         count(*) FILTER (WHERE n.status='VERIFYING') AS verifying_count,
         count(*) FILTER (WHERE n.status='VERIFIED') AS verified_count,
         count(*) FILTER (WHERE n.status='DECOMPOSED') AS decomposed_count,
         count(*) FILTER (WHERE n.status='NEEDS_REPLAN') AS needs_replan_nodes,
-        count(*) FILTER (WHERE n.dispatch_paused=1 AND n.status <> 'PRUNED') AS paused_all,
+        count(*) FILTER (WHERE n.dispatch_paused=1) AS paused_all,
         count(*) FILTER (WHERE n.dispatch_paused=1 AND n.status IN ('OPEN','LEASED','NEEDS_REPLAN')) AS paused_count,
-        count(*) FILTER (WHERE p.parent_node_id IS NULL AND n.status <> 'PRUNED') AS total_leaves,
+        count(*) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves,
         count(*) FILTER (WHERE p.parent_node_id IS NULL AND n.status='VERIFIED') AS verified_leaves,
         count(*) FILTER (WHERE p.parent_node_id IS NULL AND n.status='OPEN' AND n.dispatch_paused=0) AS open_leaves,
-        count(*) FILTER (WHERE $3 AND n.status <> 'PRUNED' AND (
-            SELECT TRUE FROM negative_cache c
-            WHERE c.node_id=n.node_id AND c.version=n.version LIMIT 1
-        )) AS failed_count
+        CASE WHEN $3 THEN (
+            SELECT count(*) FROM scoped s
+            WHERE (s.node_id, s.version) IN (SELECT c.node_id, c.version FROM negative_cache c)
+        ) ELSE 0 END AS failed_count
     FROM scoped n LEFT JOIN parents p ON p.parent_node_id=n.node_id
 )
 SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
@@ -228,9 +232,46 @@ WITH page AS MATERIALIZED (
     ORDER BY seq, node_id LIMIT $7
 )";
 
+// Page keys and cursor validation share the same REPEATABLE READ snapshot.
+// Stream only possible local paths (all forms contain a path separator) and
+// keep the IDs that the detail view masks, never a second SQL path classifier.
+async fn hidden_guidance_ids(
+    db: &mut PgConnection,
+    task_id: &str,
+) -> Result<Vec<String>, DataError> {
+    let mut rows = sqlx::query(
+        "SELECT node_id, planner_guidance FROM nodes
+         WHERE task_id=$1 AND status <> 'PRUNED'
+           AND (strpos(planner_guidance, '/') > 0 OR strpos(planner_guidance, chr(92)) > 0)",
+    )
+    .bind(task_id)
+    .fetch(db);
+    let mut hidden = Vec::new();
+    while let Some(row) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+        let row = row?;
+        let guidance: &str = row.try_get("planner_guidance")?;
+        if pm_domain::visible_guidance(guidance) != guidance {
+            hidden.push(row.try_get("node_id")?);
+        }
+    }
+    Ok(hidden)
+}
+
+macro_rules! text_match {
+    () => {
+        "($5::text = '' OR strpos(lower(concat_ws(' ', n.node_id,
+        CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 THEN 'OPEN' ELSE n.status END,
+        n.statement, CASE WHEN n.status='LEASED' AND (n.lease_expires_at > $2 OR n.lease_expires_at IS NULL)
+                          THEN n.claimed_by END,
+        n.contributor, CASE WHEN NOT (n.node_id=ANY($9::text[])) THEN n.planner_guidance END,
+        n.pause_reason, n.pause_category)), lower($5)) > 0)"
+    };
+}
+
 // Reuse the exact same literal search and effective lease status for cursor
 // validation. Never match the stale owner of an expired lease.
-const SEARCH_MATCH: &str = "
+const SEARCH_MATCH: &str = concat!(
+    "
     CASE $4::text
         WHEN 'ALL' THEN TRUE
         WHEN 'PAUSED' THEN n.dispatch_paused=1
@@ -239,11 +280,67 @@ const SEARCH_MATCH: &str = "
         ELSE (CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2
                    THEN 'OPEN' ELSE n.status END) = $4
     END
-    AND ($5::text = '' OR strpos(lower(concat_ws(' ', n.node_id,
-        CASE WHEN n.status='LEASED' AND n.lease_expires_at <= $2 THEN 'OPEN' ELSE n.status END,
-        n.statement, CASE WHEN n.status='LEASED' AND (n.lease_expires_at > $2 OR n.lease_expires_at IS NULL)
-                          THEN n.claimed_by END,
-        n.contributor, n.planner_guidance, n.pause_reason, n.pause_category)), lower($5)) > 0)";
+    AND ",
+    text_match!()
+);
+
+fn search_page_sql(status: &str) -> &'static str {
+    match status {
+        "ALL" => concat!(
+            "SELECT n.seq, n.node_id FROM nodes n
+             WHERE n.task_id=$1 AND n.status <> 'PRUNED' AND $4::text='ALL'
+               AND (n.seq, n.node_id) > ($6, $7) AND ",
+            text_match!(),
+            " ORDER BY n.seq, n.node_id LIMIT $8"
+        ),
+        "PAUSED" => concat!(
+            "SELECT n.seq, n.node_id FROM nodes n
+             WHERE n.task_id=$1 AND n.status <> 'PRUNED' AND $4::text='PAUSED'
+               AND n.dispatch_paused=1
+               AND (n.seq, n.node_id) > ($6, $7) AND ",
+            text_match!(),
+            " ORDER BY n.seq, n.node_id LIMIT $8"
+        ),
+        "FAILED_HISTORY" => concat!(
+            "SELECT n.seq, n.node_id FROM nodes n
+             WHERE n.task_id=$1 AND n.status <> 'PRUNED' AND $4::text='FAILED_HISTORY'
+               AND (n.node_id, n.version) IN (SELECT c.node_id, c.version FROM negative_cache c)
+               AND (n.seq, n.node_id) > ($6, $7) AND ",
+            text_match!(),
+            " ORDER BY n.seq, n.node_id LIMIT $8"
+        ),
+        "OPEN" => concat!(
+            "(SELECT n.seq, n.node_id FROM nodes n
+              WHERE n.task_id=$1 AND n.status <> 'PRUNED' AND $4::text='OPEN' AND n.status='OPEN'
+                AND (n.seq, n.node_id) > ($6, $7) AND ",
+            text_match!(),
+            " ORDER BY n.seq, n.node_id LIMIT $8)
+             UNION ALL
+             (SELECT n.seq, n.node_id FROM nodes n
+              WHERE n.task_id=$1 AND n.status <> 'PRUNED' AND $4::text='OPEN'
+                AND n.status='LEASED' AND n.lease_expires_at <= $2
+                AND (n.seq, n.node_id) > ($6, $7) AND ",
+            text_match!(),
+            " ORDER BY n.seq, n.node_id LIMIT $8)
+             ORDER BY seq, node_id LIMIT $8"
+        ),
+        "LEASED" => concat!(
+            "SELECT n.seq, n.node_id FROM nodes n
+             WHERE n.task_id=$1 AND n.status <> 'PRUNED' AND n.status=$4
+               AND (n.lease_expires_at > $2 OR n.lease_expires_at IS NULL)
+               AND (n.seq, n.node_id) > ($6, $7) AND ",
+            text_match!(),
+            " ORDER BY n.seq, n.node_id LIMIT $8"
+        ),
+        _ => concat!(
+            "SELECT n.seq, n.node_id FROM nodes n
+             WHERE n.task_id=$1 AND n.status <> 'PRUNED' AND n.status=$4
+               AND (n.seq, n.node_id) > ($6, $7) AND ",
+            text_match!(),
+            " ORDER BY n.seq, n.node_id LIMIT $8"
+        ),
+    }
+}
 
 // The recursion starts at page keys only. A path returns one extra parent as
 // a continuation. Search returns eight ancestor IDs and one truncation bit.
@@ -259,13 +356,11 @@ fn lineage(depth: &str) -> String {
     )")
 }
 
-fn search_sql() -> String {
+fn search_sql(status: &str) -> String {
+    let page = search_page_sql(status);
     let walk = lineage("9");
     format!("WITH RECURSIVE page AS MATERIALIZED (
-        SELECT n.seq, n.node_id FROM nodes n
-        WHERE n.task_id=$1 AND n.status <> 'PRUNED'
-          AND (n.seq, n.node_id) > ($6, $7) AND {SEARCH_MATCH}
-        ORDER BY n.seq, n.node_id LIMIT $8
+        {page}
     ), {walk}, paths AS (
         SELECT origin,
             COALESCE(array_agg(node_id ORDER BY depth DESC) FILTER (WHERE depth BETWEEN 1 AND 8), '{{}}') AS ancestor_ids,
@@ -285,6 +380,7 @@ async fn check_anchor(
     query: &TreePageQuery,
     cursor: &TreeCursor,
     revision: i64,
+    hidden_guidance: &[String],
 ) -> Result<(), DataError> {
     let valid = revision == cursor.revision && sqlx::query(&format!(
         "SELECT 1 FROM nodes n
@@ -296,6 +392,7 @@ async fn check_anchor(
            AND {SEARCH_MATCH}"
     )).bind(task_id).bind(now).bind(&query.parent_node_id).bind(&query.status)
         .bind(&query.q).bind(cursor.seq).bind(&cursor.node_id).bind(cursor.version)
+        .bind(hidden_guidance)
         .fetch_optional(db).await?.is_some();
     if !valid {
         return Err(DataError::Conflict("stale tree cursor".into()));
@@ -326,8 +423,22 @@ pub(super) async fn page(
         ).bind(task_id).fetch_optional(&mut *tx).await?
             .ok_or_else(|| DataError::NotFound(task_id.into()))?
     };
+    let hidden_guidance = if query.q.is_empty() {
+        Vec::new()
+    } else {
+        hidden_guidance_ids(&mut tx, task_id).await?
+    };
     if let Some(anchor) = cursor {
-        check_anchor(&mut tx, task_id, now, query, anchor, revision).await?;
+        check_anchor(
+            &mut tx,
+            task_id,
+            now,
+            query,
+            anchor,
+            revision,
+            &hidden_guidance,
+        )
+        .await?;
     }
     let (seq, id) = cursor.map_or((i64::MIN, ""), |c| (c.seq, c.node_id.as_str()));
     let rows = if let Some(parent) = &query.parent_node_id {
@@ -347,7 +458,7 @@ pub(super) async fn page(
         .fetch_all(&mut *tx)
         .await?
     } else {
-        sqlx::query(&search_sql())
+        sqlx::query(&search_sql(&query.status))
             .bind(task_id)
             .bind(now)
             .bind(history)
@@ -356,6 +467,7 @@ pub(super) async fn page(
             .bind(seq)
             .bind(id)
             .bind(query.limit + 1)
+            .bind(&hidden_guidance)
             .fetch_all(&mut *tx)
             .await?
     };

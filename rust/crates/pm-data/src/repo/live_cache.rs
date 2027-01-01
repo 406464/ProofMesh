@@ -1,18 +1,20 @@
 //! Retain only dashboard projections for one snapshot per repository. Metadata,
 //! periodic checks and misses all use the caller's REPEATABLE READ transaction.
-//! No guard is held across async work. A late reader can evict a newer snapshot,
+//! Only async guards span database work. A late reader can evict a newer snapshot,
 //! but a hit always needs the version observed by the current transaction.
 use super::*;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 mod nodes;
 pub(super) mod sessions;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct LiveCache {
-    lines: Mutex<Arc<Snapshot>>,
+    capacity: Semaphore,
+    lines: Mutex<Snapshot>,
     sessions: sessions::SessionsCache,
 }
 
@@ -71,15 +73,23 @@ impl Scope {
 }
 
 impl LiveCache {
-    fn current(&self) -> Arc<Snapshot> {
-        self.lines.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    pub(super) fn new(read_connections: u32) -> Self {
+        Self {
+            // Different dashboard scopes and the leaderboard can all miss at
+            // once. Leave room for authentication and interactive reads even
+            // when there is no separate read pool. A one-slot pool must work.
+            capacity: Semaphore::new((read_connections / 2).clamp(1, 2) as usize),
+            lines: Mutex::default(),
+            sessions: Default::default(),
+        }
     }
 
-    fn replace(&self, next: Snapshot) {
-        let mut previous = Arc::new(next);
-        std::mem::swap(
-            &mut previous,
-            &mut *self.lines.lock().unwrap_or_else(|e| e.into_inner()),
-        );
+    /// Queue before checkout, never while holding a database connection.
+    /// Online-only, health and other small queries bypass this budget.
+    pub(super) async fn projection_permit(&self) -> SemaphorePermit<'_> {
+        self.capacity
+            .acquire()
+            .await
+            .expect("live projection semaphore stays open")
     }
 }

@@ -74,9 +74,9 @@ pub(super) fn resolve<'a>(
             }
         }
         "manage_lease" => {
-            let allowed =
-                "renew, status, list, release_after_submit, request_preemption, execute_preemption";
+            let allowed = "renew, status, list, release, release_after_submit, request_preemption, execute_preemption";
             let target = match require_discriminator(args, "action", allowed)? {
+                "release" => "release_lease",
                 "release_after_submit" => "release_after_submit",
                 "renew" => "renew_lease",
                 "status" => "get_lease_status",
@@ -99,12 +99,21 @@ pub(super) fn resolve<'a>(
                 None | Some(Value::Null) => "submit_proof",
                 Some(Value::String(m)) if m == "final" => "submit_proof",
                 Some(Value::String(m)) if m == "draft" => "verify_draft",
+                Some(Value::String(m)) if m == "refutation" => "verify_refutation",
                 _ => {
                     return Err(DomainError::BadRequest(
-                        "mode must be one of: final, draft".into(),
+                        "mode must be one of: final, draft, refutation".into(),
                     ));
                 }
             };
+            // An HTTP refutation must not silently take the default final path.
+            if target != "verify_refutation"
+                && args.get("operation").and_then(Value::as_str) == Some("verify_refutation")
+            {
+                return Err(DomainError::BadRequest(
+                    "use mode='refutation' for MCP submit_proof".into(),
+                ));
+            }
             Ok(ResolvedTool {
                 target,
                 args: strip_key(args, "mode"),
