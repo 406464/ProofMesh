@@ -21,7 +21,7 @@ pub trait PlannerFlowRepository: Send + Sync {
         now: f64,
     ) -> Result<Value, DataError>;
     async fn submit(&self, member: &str, form: &NewTicket, now: f64) -> Result<Value, DataError>;
-    async fn list(&self, member: &str) -> Result<Value, DataError>;
+    async fn list(&self, member: &str, query: &MemberTicketsQuery) -> Result<Value, DataError>;
     async fn queue(&self, query: &QueueQuery) -> Result<Value, DataError>;
     async fn resolve(
         &self,
@@ -55,8 +55,8 @@ impl PlannerFlowRepository for PgRepositories {
     async fn submit(&self, member: &str, form: &NewTicket, now: f64) -> Result<Value, DataError> {
         feedback::submit(self, member, form, now).await
     }
-    async fn list(&self, member: &str) -> Result<Value, DataError> {
-        feedback::list(self, member).await
+    async fn list(&self, member: &str, query: &MemberTicketsQuery) -> Result<Value, DataError> {
+        feedback::list(self, member, query).await
     }
     async fn queue(&self, query: &QueueQuery) -> Result<Value, DataError> {
         feedback::queue(self, query).await

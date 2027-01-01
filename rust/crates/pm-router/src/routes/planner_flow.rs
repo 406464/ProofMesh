@@ -7,7 +7,9 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 use http_body::Body as _;
-use pm_domain::planner_flow::{Audit, NewTicket, QueueQuery, QuotaOverride, Resolution};
+use pm_domain::planner_flow::{
+    Audit, MemberTicketsQuery, NewTicket, QueueQuery, QuotaOverride, Resolution,
+};
 use pm_service::planner_flow::PlannerFlow;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -127,7 +129,8 @@ async fn submit(State(state): State<AppState>, request: Request) -> Result<Respo
 
 async fn list(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
     let member = member(&state, request.headers()).await?;
-    Ok(json_response(&flow(&state)?.list(&member).await?))
+    let query = feedback_query::<MemberTicketsQuery>(request.uri())?;
+    Ok(json_response(&flow(&state)?.list(&member, &query).await?))
 }
 
 async fn audit(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
@@ -153,15 +156,15 @@ async fn quota(
     Ok(json_response(&result))
 }
 
-fn queue_query(uri: &Uri) -> Result<QueueQuery, ApiError> {
-    Query::<QueueQuery>::try_from_uri(uri)
+fn feedback_query<T: DeserializeOwned>(uri: &Uri) -> Result<T, ApiError> {
+    Query::<T>::try_from_uri(uri)
         .map(|Query(query)| query)
         .map_err(|_| ApiError::bad_request("invalid_query_parameter"))
 }
 
 async fn queue(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
     authorize_admin(&state, request.headers(), now_seconds()).await?;
-    let query = queue_query(request.uri())?;
+    let query = feedback_query::<QueueQuery>(request.uri())?;
     Ok(json_response(&flow(&state)?.queue(&query).await?))
 }
 
@@ -234,7 +237,7 @@ mod tests {
 
     #[test]
     fn queue_paging_is_independent_and_rejects_ambiguous_filters() {
-        let read = |uri| queue_query(&Uri::from_static(uri));
+        let read = |uri| feedback_query::<QueueQuery>(&Uri::from_static(uri));
         let q = read("/?status=pending&limit=7&planner_offset=4").unwrap();
         assert_eq!(q.status.as_deref(), Some("pending"));
         assert_eq!(

@@ -64,18 +64,30 @@ pub(super) async fn submit(
     Ok(json!({"ticket":ticket}))
 }
 
-pub(super) async fn list(repo: &PgRepositories, member: &str) -> Result<Value, DataError> {
+pub(super) async fn list(
+    repo: &PgRepositories,
+    member: &str,
+    query: &MemberTicketsQuery,
+) -> Result<Value, DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
-    let tickets: Vec<Value> = sqlx::query_scalar(&format!(
-        "SELECT {TICKET} FROM member_feedback_tickets
-         WHERE member_id=(SELECT member_id FROM github_members WHERE lower(member_id)=lower($1))
-         ORDER BY created_at DESC,ticket_id"
+    // Count and page the same member snapshot, even for an empty final page.
+    let (tickets, total): (Value, i64) = sqlx::query_as(&format!(
+        "WITH mine AS NOT MATERIALIZED (
+            SELECT * FROM member_feedback_tickets
+            WHERE member_id=(SELECT member_id FROM github_members WHERE lower(member_id)=lower($1))
+         ), page AS (
+            SELECT * FROM mine ORDER BY created_at DESC,ticket_id LIMIT $2 OFFSET $3
+         )
+         SELECT coalesce(jsonb_agg({TICKET} ORDER BY created_at DESC,ticket_id),'[]'::jsonb),
+                (SELECT count(*) FROM mine) FROM page"
     ))
     .bind(member)
-    .fetch_all(&mut *tx)
+    .bind(query.limit)
+    .bind(query.offset)
+    .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(json!({"tickets":tickets}))
+    Ok(json!({"tickets":tickets,"total":total,"limit":query.limit,"offset":query.offset}))
 }
 
 pub(super) async fn queue(repo: &PgRepositories, query: &QueueQuery) -> Result<Value, DataError> {

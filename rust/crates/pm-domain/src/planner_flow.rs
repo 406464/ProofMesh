@@ -63,6 +63,15 @@ fn required_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Err
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct MemberTicketsQuery {
+    #[serde(default = "page_size")]
+    pub limit: i64,
+    #[serde(default)]
+    pub offset: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueueQuery {
     pub status: Option<String>,
     pub category: Option<String>,

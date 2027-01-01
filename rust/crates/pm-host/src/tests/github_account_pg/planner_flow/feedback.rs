@@ -4,6 +4,55 @@ const MINE: &str = "/api/me/feedback";
 const ADMIN: &str = "/api/admin/feedback";
 
 #[tokio::test]
+async fn personal_feedback_is_bounded_and_member_scoped_pg16() {
+    super::with_schema(|config, db| async move {
+        let f = Fixture::new(config, db).await;
+        // One timestamp across the page boundary exercises the ID tie-break.
+        sqlx::query(
+            "INSERT INTO member_feedback_tickets
+                (ticket_id,member_id,category,status,title,body,created_at,updated_at)
+             SELECT 'ticket-' || n, 'Octo','general','resolved','question','text',1,1
+             FROM generate_series(100,151) n",
+        )
+        .execute(f.pool.pool())
+        .await
+        .unwrap();
+        expect(f.post(MINE, &f.admin, general(1)), 201).await;
+        let first = expect(f.get(MINE, &f.web), 200).await;
+        assert_eq!(first["tickets"].as_array().unwrap().len(), 50);
+        assert_eq!(first["tickets"][0]["ticket_id"], "ticket-100");
+        assert_eq!(first["tickets"][49]["ticket_id"], "ticket-149");
+        assert_eq!(first["total"], 52);
+        assert_eq!(first["limit"], 50);
+        assert_eq!(first["offset"], 0);
+        let tail = expect(f.get(&format!("{MINE}?offset=50&limit=3"), &f.web), 200).await;
+        assert_eq!(tail["tickets"].as_array().unwrap().len(), 2);
+        assert_eq!(tail["tickets"][0]["ticket_id"], "ticket-150");
+        assert_eq!(tail["tickets"][1]["ticket_id"], "ticket-151");
+        assert_eq!(tail["limit"], 3);
+        assert_eq!(tail["offset"], 50);
+        let past = expect(f.get(&format!("{MINE}?offset=52"), &f.web), 200).await;
+        assert_eq!(past["tickets"], json!([]));
+        assert_eq!(past["total"], 52);
+        let other = expect(f.get(MINE, &f.admin), 200).await;
+        assert_eq!(other["total"], 1);
+        assert_eq!(other["tickets"][0]["member_id"], "Admin");
+        for bad in [
+            "limit=0",
+            "limit=101",
+            "offset=-1",
+            "limit=x",
+            "limit=2&limit=3",
+            "member_id=Admin",
+        ] {
+            expect(f.get(&format!("{MINE}?{bad}"), &f.web), 400).await;
+        }
+        f.pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn static_tokens_do_not_advertise_planner_accounts_pg16() {
     use pm_router::RouteGroup::{AdminControl, ProverAgents, Runtime};
     super::with_schema(|mut config, db| async move {

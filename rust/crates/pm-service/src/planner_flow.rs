@@ -21,6 +21,10 @@ fn valid_limit(k: i32) -> bool {
     (0..=MAX_PLANNER_HOURLY_LIMIT).contains(&k)
 }
 
+fn valid_page(limit: i64, offset: i64) -> bool {
+    (1..=100).contains(&limit) && offset >= 0
+}
+
 fn category(s: &str) -> bool {
     matches!(
         s,
@@ -123,16 +127,22 @@ impl PlannerFlow {
             .map_err(DataError::into_domain)
     }
 
-    pub async fn list(&self, member: &str) -> Result<Value, DomainError> {
-        self.repo.list(member).await.map_err(DataError::into_domain)
+    pub async fn list(
+        &self,
+        member: &str,
+        query: &MemberTicketsQuery,
+    ) -> Result<Value, DomainError> {
+        require(valid_page(query.limit, query.offset), "invalid page")?;
+        self.repo
+            .list(member, query)
+            .await
+            .map_err(DataError::into_domain)
     }
 
     pub async fn queue(&self, query: &QueueQuery) -> Result<Value, DomainError> {
         require(
-            (1..=100).contains(&query.limit)
-                && (1..=100).contains(&query.planner_limit)
-                && query.offset >= 0
-                && query.planner_offset >= 0,
+            valid_page(query.limit, query.offset)
+                && valid_page(query.planner_limit, query.planner_offset),
             "invalid page",
         )?;
         require(
