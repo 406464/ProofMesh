@@ -148,6 +148,19 @@ async fn build_with_github(
                     );
                 }
             }
+            if let Some(primary) = config
+                .external_verifier
+                .as_ref()
+                .and_then(|ext| ext.trusted.as_ref())
+            {
+                for (id, aliases) in &config.verifier_stats_pools {
+                    registry.live = registry.live.with_pmev_pool_stats(
+                        aliases,
+                        format!("{}/pools/{id}", primary.url),
+                        primary.submit_token.clone(),
+                    );
+                }
+            }
             let verifier_pool_client = registry.live.verifier_pool_client();
             let live_import_evidence: Option<Arc<dyn pm_service::workbench::ImportEvidence>> =
                 verifier_pool_client.as_ref().map(|pool| {
@@ -201,13 +214,23 @@ async fn build_with_github(
             let verifier_bridge = match config.external_verifier.clone() {
                 Some(ext_cfg) => {
                     let interval = ext_cfg.reconcile_interval;
-                    let client = pm_service::verifier::HttpExternalVerifier::new(ext_cfg)?;
+                    let client = pm_service::verifier::HttpExternalVerifier::new(ext_cfg)?
+                        .with_router_terminal_token(
+                            config.verifier_router_terminal_token.clone(),
+                        )?;
                     let bridge = Arc::new(
                         pm_service::verifier::ExternalVerifierBridge::new(
                             repositories.clone(),
                             Arc::new(client),
                         )
                         .with_pmev_admission(config.pmev_admission)
+                        .with_formal_compute(
+                            config.formal_compute.as_ref(),
+                            config
+                                .external_verifier
+                                .as_ref()
+                                .and_then(|ext| ext.trusted.as_ref()),
+                        )?
                         .with_import_metrics(import_metrics.clone()),
                     );
                     let wake = Arc::new(tokio::sync::Notify::new());
@@ -456,6 +479,12 @@ async fn build_with_github(
                 pm_service::verifier::MultiMergeService::new(Arc::new(repositories.clone()), cfg)
                     .with_import_metrics(import_metrics)
             });
+            let formal_compute = config.formal_compute.clone().map(|cfg| {
+                Arc::new(pm_service::formal_compute::FormalComputeService::new(
+                    Arc::new(repositories.clone()),
+                    cfg,
+                )) as Arc<dyn pm_service::formal_compute::FormalComputeApi>
+            });
             let projects = Arc::new(projects_svc);
             let profiles = Arc::new(pm_service::profiles::ProfileService::new(Arc::new(
                 repositories.clone(),
@@ -483,6 +512,7 @@ async fn build_with_github(
                 planner: Some(planner),
                 settings: Some(host_settings),
                 multi_merge,
+                formal_compute,
                 background,
             }
         }
@@ -498,6 +528,7 @@ async fn build_with_github(
             planner: None,
             settings: None,
             multi_merge: None,
+            formal_compute: None,
             background: BackgroundTasks::empty(),
         },
         None => {
@@ -531,6 +562,7 @@ async fn build_with_github(
         .with_settings_service(wired.settings)
         .with_points(wired.points)
         .with_verifier_quarantine_token(config.verifier_quarantine_token.clone())
+        .with_formal_compute(wired.formal_compute)
         .with_multi_merge(wired.multi_merge)
         .with_telemetry(router_telemetry)
         .with_routes(config.routes.clone())

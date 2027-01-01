@@ -27,6 +27,7 @@ mod job_progress;
 mod preemption;
 mod pure_release;
 mod quota;
+mod reconciliation;
 mod refutation;
 mod runner;
 mod settlement;
