@@ -66,7 +66,8 @@ Web 与直接调用 HTTP API 的脚本应启用自动解压（例如 `curl --com
 
 - 首页使用 `GET /api/cluster/live?public=1&view=online`，只取 `online.total_nodes`、`online.window_seconds` 及同口径 `online.provers` 状态摘要（含 `working_count` / `connected_count`）。
 - 匿名看板的 `200` 和 `304` 使用相同的弱 ETag 和 `Cache-Control: public, max-age=3, stale-while-revalidate=10`。中间缓存须按完整查询串和 `Vary: Authorization, Cookie, X-Request-Id` 区分响应。只要请求携带其中任一头，或调用者已认证，即使看到脱敏视图也保留 `private, no-cache`。不要用可能短时过期的看板数据判断部署是否刚刚完成。
-- 监控页通过 `omit=leaderboards`、`omit=tasks_summary` 或 `omit=tasks_summary,leaderboards` 省略未展示的片段。
+- 监控页通过 `omit=leaderboards`、`omit=tasks_summary` 或 `omit=tasks_summary,leaderboards` 省略未展示的片段。仅需汇总时使用 `omit=tasks_summary`，数据库直接汇总状态和进度。默认视图仍返回所有任务。
+- `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` 默认 2 秒。在隔离环境分别测冷启动、连续命中与过期刷新后再调节。并发看板和榜单重查询按读池容量的一半取整，最少 1 个、最多 2 个。单连接池无法预留空闲连接。可通过 `PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS` 配置独立读池。
 - `GET /api/tasks/{id}` 需要 `Tasks` 读权限，默认返回摘要（`include_proofs=0`）。`0`、`false` 和省略参数均隐藏 `PRUNED` 节点、`merged_source` 与 `merged_manifest`，同时为授权 Planner、Admin、Prover 保留 `pending_proposals`，所以 v2.15.0 `planner-watch` 仍可轮询待审提案。需要完整节点、合并源码或清单的脚本须显式传 `include_proofs=1` 或 `include_proofs=true`。字段权限见[接口契约](INTERFACE_CONTRACT.md)，摘要和完整视图使用隔离的 ETag。
 - 任务列表、详情、调度队列和排行榜支持 `If-None-Match` 条件请求，未变化时返回空体 `304`。
 
@@ -93,7 +94,7 @@ jq -Rn -f deploy/mcp-traffic.jq "$PROOFMESH_TRAFFIC_LOG"
 - `post` 只统计有明确 POST 标签的 MCP 响应，`not_modified`、`rate_limited` 分列 304 和 429。历史日志没有方法标签，记入 `unknown_method`，不能反推为 POST。其他方法、坏行见 `other_method`、`invalid_lines`。
 - `success_body` 只计有正文的 2xx 响应。`unencoded` 只计其中响应编码为空或为 identity 的部分，按请求数和响应字节分别计算百分比，分母为零时返回 null。未知编码计入分母并单列 `unknown_encoding`。字节取 Caddy 的 `size`，不含请求、响应头、TLS 或 CDN 开销。
 - `by_accept` 按请求的 `Accept-Encoding` 分组。单值 `identity`、单值 `gzip`、缺失或空值 `empty` 各自计数，列表、权重和其他值归 `other`，无分类记为 `unknown`。每组分别汇总成功正文和其中的未压缩部分。
-- 对照 `by_accept.identity` 和 `by_accept.gzip.unencoded` 可区分明确只请求原文的流量和请求 gzip 但仍收到原文的流量。后者还应检查压缩路由、响应大小及类型。示例站点的 `encode @polling` 未包含 `/mcp`。缺少请求头或出现 `gzip;q=0` 都不能作为客户端支持 gzip 的证据。先核对样本覆盖与错误率，统计本身不会开启压缩或限流。
+- 对照 `by_accept.identity` 和 `by_accept.gzip.unencoded` 可区分明确只请求原文的流量和请求 gzip 但仍收到原文的流量。后者还应检查压缩路由、响应大小及类型。示例站点通过 `encode @mcpPost zstd gzip` 协商 `POST /mcp` 的响应编码，保留旧客户端与原有请求体上限。缺少请求头或出现 `gzip;q=0` 都不能作为客户端支持 gzip 的证据。先核对样本覆盖与错误率，统计本身不会开启压缩或限流。
 
 ## Caddy 与 `pm-host` 的同域部署
 

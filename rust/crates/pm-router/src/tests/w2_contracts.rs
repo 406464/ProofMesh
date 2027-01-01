@@ -16,22 +16,33 @@ struct StubProjects;
 impl ProjectApi for StubProjects {
     async fn list_projects(
         &self,
-        _auth: &AuthContext,
+        auth: &AuthContext,
         _page: ProjectPage,
     ) -> Result<Value, DomainError> {
-        Ok(json!({"projects": []}))
+        let items = if auth.member_id.as_deref() == Some("Ada") {
+            json!([{"project_id": "demo"}, {"project_id": "private-demo"}])
+        } else {
+            json!([{"project_id": "demo"}])
+        };
+        Ok(json!({"items": items, "next_after": null}))
     }
 
     async fn execute(
         &self,
-        _auth: &AuthContext,
+        auth: &AuthContext,
         project: &str,
         action: ProjectAction,
     ) -> Result<Value, DomainError> {
-        if project == "missing" {
+        if project == "missing"
+            || (project == "private-demo" && auth.member_id.as_deref() != Some("Ada"))
+        {
             return Err(DomainError::NotFound("project_resource_not_found".into()));
         }
         match action {
+            ProjectAction::Inspect => Ok(json!({
+                "project_id": project,
+                "benches": []
+            })),
             ProjectAction::Roster => Ok(json!({
                 "project_id": project,
                 "members": [{"member_id": "Ada", "github_id": 42, "login": "ada"}]
@@ -395,4 +406,108 @@ async fn project_roster_and_settlements_enforce_auth_and_no_store_headers() {
         assert_eq!(settle_body["event_id"], "evt-1");
         assert_eq!(settle_body["deduplicated"], false);
     }
+}
+
+#[tokio::test]
+async fn project_reads_emit_etag_answer_304_isolate_auth_and_exclude_roster() {
+    let app = app_with_all_w2_surfaces();
+
+    // 1. Public/member project detail: 200 -> 304 with no-store & Vary preserved.
+    let first_req = Request::builder()
+        .uri("/api/v4/projects/demo")
+        .header(header::AUTHORIZATION, "Bearer member")
+        .body(Body::empty())
+        .unwrap();
+    let (status1, headers1, bytes1) = call(app.clone(), first_req).await;
+    assert_eq!(status1, StatusCode::OK);
+    assert_eq!(header_text(&headers1, "cache-control"), "no-store");
+    assert_eq!(header_text(&headers1, "vary"), "Authorization, Cookie");
+    let demo_etag = header_text(&headers1, "etag");
+    assert!(demo_etag.starts_with("W/\""));
+    assert_eq!(json(&bytes1)["project_id"], "demo");
+
+    let cond_req = Request::builder()
+        .uri("/api/v4/projects/demo")
+        .header(header::AUTHORIZATION, "Bearer member")
+        .header(header::IF_NONE_MATCH, demo_etag.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let (status304, headers304, bytes304) = call(app.clone(), cond_req).await;
+    assert_eq!(status304, StatusCode::NOT_MODIFIED);
+    assert_eq!(header_text(&headers304, "cache-control"), "no-store");
+    assert_eq!(header_text(&headers304, "vary"), "Authorization, Cookie");
+    assert_eq!(header_text(&headers304, "etag"), demo_etag);
+    assert!(bytes304.is_empty());
+
+    // 2. Private project: auth/visibility runs BEFORE ETag matching.
+    let priv_req = Request::builder()
+        .uri("/api/v4/projects/private-demo")
+        .header(header::AUTHORIZATION, "Bearer member")
+        .body(Body::empty())
+        .unwrap();
+    let (priv_status, priv_headers, _) = call(app.clone(), priv_req).await;
+    assert_eq!(priv_status, StatusCode::OK);
+    let priv_etag = header_text(&priv_headers, "etag");
+    assert!(priv_etag.starts_with("W/\""));
+
+    let anon_priv = Request::builder()
+        .uri("/api/v4/projects/private-demo")
+        .header(header::IF_NONE_MATCH, priv_etag.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let (anon_status, _, anon_bytes) = call(app.clone(), anon_priv).await;
+    assert_eq!(anon_status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&anon_bytes)["error"], "project_resource_not_found");
+
+    let outsider_priv = Request::builder()
+        .uri("/api/v4/projects/private-demo")
+        .header(header::AUTHORIZATION, "Bearer named-planner")
+        .header(header::IF_NONE_MATCH, priv_etag.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let (outsider_status, _, _) = call(app.clone(), outsider_priv).await;
+    assert_eq!(outsider_status, StatusCode::NOT_FOUND);
+
+    let verifier_priv = Request::builder()
+        .uri("/api/v4/projects/private-demo")
+        .header(header::AUTHORIZATION, "Bearer verifier")
+        .header(header::IF_NONE_MATCH, priv_etag.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let (verifier_status, _, _) = call(app.clone(), verifier_priv).await;
+    assert_eq!(verifier_status, StatusCode::FORBIDDEN);
+
+    // 3. Collection visibility change produces a fresh 200 + distinct ETag, never 304.
+    let member_list_req = Request::builder()
+        .uri("/api/v4/projects")
+        .header(header::AUTHORIZATION, "Bearer member")
+        .body(Body::empty())
+        .unwrap();
+    let (ml_status, ml_headers, ml_bytes) = call(app.clone(), member_list_req).await;
+    assert_eq!(ml_status, StatusCode::OK);
+    assert_eq!(json(&ml_bytes)["items"].as_array().unwrap().len(), 2);
+    let ml_etag = header_text(&ml_headers, "etag");
+
+    let anon_list_req = Request::builder()
+        .uri("/api/v4/projects")
+        .header(header::IF_NONE_MATCH, ml_etag.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let (al_status, al_headers, al_bytes) = call(app.clone(), anon_list_req).await;
+    assert_eq!(al_status, StatusCode::OK);
+    assert_eq!(json(&al_bytes)["items"].as_array().unwrap().len(), 1);
+    assert_ne!(header_text(&al_headers, "etag"), ml_etag);
+
+    // 4. Admin PII roster never emits ETag and ignores If-None-Match: *.
+    let roster_req = Request::builder()
+        .uri("/api/v4/projects/demo/roster")
+        .header(header::AUTHORIZATION, "Bearer admin")
+        .header(header::IF_NONE_MATCH, "*")
+        .body(Body::empty())
+        .unwrap();
+    let (r_status, r_headers, r_bytes) = call(app, roster_req).await;
+    assert_eq!(r_status, StatusCode::OK);
+    assert_eq!(header_text(&r_headers, "cache-control"), "no-store");
+    assert!(r_headers.get(header::ETAG).is_none());
+    assert_eq!(json(&r_bytes)["project_id"], "demo");
 }

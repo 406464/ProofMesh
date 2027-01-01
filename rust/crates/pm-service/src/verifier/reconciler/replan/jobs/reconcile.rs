@@ -57,7 +57,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .await
                 .map_err(DataError::into_domain)?;
             let probe_started = Instant::now();
-            let status = self.api.probe_trusted_status(&req).await;
+            let status = self.api.observe_trusted_status(&req, true).await;
             if status.is_ok() {
                 self.repo
                     .attach_external_job_request(
@@ -71,9 +71,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             }
             (Some(probe_at), Some(probe_started), status)
         } else {
-            (None, None, self.api.poll_trusted_status(&req).await)
+            (
+                None,
+                None,
+                self.api.observe_trusted_status(&req, false).await,
+            )
         };
         let now = now + started.elapsed().as_secs_f64();
+        let mut metrics = pm_domain::VerificationMetrics::default();
+        let status = status.map(|(status, observed)| {
+            metrics = observed;
+            status
+        });
         let (passed, receipt) = match status {
             Err(DomainError::NotFound(_)) if !unconfirmed => {
                 let fault = replan_fault(
@@ -126,7 +135,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .touch_external_job(&job.job_id, now)
                     .await
                     .map_err(DataError::into_domain)?;
-                return Ok(job.to_public());
+                let mut public = job.to_public();
+                if let Ok(TrustedJobStatus::Pending { state }) = status {
+                    public.remote_state = Some(state);
+                }
+                return Ok(public);
             }
             Ok(TrustedJobStatus::Completed {
                 outcome,
@@ -148,7 +161,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 receipt_json,
                 ..
             }) if outcome == "infra_fault" => {
-                let fault = infra_fault(&req.request_id, failure_class.as_deref(), &receipt_json);
+                let mut fault =
+                    infra_fault(&req.request_id, failure_class.as_deref(), &receipt_json);
+                metrics.attach(&mut fault);
                 return self.complete_mcp_fault(job, &fault.to_string(), now).await;
             }
             Ok(status) if retryable_terminal(&status) => {
@@ -184,6 +199,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 let mut fault = replan_fault(&req.request_id, "queue", code, message, true);
                 fault["outcome"] = json!("exhausted");
                 fault["attempts"] = json!(attempts);
+                metrics.attach(&mut fault);
                 return self.complete_mcp_fault(job, &fault.to_string(), now).await;
             }
             Ok(_) => {
@@ -196,7 +212,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .await;
             }
         };
-        let (diagnostic, digest, mut errors, _) = build_diagnostic_fields(
+        let (fields, _) = build_diagnostic_fields(
             passed,
             true,
             &job.operation,
@@ -206,22 +222,21 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             "job_id": job.job_id, "node_id": job.node_id, "operation": job.operation,
             "target_version": job.node_version, "verification_only": true,
             "ok": passed, "verified": passed, "trusted": true, "compiler_checked": true,
-            "retryable": false, "diagnostic": diagnostic, "lean_error_digest": digest,
+            "retryable": false, "diagnostic": fields.diagnostic, "lean_error_digest": fields.digest,
+            "warning_count": fields.warning_count,
             "verifier_worker_id": receipt.get("worker_id").and_then(Value::as_str),
         });
+        metrics.attach(&mut result);
         if passed {
             result["outcome"] = json!("passed");
             result["verifiable_fact"] = json!("Lean compiled the replan glue proof");
             result["next_action"] = json!("retry the original replan operation");
         } else {
-            if errors.is_empty() {
-                errors.push("glue verification failed".into());
-            }
             result["outcome"] = json!("failed");
             result["execution_class"] = json!("PROOF_REJECTED");
             result["error_code"] = json!("COMPILE_ERROR");
             result["error"] = json!("glue verification failed");
-            result["errors"] = json!(errors);
+            result["errors"] = json!(fields.errors);
             result["verifiable_fact"] = json!("Lean rejected the replan glue proof");
         }
         let settled = self

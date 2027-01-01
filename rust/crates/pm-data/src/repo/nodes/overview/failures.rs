@@ -65,29 +65,23 @@ pub(in crate::repo::nodes) async fn list_failure_history(
         }
     }
     // Keep prior versions and PRUNED nodes. Filter raw fingerprints before display cleaning.
-    let rows = sqlx::query(
-        "SELECT c.id, c.node_id, c.version, n.version AS current_version, c.failure_class,
-                c.strategy_fingerprint, c.tried_approach, c.lean_error_digest, c.verifiable_fact,
-                c.recommended_action, c.member_key, c.model_family, c.compiler_fact,
-                c.compiler_digest, c.count_counterexample
-         FROM negative_cache c JOIN nodes n ON n.node_id = c.node_id
-         WHERE n.task_id = $1
-           AND ($2::text IS NULL OR c.node_id = $2)
-           AND ($3::bigint IS NULL OR c.version = $3)
-           AND ($4::text IS NULL OR c.failure_class = $4)
-           AND ($5::text IS NULL OR c.strategy_fingerprint = $5)
-           AND ($6::bigint IS NULL OR c.id < $6)
-         ORDER BY c.id DESC LIMIT $7",
-    )
-    .bind(&query.task_id)
-    .bind(&query.node_id)
-    .bind(query.version)
-    .bind(&query.failure_class)
-    .bind(&query.strategy_fingerprint)
-    .bind(query.before_id)
-    .bind(i64::from(query.limit) + 1)
-    .fetch_all(&mut *tx)
-    .await?;
+    // Specialize on node_id presence so generic prepared plans probe one node directly
+    // instead of looping over all nodes of a 20k-node task.
+    let sql = if query.node_id.is_some() {
+        SELECT_NODE_FAILURE_HISTORY
+    } else {
+        SELECT_TASK_FAILURE_HISTORY
+    };
+    let rows = sqlx::query(sql)
+        .bind(&query.task_id)
+        .bind(&query.node_id)
+        .bind(query.version)
+        .bind(&query.failure_class)
+        .bind(&query.strategy_fingerprint)
+        .bind(query.before_id)
+        .bind(i64::from(query.limit) + 1)
+        .fetch_all(&mut *tx)
+        .await?;
     let mut entries = Vec::with_capacity(rows.len());
     for row in &rows {
         entries.push(FailureHistoryEntry {
@@ -99,3 +93,32 @@ pub(in crate::repo::nodes) async fn list_failure_history(
     tx.commit().await?;
     Ok(FailureHistoryPage { entries, failures })
 }
+
+const SELECT_NODE_FAILURE_HISTORY: &str = "
+SELECT c.id, c.node_id, c.version, n.version AS current_version, c.failure_class,
+       c.strategy_fingerprint, c.tried_approach, c.lean_error_digest, c.verifiable_fact,
+       c.recommended_action, c.member_key, c.model_family, c.compiler_fact,
+       c.compiler_digest, c.count_counterexample
+FROM negative_cache c JOIN nodes n ON n.node_id = c.node_id
+WHERE n.task_id = $1
+  AND n.node_id = $2
+  AND c.node_id = $2
+  AND ($3::bigint IS NULL OR c.version = $3)
+  AND ($4::text IS NULL OR c.failure_class = $4)
+  AND ($5::text IS NULL OR c.strategy_fingerprint = $5)
+  AND ($6::bigint IS NULL OR c.id < $6)
+ORDER BY c.id DESC LIMIT $7";
+
+const SELECT_TASK_FAILURE_HISTORY: &str = "
+SELECT c.id, c.node_id, c.version, n.version AS current_version, c.failure_class,
+       c.strategy_fingerprint, c.tried_approach, c.lean_error_digest, c.verifiable_fact,
+       c.recommended_action, c.member_key, c.model_family, c.compiler_fact,
+       c.compiler_digest, c.count_counterexample
+FROM negative_cache c JOIN nodes n ON n.node_id = c.node_id
+WHERE n.task_id = $1
+  AND $2::text IS NULL
+  AND ($3::bigint IS NULL OR c.version = $3)
+  AND ($4::text IS NULL OR c.failure_class = $4)
+  AND ($5::text IS NULL OR c.strategy_fingerprint = $5)
+  AND ($6::bigint IS NULL OR c.id < $6)
+ORDER BY c.id DESC LIMIT $7";

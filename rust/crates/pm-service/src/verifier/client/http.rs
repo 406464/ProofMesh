@@ -5,9 +5,10 @@ use super::plans::{
     write_same_host_lean_plan,
 };
 use super::{
-    check_lean_body_size, lean_enqueue_body, runner, verify_signed_status, ExternalVerifierApi,
-    ExternalVerifierConfig, HttpExternalVerifier, TrustedJobStatus, TrustedVerifierConfig,
-    VerifierLeanPayload, VerifierRequestEnvelope, VerifierRunnerPayload,
+    check_lean_body_size, known_rejection, lean_enqueue_body, runner, verify_signed_status,
+    ExternalVerifierApi, ExternalVerifierConfig, HttpExternalVerifier, TrustedJobStatus,
+    TrustedVerifierConfig, VerifierLeanPayload, VerifierRequestEnvelope, VerifierRunnerPayload,
+    REJECTED,
 };
 use async_trait::async_trait;
 use pm_domain::DomainError;
@@ -81,6 +82,24 @@ impl HttpExternalVerifier {
         })
     }
 
+    /// A bad body cannot turn a definitive 4xx into an ambiguous enqueue.
+    /// Limit even a stalled response and discard everything but the code.
+    async fn read_rejection(response: reqwest::Response) -> Option<Value> {
+        #[derive(serde::Deserialize)]
+        struct Rejection {
+            error: String,
+        }
+        let bytes = tokio::time::timeout(
+            Duration::from_millis(250),
+            Self::read_bounded_bytes(response, 4096),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let rejection: Rejection = serde_json::from_slice(&bytes).ok()?;
+        known_rejection(&rejection.error).map(Value::from)
+    }
+
     async fn post_json(
         &self,
         url: &str,
@@ -109,9 +128,15 @@ impl HttpExternalVerifier {
         if status == 404 && url.ends_with("/v1/status") {
             return Ok((status, Value::Null));
         }
-        // Rejection bodies can echo submitted source or host configuration.
         tracing::warn!(status, "external verifier non-success response");
-        Ok((status, Value::Null))
+        let reason = match status {
+            413 => json!("payload_too_large"),
+            400 | 422 if url.ends_with("/v1/enqueue-lean") || url.ends_with("/v1/enqueue") => {
+                Self::read_rejection(resp).await.unwrap_or(Value::Null)
+            }
+            _ => Value::Null,
+        };
+        Ok((status, reason))
     }
 
     pub(super) async fn post_enqueue(
@@ -136,10 +161,11 @@ impl HttpExternalVerifier {
                     "external verifier request conflict".into(),
                 ))
             }
-            Ok((400 | 413 | 422, _)) => {
-                return Err(DomainError::BadRequest(
-                    "external verifier rejected verification request".into(),
-                ))
+            Ok((400 | 413 | 422, reason)) => {
+                return Err(DomainError::BadRequest(match reason.as_str() {
+                    Some(code) => format!("{REJECTED} ({code})"),
+                    None => REJECTED.into(),
+                }));
             }
             Ok((status, _)) => {
                 let error = DomainError::ServiceUnavailable(format!(
@@ -172,8 +198,11 @@ impl ExternalVerifierApi for HttpExternalVerifier {
 
     fn preflight_replan_payload(&self, payload: &VerifierLeanPayload) -> Result<(), DomainError> {
         let cfg = self.trusted()?;
-        if let Some(local) = &cfg.same_host_plans {
-            return plans::encode_same_host_lean_plan(local, payload).map(drop);
+        // Drafts always use enqueue-lean, even when formal jobs use local plans.
+        if payload.request.capability != "lean4:l1-draft" {
+            if let Some(local) = &cfg.same_host_plans {
+                return plans::encode_same_host_lean_plan(local, payload).map(drop);
+            }
         }
         check_lean_body_size(&lean_enqueue_body(cfg, payload)?)
     }
@@ -243,23 +272,25 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         &self,
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
-        let result = self.probe_trusted_status(request).await;
-        if matches!(result, Err(DomainError::NotFound(_))) {
-            if let Some(local_plans) = &self.trusted()?.same_host_plans {
-                remove_same_host_plan(same_host_plan_path(
-                    &local_plans.plans_dir,
-                    &request.request_id,
-                ))
-                .await;
-            }
-        }
-        result
+        self.observe_trusted_status(request, false)
+            .await
+            .map(|(s, _)| s)
     }
 
     async fn probe_trusted_status(
         &self,
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
+        self.observe_trusted_status(request, true)
+            .await
+            .map(|(s, _)| s)
+    }
+
+    async fn observe_trusted_status(
+        &self,
+        request: &VerifierRequestEnvelope,
+        preserve_plan_on_missing: bool,
+    ) -> Result<(TrustedJobStatus, pm_domain::VerificationMetrics), DomainError> {
         let cfg = self.trusted()?;
         let (status, reply) = self
             .post_json(
@@ -271,6 +302,15 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         match status {
             200 => {}
             404 => {
+                if !preserve_plan_on_missing {
+                    if let Some(local_plans) = &cfg.same_host_plans {
+                        remove_same_host_plan(same_host_plan_path(
+                            &local_plans.plans_dir,
+                            &request.request_id,
+                        ))
+                        .await;
+                    }
+                }
                 return Err(DomainError::NotFound(
                     "external verifier request not found".into(),
                 ));
@@ -302,7 +342,8 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                 .await;
             }
         }
-        Ok(parsed)
+        let metrics = super::metrics::observations(&parsed, &reply);
+        Ok((parsed, metrics))
     }
 
     async fn sweep_stale_same_host_plans(

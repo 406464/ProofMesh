@@ -21,6 +21,7 @@ mod fresh;
 mod lease_index;
 #[path = "../common/model_tiers.rs"]
 mod model_tiers;
+mod profiles;
 #[path = "../common/test_schema.rs"]
 mod test_schema;
 mod upgrades;
@@ -183,6 +184,62 @@ async fn assert_claim_indexes(pool: &PgPoolHandle) {
         lease_expiry_indexed, 0,
         "nodes indexes must never include lease_expires_at (HOT invariant)"
     );
+
+    // Migration 26123145: narrow covering index must never include wide
+    // unbounded `depends_on` JSON text, allowing nodes with large valid
+    // dependency lists (> 10 KB high-entropy JSON) to insert and update.
+    let unverified_def: String =
+        sqlx::query_scalar("SELECT pg_get_indexdef(to_regclass('nodes_unverified_scope'))")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert!(
+        !unverified_def.contains("depends_on"),
+        "nodes_unverified_scope must not include wide depends_on: {unverified_def}"
+    );
+    let large_deps: Vec<String> = (0..320)
+        .map(|i| {
+            let h1 = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let h2 = h1.rotate_left(23).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            format!("N-dep-{i:04}-{h1:016x}{h2:016x}")
+        })
+        .collect();
+    let large_deps_json = serde_json::to_string(&large_deps).unwrap();
+    assert!(large_deps_json.len() > 12_000);
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+         VALUES ('T-wide-deps', 'WideDeps', 'True', '[]', 'lean4')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(node_id, task_id, statement, imports, depends_on, status)
+         VALUES ('N-wide-root', 'T-wide-deps', 'True', '[]', '[]', 'OPEN')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(node_id, task_id, parent_node_id, statement, imports, depends_on, status)
+         VALUES ('N-wide-deps', 'T-wide-deps', 'N-wide-root', 'True', '[]', $1, 'OPEN')",
+    )
+    .bind(&large_deps_json)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM nodes WHERE node_id = 'N-wide-deps'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM nodes WHERE node_id = 'N-wide-root'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM tasks WHERE task_id = 'T-wide-deps'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
 }
 
 async fn assert_gateway_capture_retired(

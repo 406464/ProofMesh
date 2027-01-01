@@ -77,7 +77,7 @@ class HealthTests(unittest.TestCase):
         }
         self.responses = {
             "/api/runtime": (200, "application/json", encoded({"version": "4.4.0", "commit": self.commit})),
-            "/api/cluster/live?public=1": (200, "application/json",
+            "/api/cluster/live?public=1&omit=tasks_summary,leaderboards": (200, "application/json",
                                            encoded({"online": {"verifiers": {}, "total_nodes": 0}})),
             "/client/v3/client-bundle.json": (200, "application/json", encoded(self.bundle)),
             "/client/v3/client.pyz": (200, "application/octet-stream", body),
@@ -170,7 +170,7 @@ class HealthTests(unittest.TestCase):
         self.responses["/api/runtime"] = (200, "application/json", encoded(
             {"version": "4.4.0", "commit": self.commit}))
         for online in (None, {}, {"total_nodes": True, "verifiers": {}}):
-            self.responses["/api/cluster/live?public=1"] = (200, "application/json", encoded({"online": online}))
+            self.responses["/api/cluster/live?public=1&omit=tasks_summary,leaderboards"] = (200, "application/json", encoded({"online": online}))
             self.assertIn("cluster", self.run_check())
 
     def test_client_must_match_pinned_channel_even_with_matching_sidecar(self):

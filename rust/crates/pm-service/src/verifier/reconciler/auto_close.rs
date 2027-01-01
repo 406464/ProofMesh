@@ -110,6 +110,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let Ok(payload) = draft_request(assembled, ctx, child, environment, req) else {
                 break;
             };
+            if self.api.preflight_lean_payload(&payload).is_err() {
+                continue;
+            }
             probes += 1;
             let remaining = AUTO_CLOSE_BUDGET.saturating_sub(started.elapsed());
             let result = tokio::time::timeout(remaining.min(DRAFT_PROBE_WAIT), async {

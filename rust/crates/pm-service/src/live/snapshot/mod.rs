@@ -51,6 +51,7 @@ pub(super) fn clip_snapshot_text(raw: &str, max_bytes: usize, secrets: &[String]
 }
 
 pub(super) struct ProjectContext {
+    pub scores: Arc<super::leaderboard::ScoreCache>,
     pub tier_snapshot: Arc<TierSnapshot>,
     pub runtime: RuntimeInfo,
     pub secrets: Arc<[String]>,
@@ -66,6 +67,7 @@ pub(super) fn project<R, S: SystemRepository>(
     verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
 ) -> Result<Value, DomainError> {
     let ctx = ProjectContext {
+        scores: Arc::clone(&svc.scores),
         tier_snapshot: svc.tier_snapshot(),
         runtime: svc.runtime()?,
         secrets: Arc::clone(&svc.secrets),
@@ -76,7 +78,7 @@ pub(super) fn project<R, S: SystemRepository>(
 
 pub(super) fn project_with_context(
     ctx: &ProjectContext,
-    raw: ClusterLiveRaw,
+    mut raw: ClusterLiveRaw,
     tasks: Vec<Value>,
     window: Window,
     verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
@@ -126,10 +128,10 @@ pub(super) fn project_with_context(
         (true, true) => Boards::Public,
         (true, false) => Boards::Full,
     };
-    let report = super::contribution::aggregate(
-        &raw.contributions,
+    let report = ctx.scores.report(
+        std::mem::take(&mut raw.contributions),
         &online_members,
-        &tier_snapshot.config,
+        Arc::clone(tier_snapshot),
         boards,
     )?;
     let verifiers = super::verifiers::live_verifiers_summary(
@@ -139,25 +141,24 @@ pub(super) fn project_with_context(
         verifier_pool,
     );
     // Keep the overview exact even when per-task rows are omitted.
-    let mut task_status_counts = std::collections::BTreeMap::new();
-    for task in &raw.tasks {
-        *task_status_counts
-            .entry(task.status.as_str())
-            .or_insert(0usize) += 1;
-    }
+    let rollup = raw
+        .task_rollup
+        .take()
+        .unwrap_or_else(|| pm_domain::LiveTaskRollup::from_tasks(&raw.tasks, !public));
+    let counts = &rollup.status_counts;
     let outcomes = json!({
-        "task_status_counts":task_status_counts,
-        "tasks_total":raw.tasks.len(),"tasks_merged":raw.totals.tasks_merged,
-        "tasks_active":raw.tasks.iter().filter(|t|t.status=="ACTIVE").count(),
-        "tasks_preflight_passed":raw.tasks.iter().filter(|t|t.status=="PREFLIGHT_PASSED").count(),
-        "tasks_failed":raw.tasks.iter().filter(|t|t.status.ends_with("FAILED")).count(),
-        "open_nodes":raw.tasks.iter().map(|t|t.open_nodes).sum::<i64>(),
-        "leased_nodes":raw.tasks.iter().map(|t|t.leased_nodes).sum::<i64>(),
+        "task_status_counts":counts,
+        "tasks_total":counts.values().sum::<i64>(),"tasks_merged":raw.totals.tasks_merged,
+        "tasks_active":counts.get("ACTIVE").copied().unwrap_or_default(),
+        "tasks_preflight_passed":counts.get("PREFLIGHT_PASSED").copied().unwrap_or_default(),
+        "tasks_failed":counts.iter().filter(|(k,_)| k.ends_with("FAILED")).map(|(_,n)| n).sum::<i64>(),
+        "open_nodes":rollup.open_nodes,
+        "leased_nodes":rollup.leased_nodes,
         "verified_leaves":report.outcomes["verified_leaves"],
-        "needs_replan_nodes":raw.tasks.iter().map(|t|t.needs_replan_nodes).sum::<i64>(),
-        "paused_count":raw.tasks.iter().map(|t|t.paused_count).sum::<i64>(),
+        "needs_replan_nodes":rollup.needs_replan_nodes,
+        "paused_count":rollup.paused_count,
         "accepted_decompositions":report.outcomes["accepted_decompositions"],"verified_lines":report.outcomes["verified_lines"],"assisted_handoffs":report.outcomes["assisted_handoffs"],
-        "useful_replan_triggers":report.outcomes["useful_replan_triggers"],"pending_replan_proposals":raw.tasks.iter().map(|t|t.pending_replan_proposals).sum::<i64>(),
+        "useful_replan_triggers":report.outcomes["useful_replan_triggers"],"pending_replan_proposals":rollup.pending_replan_proposals,
     });
     let completions: Vec<_> = raw
         .recent_completions
@@ -204,13 +205,7 @@ pub(super) fn project_with_context(
     if replan > 0 {
         let mut alert = json!({"severity":"warn","code":"NEEDS_REPLAN","message":format!("请 Planner 复查 {replan} 个 NEEDS_REPLAN 节点")});
         if !public {
-            let replan_tasks: Vec<&str> = raw
-                .tasks
-                .iter()
-                .filter(|t| t.needs_replan_nodes > 0)
-                .map(|t| t.task_id.as_str())
-                .collect();
-            alert["task_ids"] = json!(replan_tasks);
+            alert["task_ids"] = json!(rollup.replan_task_ids);
         }
         alerts.push(alert);
     }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// ProofMesh Host compatibility version.
-pub const HOST_VERSION: &str = "4.8.1";
+pub const HOST_VERSION: &str = "4.9.0";
 
 /// Canonical Points proof target key.
 ///
@@ -149,9 +149,11 @@ pub mod checkpoint;
 pub mod error_boundary;
 pub mod event_stream;
 mod external_verifier;
+pub mod lean_diagnostics;
 mod metrics;
 pub mod multi_merge;
 mod planner;
+pub mod profiles;
 pub mod projects;
 mod proof;
 mod queue;

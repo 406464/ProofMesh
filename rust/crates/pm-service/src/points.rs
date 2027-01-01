@@ -338,11 +338,14 @@ impl PointsRuntime {
     }
 }
 
+const INCENTIVE_POLICY_CACHE_TTL: Duration = Duration::from_secs(15);
+
 pub struct PointsServiceClient {
     http: reqwest::Client,
     base_url: reqwest::Url,
     token: String,
     retry_after: Mutex<Option<Instant>>,
+    policy_cache: Mutex<Option<(Instant, Value)>>,
 }
 
 impl PointsServiceClient {
@@ -371,6 +374,7 @@ impl PointsServiceClient {
             base_url,
             token,
             retry_after: Mutex::new(None),
+            policy_cache: Mutex::new(None),
         })
     }
 
@@ -441,6 +445,16 @@ impl PointsServiceClient {
     }
 
     pub async fn incentive_policy(&self) -> Option<Value> {
+        if !self.available() {
+            return None;
+        }
+        if let Ok(guard) = self.policy_cache.lock() {
+            if let Some((cached_at, ref policy)) = *guard {
+                if cached_at.elapsed() < INCENTIVE_POLICY_CACHE_TTL {
+                    return Some(policy.clone());
+                }
+            }
+        }
         let policy = self
             .send(
                 self.http
@@ -458,11 +472,15 @@ impl PointsServiceClient {
                 }))
             })
             .collect::<Vec<_>>();
-        Some(serde_json::json!({
+        let sanitized = serde_json::json!({
             "headline": policy["headline"].as_str()?,
             "lock_window_hours": policy["lock_window_hours"].as_u64()?,
             "highlights": highlights,
-        }))
+        });
+        if let Ok(mut guard) = self.policy_cache.lock() {
+            *guard = Some((Instant::now(), sanitized.clone()));
+        }
+        Some(sanitized)
     }
 
     pub async fn quota(&self, member: &str) -> Option<Value> {
@@ -680,6 +698,42 @@ mod tests {
         assert!(client.leaderboard().await.is_none());
         assert!(!client.available());
         assert!(client.leaderboard().await.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn points_client_caches_incentive_policy_within_ttl() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client =
+            PointsServiceClient::new(&format!("http://{addr}"), "test-token".into()).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let body = br#"{"headline":"S1","lock_window_hours":3,"highlights":[{"badge":"B","title":"T","summary":"S","internal":1}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let first = client.incentive_policy().await.expect("first policy");
+        let second = client
+            .incentive_policy()
+            .await
+            .expect("cached second policy");
+        assert_eq!(first, second);
+        assert_eq!(first["headline"], "S1");
+        assert!(first["highlights"][0].get("internal").is_none());
         server.await.unwrap();
     }
 }

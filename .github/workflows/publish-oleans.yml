@@ -1,0 +1,128 @@
+name: Export reviewed Lean cache
+on:
+  workflow_dispatch:
+    inputs:
+      project_ref:
+        description: Reviewed project commit (40 lowercase hex)
+        required: true
+        type: string
+      slice:
+        required: true
+        type: choice
+        options: [base, frozen-ancestors, allowlist]
+      module_prefixes:
+        description: Comma-separated module prefixes (allowlist only)
+        type: string
+        default: ''
+      min_fanout:
+        description: Minimum downstream count (frozen-ancestors only)
+        type: string
+        default: ''
+      max_depth:
+        description: Maximum dependency depth (frozen-ancestors only)
+        type: string
+        default: ''
+      policy:
+        type: choice
+        options: [planners_only, active_claimers, project_members]
+        default: planners_only
+      tag:
+        type: string
+        required: true
+        description: New immutable tag
+permissions:
+  contents: read
+concurrency:
+  group: olean-cache-publish
+  cancel-in-progress: false
+jobs:
+  release:
+    # Install in the private cache repository. No public run artifacts.
+    if: github.repository == 'ProofMesh-org/proofmesh-olean-cache' && github.event.repository.private && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: olean-publish
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check deployment pins
+        env:
+          REPO: ${{ vars.PM_PROJECT_REPO }}
+          REF: ${{ inputs.project_ref }}
+          APPROVAL: ${{ vars.PM_APPROVAL_SHA256 }}
+          IMAGE: ${{ vars.PM_LAKE_MERGE_DIGEST }}
+        run: |
+          set -euo pipefail
+          [[ "$REPO" =~ ^ProofMesh-org/[A-Za-z0-9_-]+$ ]]
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$APPROVAL" =~ ^[0-9a-f]{64}$ && "$IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.PM_PROJECT_REPO }}
+          ref: ${{ inputs.project_ref }}
+          path: reviewed
+          token: ${{ secrets.PM_PROJECT_READ_TOKEN }}
+          persist-credentials: false
+          submodules: false
+      - name: Build selected closure with isolated Lean
+        id: build
+        env:
+          PIN: ${{ vars.PM_APPROVAL_SHA256 }}
+          IMAGE: ghcr.io/proofmesh-org/proofmesh-lake-merge@${{ vars.PM_LAKE_MERGE_DIGEST }}
+          KIND: ${{ inputs.slice }}
+          PREFIXES: ${{ inputs.module_prefixes }}
+          FANOUT: ${{ inputs.min_fanout }}
+          DEPTH: ${{ inputs.max_depth }}
+          REF: ${{ inputs.project_ref }}
+        run: |
+          set -euo pipefail
+          test "$(git -C reviewed rev-parse HEAD)" = "$REF"
+          test -z "$(find reviewed -type l -print -quit)"
+          if [[ "$KIND" == allowlist ]]; then
+            [[ "$PREFIXES" =~ ^[a-zA-Z0-9_,.]+$ ]]
+          else
+            test -z "$PREFIXES"
+          fi
+          if [[ "$KIND" == frozen-ancestors ]]; then
+            [[ -z "$FANOUT" || "$FANOUT" =~ ^[1-9][0-9]{0,8}$ ]]
+            [[ -z "$DEPTH" || "$DEPTH" =~ ^[0-9]{1,9}$ ]]
+          else
+            [[ -z "$FANOUT" && -z "$DEPTH" ]]
+          fi
+          mkdir "$RUNNER_TEMP/out"
+          docker run --rm --network=none --cap-drop ALL --read-only --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" --pids-limit 512 --memory 10g --tmpfs /tmp:mode=1777 \
+            -v "$PWD/reviewed:/input:ro" -v "$RUNNER_TEMP/out:/output:rw" \
+            -e PIN -e KIND -e PREFIXES -e FANOUT -e DEPTH --entrypoint /bin/sh "$IMAGE" -eu -c '
+              cmp /project/lake-manifest.json /input/lake-manifest.json
+              cmp /project/lean-toolchain /input/lean-toolchain
+              set -- export-cache-slice --project-dir /input --out-dir /output/slice \
+                --approval /input/approval.json --approval-sha256 "$PIN" --slice "$KIND" \
+                --lean-bin /opt/lean/bin/lean --lean-path "$(cat /opt/proofmesh/lake-merge-lean-path)" \
+                --sandbox direct-unsafe
+              if [ -n "$PREFIXES" ]; then set -- "$@" --module-prefix "$PREFIXES"; fi
+              if [ -n "$FANOUT" ]; then set -- "$@" --min-fanout "$FANOUT"; fi
+              if [ -n "$DEPTH" ]; then set -- "$@" --max-depth "$DEPTH"; fi
+              exec /opt/proofmesh/pm-lake-merge "$@"
+            ' > "$RUNNER_TEMP/compile.log" 2>&1
+          manifest="$RUNNER_TEMP/out/slice/olean-manifest.v1.json"
+          [[ ! -L "$RUNNER_TEMP/out/slice" && -f "$manifest" && ! -L "$manifest" ]]
+          [[ "$(stat -c %s "$manifest")" -le 188743680 ]]
+          sha=$(sha256sum "$manifest" | cut -d" " -f1)
+          python3 -I scripts/publish_github_oleans.py "$RUNNER_TEMP/out/slice" --manifest-sha256 "$sha" \
+            --approval reviewed/approval.json --approval-sha256 "$PIN" --slice "$KIND"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Publish verified assets and text index
+        env:
+          PM_CACHE_PUBLISH_TOKEN: ${{ secrets.PM_CACHE_PUBLISH_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          POLICY: ${{ inputs.policy }}
+          PIN: ${{ steps.build.outputs.sha }}
+          APPROVAL: ${{ vars.PM_APPROVAL_SHA256 }}
+          KIND: ${{ inputs.slice }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/publish_github_oleans.py "$RUNNER_TEMP/out/slice" \
+            --approval reviewed/approval.json --approval-sha256 "$APPROVAL" --slice "$KIND" \
+            --manifest-sha256 "$PIN" --tag "$TAG" --policy "$POLICY" --publish
