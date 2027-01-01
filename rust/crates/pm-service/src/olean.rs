@@ -210,18 +210,25 @@ impl OleanService {
         if release.snapshot.visibility == "private" && !self.links.configured() {
             return Err(Error::Unconfigured);
         }
-        // Reserve before contacting GitHub. An upstream failure still costs
-        // one ticket, so repeated failures cannot amplify requests indefinitely.
-        if !self
-            .repo
-            .reserve_ticket(member, self.grants_per_hour)
-            .await?
-        {
-            return Err(Error::Exhausted);
-        }
-        let assets = tokio::time::timeout(Duration::from_secs(25), self.links.resolve(&release))
-            .await
-            .map_err(|_| Error::Upstream)??;
+        let assets = tokio::time::timeout(Duration::from_secs(25), async {
+            let first = if release.snapshot.visibility == "private" {
+                Some(self.links.admit().await?)
+            } else {
+                None
+            };
+            // Reserve before contacting GitHub. An upstream failure still costs
+            // one ticket, so repeated failures cannot amplify requests indefinitely.
+            if !self
+                .repo
+                .reserve_ticket(member, self.grants_per_hour)
+                .await?
+            {
+                return Err(Error::Exhausted);
+            }
+            self.links.resolve(&release, first).await
+        })
+        .await
+        .map_err(|_| Error::Upstream)??;
         // Lease, membership or policy might have changed while obtaining links.
         if self.lookup(auth, member, id).await? != release {
             return Err(Error::Forbidden);

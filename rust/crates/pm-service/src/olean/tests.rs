@@ -22,6 +22,8 @@ fn release() -> Registration {
 struct Repo {
     reads: AtomicUsize,
     expire: bool,
+    tickets: AtomicUsize,
+    entry: Registration,
 }
 
 #[async_trait]
@@ -42,7 +44,7 @@ impl OleanRepository for Repo {
         _: Option<&str>,
     ) -> Result<Vec<OleanRecord>, DataError> {
         Ok(vec![OleanRecord {
-            release: release(),
+            release: self.entry.clone(),
             task_planner: true,
             project_member: false,
             active_claim: self.reads.fetch_add(1, Ordering::Relaxed) == 0 || !self.expire,
@@ -50,6 +52,7 @@ impl OleanRepository for Repo {
         }])
     }
     async fn reserve_ticket(&self, _: &str, _: u32) -> Result<bool, DataError> {
+        self.tickets.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 }
@@ -65,15 +68,18 @@ fn caller(role: &str) -> AuthContext {
 }
 
 fn service(expire: bool) -> OleanService {
-    OleanService::github(
-        Arc::new(Repo {
-            reads: AtomicUsize::new(0),
-            expire,
-        }),
-        Some(SECRET.into()),
-        30,
-    )
-    .unwrap()
+    counted_service(release(), expire).0
+}
+
+fn counted_service(entry: Registration, expire: bool) -> (OleanService, Arc<Repo>) {
+    let repo = Arc::new(Repo {
+        reads: AtomicUsize::new(0),
+        tickets: AtomicUsize::new(0),
+        expire,
+        entry,
+    });
+    let svc = OleanService::github(repo.clone(), Some(SECRET.into()), 30).unwrap();
+    (svc, repo)
 }
 
 #[tokio::test]
@@ -184,7 +190,7 @@ async fn fixture(status: u16, location: &str, role: &str, expire: bool) -> Resul
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     let reply=format!("HTTP/1.1 {status} Test\r\nLocation: {location}\r\nContent-Length: 8388608\r\nConnection: close\r\n\r\n");
-    let mut svc = service(expire);
+    let (mut svc, repo) = counted_service(release(), expire);
     svc.links.mock(api);
     let count =
         if status == 302 && location == "https://objects.githubusercontent.com/test?sig=fixture" {
@@ -237,7 +243,89 @@ async fn fixture(status: u16, location: &str, role: &str, expire: bool) -> Resul
     });
     let grant = svc.grant(&caller(role), "s").await;
     server.join().unwrap();
+    // Even an upstream failure is one attempt, never one ticket per asset.
+    assert_eq!(repo.tickets.load(Ordering::Relaxed), 1);
+    // On the first error all unfinished siblings must release their slots.
+    drop(svc.links.occupy_all_slots());
     grant
+}
+
+#[tokio::test]
+async fn olean_saturated_host_does_not_debit_before_admission() {
+    let (mut svc, repo) = counted_service(release(), false);
+    svc.links.mock("http://127.0.0.1:1".into());
+    let _slots = svc.links.occupy_all_slots();
+    let auth = caller("prover");
+    let result = tokio::time::timeout(Duration::from_secs(5), svc.grant(&auth, "s")).await;
+    assert_eq!(repo.tickets.load(Ordering::Relaxed), 0);
+    assert!(matches!(result, Ok(Err(Error::Upstream))));
+}
+
+#[tokio::test]
+async fn olean_large_grant_replenishes_slots_and_keeps_registration_order() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut entry = release();
+    for i in 2..=63 {
+        let mut part = entry.assets[0].clone();
+        part.asset_id = i + 42;
+        part.asset_name = format!("part-{i:04}.olean.tar.gz");
+        entry.snapshot.total_bytes += part.size_bytes;
+        entry.assets.push(part);
+    }
+    assert!(entry.valid());
+    let (mut svc, repo) = counted_service(entry, false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    svc.links
+        .mock(format!("http://{}", listener.local_addr().unwrap()));
+    let serve = async {
+        let mut delayed = Vec::new();
+        for n in 1..=64 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let id = line
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            let reply = format!("HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/{id}?sig=test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            // Seven slow responses must not prevent the eighth slot serving
+            // the ninth request. No wall-clock latency assumptions.
+            if n < 8 {
+                delayed.push((stream, reply));
+                continue;
+            }
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            if n == 9 {
+                for (mut stream, reply) in delayed.drain(..) {
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        }
+    };
+    let auth = caller("prover");
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(7), async {
+        tokio::join!(svc.grant(&auth, "s"), serve)
+    })
+    .await
+    .expect("the ninth request did not start while seven links were delayed");
+    let grant = result.unwrap();
+    assert_eq!(grant.assets.len(), 64);
+    for (link, expected) in grant.assets.iter().zip(&repo.entry.assets) {
+        assert_eq!(&link.asset, expected);
+        assert_eq!(
+            link.url,
+            format!(
+                "https://objects.githubusercontent.com/{}?sig=test",
+                expected.asset_id
+            )
+        );
+    }
+    assert_eq!(repo.tickets.load(Ordering::Relaxed), 1);
+    assert_eq!(repo.reads.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]

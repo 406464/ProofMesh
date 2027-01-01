@@ -1,8 +1,9 @@
 use super::{Error, SignedAsset};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use pm_domain::olean::Registration;
 use reqwest::{header, redirect, Client, StatusCode, Url};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub(super) struct GitHub {
     client: Client,
@@ -33,42 +34,67 @@ impl GitHub {
         self.token.is_some()
     }
 
-    pub(super) async fn resolve(&self, entry: &Registration) -> Result<Vec<SignedAsset>, Error> {
-        let mut signed = Vec::with_capacity(entry.assets.len());
-        // Up to 64 URLs share one 25s budget. Resolve bounded batches without
-        // detached tasks; a failed batch or caller timeout cancels its peers.
-        for batch in entry.assets.chunks(4) {
-            let resolve = |i: usize| async move {
-                let Some(asset) = batch.get(i) else {
-                    return Ok::<_, Error>(None);
-                };
-                let url = if entry.snapshot.visibility == "public" {
-                    format!(
-                        "https://github.com/{}/releases/download/{}/{}",
-                        entry.github_repo, entry.release_tag, asset.asset_name
-                    )
-                } else {
-                    self.private_location(&entry.github_repo, asset.asset_id)
-                        .await?
-                };
-                Ok(Some(SignedAsset {
-                    asset: asset.clone(),
-                    url,
-                }))
-            };
-            let (a, b, c, d) = tokio::try_join!(resolve(0), resolve(1), resolve(2), resolve(3))?;
-            signed.extend([a, b, c, d].into_iter().flatten());
-        }
-        Ok(signed)
+    // Reserve the first request's own slot before debiting a member. A busy
+    // Host must not burn their quota waiting for a chance to contact GitHub.
+    pub(super) async fn admit(&self) -> Result<SemaphorePermit<'_>, Error> {
+        tokio::time::timeout(Duration::from_secs(3), self.in_flight.acquire())
+            .await
+            .map_err(|_| Error::Upstream)?
+            .map_err(|_| Error::Upstream)
+    }
+
+    pub(super) async fn resolve(
+        &self,
+        entry: &Registration,
+        mut first: Option<SemaphorePermit<'_>>,
+    ) -> Result<Vec<SignedAsset>, Error> {
+        // A slow link must not stall the other slots. Large manifests may
+        // use half the pool when idle. Every request shares the same cap.
+        let width = if entry.assets.len() > 32 && self.in_flight.available_permits() >= 8 {
+            8
+        } else {
+            4
+        };
+        let mut signed: Vec<_> = stream::iter(0..entry.assets.len())
+            .map(|i| {
+                let permit = first.take();
+                async move {
+                    let asset = &entry.assets[i];
+                    let url = if entry.snapshot.visibility == "public" {
+                        format!(
+                            "https://github.com/{}/releases/download/{}/{}",
+                            entry.github_repo, entry.release_tag, asset.asset_name
+                        )
+                    } else {
+                        let _permit = match permit {
+                            Some(permit) => permit,
+                            None => self
+                                .in_flight
+                                .acquire()
+                                .await
+                                .map_err(|_| Error::Upstream)?,
+                        };
+                        self.private_location(&entry.github_repo, asset.asset_id)
+                            .await?
+                    };
+                    Ok::<_, Error>((
+                        i,
+                        SignedAsset {
+                            asset: asset.clone(),
+                            url,
+                        },
+                    ))
+                }
+            })
+            .buffer_unordered(width)
+            .try_collect()
+            .await?;
+        signed.sort_unstable_by_key(|(i, _)| *i);
+        Ok(signed.into_iter().map(|(_, asset)| asset).collect())
     }
 
     async fn private_location(&self, repo: &str, id: i64) -> Result<String, Error> {
         let token = self.token.as_deref().ok_or(Error::Unconfigured)?;
-        let _permit = self
-            .in_flight
-            .acquire()
-            .await
-            .map_err(|_| Error::Upstream)?;
         #[cfg(not(any(test, feature = "olean-loopback-test")))]
         let api = "https://api.github.com";
         #[cfg(any(test, feature = "olean-loopback-test"))]
@@ -157,6 +183,11 @@ fn olean_private_asset_hosts_share_location_checks() {
 
 #[cfg(any(test, feature = "olean-loopback-test"))]
 impl GitHub {
+    #[cfg(test)]
+    pub(super) fn occupy_all_slots(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.in_flight.try_acquire_many(16).unwrap()
+    }
+
     pub(super) fn mock(&mut self, api: String) {
         assert!(api.starts_with("http://127.0.0.1:"));
         self.api = api;
