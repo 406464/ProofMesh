@@ -3,7 +3,9 @@ use super::*;
 #[test]
 fn submission_limits_in_contract_follow_fragment_and_verifier_budgets() {
     use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
-    use crate::verifier::assembly::MAX_MERGED_SOURCE_BYTES;
+    use crate::verifier::assembly::{
+        multi_file::MAX_MULTI_FILE_MODULE_BYTES, MAX_MERGED_SOURCE_BYTES,
+    };
     use crate::verifier::client::{MAX_PMEV_DAG_PAYLOAD_BYTES, MAX_PMEV_LEAN_PAYLOAD_BYTES};
     use pm_domain::{
         MAX_PMEV_DEFINITIONS_BUDGET_BYTES, MAX_PMEV_MODULE_SOURCE_BYTES, MAX_PMEV_SIGNATURE_BYTES,
@@ -27,6 +29,7 @@ fn submission_limits_in_contract_follow_fragment_and_verifier_budgets() {
         ("PMEV 定义模块合计", MAX_PMEV_DEFINITIONS_BUDGET_BYTES),
         ("PMEV 单文件请求体", MAX_PMEV_LEAN_PAYLOAD_BYTES),
         ("PMEV 多文件请求体", MAX_PMEV_DAG_PAYLOAD_BYTES),
+        ("整题多文件合并的单模块", MAX_MULTI_FILE_MODULE_BYTES),
     ] {
         let size = if bytes.is_multiple_of(1024 * 1024) {
             format!("{} MiB", bytes / (1024 * 1024))

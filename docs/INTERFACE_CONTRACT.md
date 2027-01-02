@@ -258,7 +258,7 @@ JSON Schema 的 `maxLength` 按 Unicode 码点计数。比如 `∀` 占一个码
 
 `submit_proof` 的单文件草稿和正式证明默认使用 `verifier_channel="default"`。显式选择 `"pmev"`
 或在草稿中传入 `modules` 时，需先确认 [PMEV 新作业入口](PMEV_ADMISSION.md)已开启（默认关闭）。
-多文件只接受草稿，省略通道时自动选择 `pmev`，不能与 `default` 或非空 `helpers` 一起使用。
+只有草稿可传入 `modules`。传入后省略通道时自动选择 `pmev`，不能与 `default` 或非空 `helpers` 一起使用。
 下表列出 Host 的检查值。实际接单还取决于[路由和接收端能力](PMEV_COMPUTE.md#声明长度和请求大小)。
 反向代理可以另设更低的传输上限。例如，[Caddy 示例](../deploy/Caddyfile.example)将 `/mcp` 的传输正文限制为 4 MiB，将 `/api/verification-jobs` 的传输正文限制为 16 MiB。
 
@@ -280,11 +280,13 @@ JSON Schema 的 `maxLength` 按 Unicode 码点计数。比如 `∀` 占一个码
 | PMEV 单文件请求体 | 12 MiB（12582912） | Host 发给 `/v1/enqueue-lean` 的 PMEV 完整 JSON |
 | PMEV 多文件请求体 | 24 MiB（25165824） | Host 发给 `/v1/enqueue-dag` 的完整 JSON，含清单和源码 |
 | 同机 Lean 计划 | 2 MiB（2097152） | 按写入的 JSON 加上末尾一个换行字节计算。draft 仍走 HTTP 请求体 |
+| 整题多文件合并的单模块 | 4 MiB（4194304） | `multi_file` 下先分别检查每个节点的正文和辅助代码，再检查生成的每个完整 Lean 模块，含导入、依赖绑定、缩进和包装代码 |
 
 拆解时，Host 把父命题、依赖和子命题连同绑定变量组装为一条胶水签名。
 即使骨架和源码都未超限，两个各约 35 KiB 的子命题也可能使签名超过 64 KiB。
 此时应缩短命题或分层拆解。单节点源码超限时，应检查导入、共享前言、依赖、证明正文、辅助声明和生成代码的合计大小。
-整题的 `submission_capacity` 另见下节。
+即使单节点已通过 PMEV 单文件核验，整题进入 [`multi_file`](../deploy/multi-file-merge.md) 后生成的模块仍须符合 4 MiB 上限。
+预计单个模块超限时请先拆分节点。整题的 `submission_capacity` 另见下节。
 
 默认通道签名规则见[本仓锁定的 Verifier 版本](../tests/cross_repo/workbenches-v1.json)的
 [通道判断](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/066fdd166d8c0d1e2308b74af3d3081adbe96bdd/rust/crates/pm-verifier-server/src/payload/validation.rs#L51-L58)
